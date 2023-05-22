@@ -32,14 +32,25 @@ type fakeScripter struct {
 	// If set, the first EvalSha/EvalShaRO returns a NOSCRIPT error.
 	failFirstEvalShaWithNoScr   bool
 	failFirstEvalShaROWithNoScr bool
+
+	// If set, every EvalSha call returns this error instead of succeeding.
+	evalShaErr error
+
+	// If set, ScriptLoad returns this error instead of a digest.
+	scriptLoadErr error
 }
 
 func (f *fakeScripter) ScriptLoad(ctx context.Context, script string) *StringCmd {
 	f.mu.Lock()
 	f.scriptLoadCalls++
+	loadErr := f.scriptLoadErr
 	f.mu.Unlock()
 
 	cmd := NewStringCmd(ctx)
+	if loadErr != nil {
+		cmd.SetErr(loadErr)
+		return cmd
+	}
 	cmd.SetVal(f.hashToReturn)
 	return cmd
 }
@@ -70,6 +81,7 @@ func (f *fakeScripter) EvalSha(ctx context.Context, sha1 string, keys []string, 
 	f.lastEvalShaSHA = sha1
 	callNum := f.evalShaCalls
 	fail := f.failFirstEvalShaWithNoScr && callNum == 1
+	err := f.evalShaErr
 	f.mu.Unlock()
 
 	cmd := NewCmd(ctx)
@@ -78,7 +90,7 @@ func (f *fakeScripter) EvalSha(ctx context.Context, sha1 string, keys []string, 
 		cmd.SetErr(proto.RedisError("NOSCRIPT No matching script. Please use EVAL."))
 		return cmd
 	}
-	cmd.SetErr(nil)
+	cmd.SetErr(err)
 	return cmd
 }
 
@@ -330,5 +342,111 @@ func TestScriptServerSHA_RunRO_QueuedLoadFallsBackToEvalRO(t *testing.T) {
 	}
 	if c.evalROCalls != 1 {
 		t.Fatalf("expected EvalRO 1 call, got %d", c.evalROCalls)
+	}
+}
+
+func TestScript_RunLoad_SucceedsWithoutLoadingOnFirstEvalSha(t *testing.T) {
+	ctx := context.Background()
+	s := NewScript("return 1")
+	c := &fakeScripter{hashToReturn: s.Hash()}
+
+	cmd, err := s.RunLoad(ctx, c, []string{"k"}, "arg")
+	if err != nil {
+		t.Fatalf("RunLoad() err: %v", err)
+	}
+	if cmd == nil {
+		t.Fatal("RunLoad() returned nil cmd")
+	}
+	if err := cmd.Err(); err != nil {
+		t.Fatalf("RunLoad() cmd err: %v", err)
+	}
+	if c.evalShaCalls != 1 {
+		t.Fatalf("expected 1 EVALSHA call, got %d", c.evalShaCalls)
+	}
+	if c.scriptLoadCalls != 0 {
+		t.Fatalf("expected no SCRIPT LOAD on the happy path, got %d", c.scriptLoadCalls)
+	}
+	if c.lastEvalShaSHA != s.Hash() {
+		t.Fatalf("EVALSHA sent %q, want %q", c.lastEvalShaSHA, s.Hash())
+	}
+}
+
+func TestScript_RunLoad_LoadsAndRetriesOnNoScript(t *testing.T) {
+	ctx := context.Background()
+	s := NewScript("return 1")
+	c := &fakeScripter{
+		hashToReturn:              s.Hash(),
+		failFirstEvalShaWithNoScr: true,
+	}
+
+	cmd, err := s.RunLoad(ctx, c, []string{"k"})
+	if err != nil {
+		t.Fatalf("RunLoad() err: %v", err)
+	}
+	if cmd == nil {
+		t.Fatal("RunLoad() returned nil cmd")
+	}
+	if err := cmd.Err(); err != nil {
+		t.Fatalf("RunLoad() cmd err after reload: %v", err)
+	}
+	// One EVALSHA that hits NOSCRIPT, then one retry after SCRIPT LOAD.
+	if c.evalShaCalls != 2 {
+		t.Fatalf("expected 2 EVALSHA calls, got %d", c.evalShaCalls)
+	}
+	if c.scriptLoadCalls != 1 {
+		t.Fatalf("expected 1 SCRIPT LOAD call, got %d", c.scriptLoadCalls)
+	}
+	if c.lastEvalShaSHA != s.Hash() {
+		t.Fatalf("retried EVALSHA sent %q, want %q", c.lastEvalShaSHA, s.Hash())
+	}
+}
+
+func TestScript_RunLoad_ReturnsNonNoScriptErrorWithoutLoading(t *testing.T) {
+	ctx := context.Background()
+	otherErr := errors.New("ERR unknown command")
+	s := NewScript("return 1")
+	c := &fakeScripter{evalShaErr: otherErr}
+
+	cmd, err := s.RunLoad(ctx, c, []string{"k"})
+	// RunLoad reports the command, not the error, when the failure is not NOSCRIPT.
+	if err != nil {
+		t.Fatalf("RunLoad() err = %v, want nil", err)
+	}
+	if cmd == nil {
+		t.Fatal("RunLoad() returned nil cmd")
+	}
+	if !errors.Is(cmd.Err(), otherErr) {
+		t.Fatalf("RunLoad() cmd err = %v, want %v", cmd.Err(), otherErr)
+	}
+	if c.scriptLoadCalls != 0 {
+		t.Fatalf("expected no SCRIPT LOAD for a non-NOSCRIPT error, got %d", c.scriptLoadCalls)
+	}
+	if c.evalShaCalls != 1 {
+		t.Fatalf("expected 1 EVALSHA call, got %d", c.evalShaCalls)
+	}
+}
+
+func TestScript_RunLoad_ReturnsLoadErrorWithoutRetrying(t *testing.T) {
+	ctx := context.Background()
+	loadErr := errors.New("ERR SCRIPT LOAD failed")
+	s := NewScript("return 1")
+	c := &fakeScripter{
+		failFirstEvalShaWithNoScr: true,
+		scriptLoadErr:             loadErr,
+	}
+
+	cmd, err := s.RunLoad(ctx, c, []string{"k"})
+	if cmd != nil {
+		t.Fatalf("RunLoad() cmd = %v, want nil", cmd)
+	}
+	if !errors.Is(err, loadErr) {
+		t.Fatalf("RunLoad() err = %v, want %v", err, loadErr)
+	}
+	// The script was only tried once; a failed load must not trigger a retry.
+	if c.evalShaCalls != 1 {
+		t.Fatalf("expected 1 EVALSHA call, got %d", c.evalShaCalls)
+	}
+	if c.scriptLoadCalls != 1 {
+		t.Fatalf("expected 1 SCRIPT LOAD call, got %d", c.scriptLoadCalls)
 	}
 }
