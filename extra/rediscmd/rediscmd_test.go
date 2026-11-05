@@ -2,6 +2,7 @@ package rediscmd
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,6 +110,35 @@ var _ = Describe("CmdString", func() {
 		cmd = redis.NewCmd(context.Background(), "config", "set", named("requirepass"), ptr("s3cret"))
 		Expect(CmdString(cmd)).To(Equal("config set requirepass <redacted>"))
 	})
+
+	It("redacts custom Stringer types without leaking credential", func() {
+		Expect(CmdString(redis.NewCmd(context.Background(), "SET", "k", testSecret("hunter2")))).To(Equal("SET k ***"))
+		Expect(CmdStringLimit(redis.NewCmd(context.Background(), "SET", "k", testSecret("hunter2")), 64)).To(Equal("SET k ***"))
+	})
+
+	It("truncates long arguments with limit", func() {
+		longVal := "hello" + strings.Repeat("x", 100)
+		cmd := redis.NewCmd(context.Background(), "SET", "k", longVal)
+		Expect(CmdStringLimit(cmd, 16)).To(Equal("SET k helloxxxxx…(+95 bytes)"))
+	})
+
+	It("truncates long pipeline commands with limit", func() {
+		cmd1 := redis.NewCmd(context.Background(), "SET", "k1", "v1")
+		cmd2 := redis.NewCmd(context.Background(), "SET", "k2", strings.Repeat("a", 100))
+		summary, stmt := CmdsStringLimit([]redis.Cmder{cmd1, cmd2}, 24)
+		Expect(summary).To(Equal("set"))
+		Expect(stmt).To(ContainSubstring("…"))
+	})
 })
 
 func ptr[T any](v T) *T { return &v }
+
+type testSecret string
+
+func (s testSecret) String() string {
+	return "***"
+}
+
+func (s testSecret) MarshalBinary() ([]byte, error) {
+	return []byte(s), nil
+}
