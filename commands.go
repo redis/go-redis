@@ -139,7 +139,18 @@ func appendArg(dst []interface{}, arg interface{}) []interface{} {
 // appendStructField appends the field and value held by the structure v to dst, and returns the appended dst.
 func appendStructField(dst []interface{}, v reflect.Value) []interface{} {
 	fields := structArgFieldsOf(v.Type())
-	dst = slices.Grow(dst, 2*len(fields))
+
+	// Grow by the pairs that will be written: with omitempty, a partial update
+	// sets few of the fields, and cmd.args keeps the backing array alive.
+	emit := 0
+	for i := range fields {
+		f := &fields[i]
+		if field := v.Field(f.index); !(f.omitEmpty && isEmptyValue(field)) && field.CanInterface() {
+			emit++
+		}
+	}
+	dst = slices.Grow(dst, 2*emit)
+
 	for i := range fields {
 		f := &fields[i]
 		field := v.Field(f.index)
