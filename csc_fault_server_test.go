@@ -95,8 +95,10 @@ type faultConn struct {
 	cond        *sync.Cond
 }
 
-// Tracked reports whether the conn enabled CLIENT TRACKING.
-func (fc *faultConn) Tracked() bool { return fc.tracked }
+// onPipe reports whether the conn looks like a pipeline-pool conn: untracked
+// (CSC off) or tracked in OPTIN mode. Valid only for clients whose own
+// tracking mode is plain or OPTOUT, where main-pool conns never use OPTIN.
+func (fc *faultConn) onPipe() bool { return !fc.tracked || fc.trackMode == "optin" }
 
 func faultCmd(name string, key ...string) faultMatch {
 	return func(_ *faultConn, args []string) bool {
@@ -107,12 +109,14 @@ func faultCmd(name string, key ...string) faultMatch {
 	}
 }
 
-func faultOnUntracked(m faultMatch) faultMatch {
-	return func(fc *faultConn, args []string) bool { return !fc.tracked && m(fc, args) }
+// faultOnPipe and faultOnMain restrict m to pipeline-pool or main-pool conns
+// (see faultConn.onPipe).
+func faultOnPipe(m faultMatch) faultMatch {
+	return func(fc *faultConn, args []string) bool { return fc.onPipe() && m(fc, args) }
 }
 
-func faultOnTracked(m faultMatch) faultMatch {
-	return func(fc *faultConn, args []string) bool { return fc.tracked && m(fc, args) }
+func faultOnMain(m faultMatch) faultMatch {
+	return func(fc *faultConn, args []string) bool { return !fc.onPipe() && m(fc, args) }
 }
 
 func newCSCFaultServer(t testing.TB) *cscFaultServer {
@@ -363,9 +367,20 @@ func (s *cscFaultServer) execLocked(fc *faultConn, args []string, self *[]faultF
 				}
 			}
 		case "caching":
+			// As Redis: YES only in OPTIN mode, NO only in OPTOUT mode.
+			v := ""
 			if len(args) > 2 {
-				fc.caching = strings.ToLower(args[2])
+				v = strings.ToLower(args[2])
 			}
+			switch {
+			case !fc.tracked || fc.trackMode == "":
+				return "-ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled\r\n"
+			case v == "yes" && fc.trackMode != "optin":
+				return "-ERR CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode.\r\n"
+			case v == "no" && fc.trackMode != "optout":
+				return "-ERR CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode.\r\n"
+			}
+			fc.caching = v
 		case "id":
 			return ":" + strconv.Itoa(fc.id) + "\r\n"
 		}
@@ -560,6 +575,75 @@ func (s *cscFaultServer) Armed(key string) []int {
 		ids = append(ids, fc.id)
 	}
 	return ids
+}
+
+// ArmConn makes the server track key for conn id, as if that conn had read
+// it in tracking mode.
+func (s *cscFaultServer) ArmConn(id int, key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, fc := range s.conns {
+		if fc.id == id && !fc.closed {
+			set := s.armed[key]
+			if set == nil {
+				set = make(map[*faultConn]struct{})
+				s.armed[key] = set
+			}
+			set[fc] = struct{}{}
+		}
+	}
+}
+
+// TrackModes returns the tracking mode of every open conn by id: "" when
+// untracked, else "plain", "optin" or "optout".
+func (s *cscFaultServer) TrackModes() map[int]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[int]string)
+	for _, fc := range s.conns {
+		if fc.closed {
+			continue
+		}
+		switch {
+		case !fc.tracked:
+			out[fc.id] = ""
+		case fc.trackMode == "":
+			out[fc.id] = "plain"
+		default:
+			out[fc.id] = fc.trackMode
+		}
+	}
+	return out
+}
+
+// CountOn returns how many commands whose first words match words (case
+// insensitive) conn id has executed.
+func (s *cscFaultServer) CountOn(id int, words ...string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prefix := strconv.Itoa(id) + ":"
+	n := 0
+	for _, e := range s.execLog {
+		cmd, ok := strings.CutPrefix(e, prefix)
+		if !ok {
+			continue
+		}
+		f := strings.Fields(cmd)
+		if len(f) < len(words) {
+			continue
+		}
+		match := true
+		for i, w := range words {
+			if !strings.EqualFold(f[i], w) {
+				match = false
+				break
+			}
+		}
+		if match {
+			n++
+		}
+	}
+	return n
 }
 
 // Value returns the server's current value of key.

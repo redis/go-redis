@@ -160,7 +160,7 @@ func TestAPCSC_G3_OnWire(t *testing.T) {
 			ap := newBarrierTestAP(t, c, m, AutoPipelineOptions{})
 			primeCached(t, c, "k", "v1")
 
-			s.HoldReplies(faultOnUntracked(faultCmd("set", "k")), true)
+			s.HoldReplies(faultOnPipe(faultCmd("set", "k")), true)
 			applied := s.Executed(faultCmd("set", "k"))
 			done := startWrite(m, func() Cmder { return ap.Set(ctx, "k", "v2", 0) })
 			waitClosed(t, applied, "SET applied")
@@ -190,7 +190,7 @@ func TestAPCSC_G3_Queued(t *testing.T) {
 			ap := newBarrierTestAP(t, c, m, AutoPipelineOptions{})
 			primeCached(t, c, "k", "v1")
 
-			s.HoldRequests(faultOnUntracked(faultCmd("set", "k")), true)
+			s.HoldRequests(faultOnPipe(faultCmd("set", "k")), true)
 			done := startWrite(m, func() Cmder { return ap.Set(ctx, "k", "v2", 0) })
 			barrierWaitFor(t, 3*time.Second, func() bool { return s.HeldRequests() == 1 })
 
@@ -321,10 +321,10 @@ func TestAPCSC_G3_FDReplay(t *testing.T) {
 			ap := newBarrierTestAP(t, c, m, AutoPipelineOptions{})
 			primeCached(t, c, "k", "v1")
 
-			s.HoldRequests(faultOnUntracked(faultCmd("set", "k")), true)
+			s.HoldRequests(faultOnPipe(faultCmd("set", "k")), true)
 			done := startWrite(m, func() Cmder { return ap.Set(ctx, "k", "v2", 0) })
 			barrierWaitFor(t, 3*time.Second, func() bool { return s.HeldRequests() == 1 })
-			if s.DropConns(func(fc *faultConn) bool { return !fc.Tracked() }) == 0 {
+			if s.DropConns(func(fc *faultConn) bool { return fc.onPipe() }) == 0 {
 				t.Fatal("no pipe conn to drop")
 			}
 			assertUncachedRead(t, c, "k", "v1")
@@ -362,9 +362,9 @@ func TestAPCSC_G3_RetryOnNormalConn(t *testing.T) {
 			ap := newBarrierTestAP(t, c, m, AutoPipelineOptions{})
 			primeCached(t, c, "k", "v1")
 
-			s.Override(faultOnUntracked(faultCmd("set", "k")), "-LOADING Redis is loading the dataset in memory\r\n", true)
-			s.HoldReplies(faultOnTracked(faultCmd("set", "k")), true)
-			applied := s.Executed(faultOnTracked(faultCmd("set", "k")))
+			s.Override(faultOnPipe(faultCmd("set", "k")), "-LOADING Redis is loading the dataset in memory\r\n", true)
+			s.HoldReplies(faultOnMain(faultCmd("set", "k")), true)
+			applied := s.Executed(faultOnMain(faultCmd("set", "k")))
 			done := startWrite(m, func() Cmder { return ap.Set(ctx, "k", "v2", 0) })
 			waitClosed(t, applied, "retried SET applied")
 			assertUncachedRead(t, c, "k", "v2")
@@ -433,7 +433,7 @@ func TestAPCSC_G3_WriterCancelled(t *testing.T) {
 			primeCached(t, c, "k", "v1")
 
 			ctx, cancel := context.WithCancel(context.Background())
-			s.HoldReplies(faultOnUntracked(faultCmd("set", "k")), true)
+			s.HoldReplies(faultOnPipe(faultCmd("set", "k")), true)
 			applied := s.Executed(faultCmd("set", "k"))
 			cmd := NewStatusCmd(ctx, "set", "k", "v2")
 			f := ap.Submit(ctx, cmd)
@@ -483,7 +483,7 @@ func TestAPCSC_G3_Unsent(t *testing.T) {
 			c, lc := newBarrierTestClient(t, s)
 			ap := newBarrierTestAP(t, c, m, AutoPipelineOptions{MaxQueuedCommands: 1})
 			ctx := context.Background()
-			s.HoldReplies(faultOnUntracked(faultCmd("set", "a")), true)
+			s.HoldReplies(faultOnPipe(faultCmd("set", "a")), true)
 			applied := s.Executed(faultCmd("set", "a"))
 			first := ap.Set(ctx, "a", "1", 0)
 			waitClosed(t, applied, "first SET applied")
@@ -519,7 +519,7 @@ func TestAPCSC_SoloAndMarkedHoles(t *testing.T) {
 			primeCached(t, c, "k", "v1")
 			ctx := context.Background()
 
-			s.HoldReplies(faultOnUntracked(faultCmd("set", "k")), true)
+			s.HoldReplies(faultOnPipe(faultCmd("set", "k")), true)
 			applied := s.Executed(faultCmd("set", "k"))
 			set := ap.Set(ctx, "k", "v2", 0)
 			waitClosed(t, applied, "SET applied")

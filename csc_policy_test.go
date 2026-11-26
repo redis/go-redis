@@ -1723,9 +1723,13 @@ func TestCSCPolicyFullDuplexUntrackedReplay(t *testing.T) {
 	if s.count("get") != 2 || s.prefixes() != 0 {
 		t.Fatal("recovery used caching protocol or changed retry budget", s.snapshot())
 	}
+	// Pipeline-pool conns track in OPTIN mode (nothing is tracked without a
+	// CLIENT CACHING YES, and none was sent); never in the client's OPTOUT mode.
 	for _, e := range s.snapshot() {
 		if len(e.args) > 1 && strings.EqualFold(e.args[0], "client") && strings.EqualFold(e.args[1], "tracking") {
-			t.Fatal("FD enabled tracking", e)
+			if !strings.EqualFold(strings.Join(e.args, " "), "client tracking on optin") {
+				t.Fatal("FD conn enabled tracking other than OPTIN", e)
+			}
 		}
 	}
 }

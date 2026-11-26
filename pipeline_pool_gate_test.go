@@ -322,40 +322,46 @@ func TestPipelinePoolSpillsToMainPool(t *testing.T) {
 	wg.Wait()
 }
 
-// TestPipelineConnsSkipClientTracking: with the built-in client-side cache
-// enabled, pipeline-pool connections must NOT run CLIENT TRACKING ON during
-// init. Pipelined commands never consult or populate the cache — only the
-// single-command cached path on main-pool connections does — so tracking
-// pipeline reads would only grow the server's tracking table and produce
-// invalidation pushes for keys the cache does not hold.
-func TestPipelineConnsSkipClientTracking(t *testing.T) {
+// TestPipelineConnsTrackOptIn: with the built-in client-side cache enabled,
+// pipeline-pool connections run CLIENT TRACKING ON OPTIN during init (the
+// full-duplex autopipeliner caches on them). Without CLIENT CACHING YES the
+// server tracks nothing for their reads, so a plain pipeline adds no key to
+// the server's tracking table, while a cached read on the main pool does.
+// Needs a private redis-server (tracking_total_keys is server-wide).
+func TestPipelineConnsTrackOptIn(t *testing.T) {
+	srv := tsrvStart(t)
+	if !srv.private {
+		t.Skip("reads server-wide tracking_total_keys; needs the private server")
+	}
 	ctx := context.Background()
-	name := "pipetrackskip"
+	name := "pipetrackoptin"
 	c := NewClient(&Options{
-		Addr:                  gateTestAddr(),
+		Addr:                  srv.addr,
 		ClientName:            name,
 		Protocol:              3,
 		ClientSideCacheConfig: &ClientSideCacheConfig{},
 	})
 	defer c.Close()
-	if err := probeRedis(gateTestAddr()); err != nil {
-		t.Skipf("no redis: %v", err)
-	}
-	if err := c.Ping(ctx).Err(); err != nil {
-		t.Skipf("no redis: %v", err)
-	}
 
-	// One main-pool connection (tracked: CSC is on) and one pipeline-pool
-	// connection (must not be tracked).
 	if err := c.Set(ctx, "pts:k", "v", 0).Err(); err != nil {
 		t.Fatal(err)
 	}
+	before := tsrvTrackedKeys(t, srv)
 	if _, err := c.Pipelined(ctx, func(p Pipeliner) error {
 		p.Get(ctx, "pts:k")
 		p.Get(ctx, "pts:k2")
 		return nil
 	}); err != nil && err != Nil { // pts:k2 does not exist; Nil is the expected outcome
 		t.Fatal(err)
+	}
+	if got := tsrvTrackedKeys(t, srv); got != before {
+		t.Fatalf("a plain pipeline armed %d keys on the server", got-before)
+	}
+	if err := c.Get(ctx, "pts:k").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if got := tsrvTrackedKeys(t, srv); got != before+1 {
+		t.Fatalf("cached main-pool read: tracking_total_keys %d -> %d, want +1", before, got)
 	}
 
 	list, err := c.ClientList(ctx).Result()
@@ -377,10 +383,8 @@ func TestPipelineConnsSkipClientTracking(t *testing.T) {
 			}
 		}
 	}
-	if tracked < 1 {
-		t.Fatalf("tracked=%d: CSC main-pool connections must run CLIENT TRACKING", tracked)
-	}
-	if untracked < 1 {
-		t.Fatalf("untracked=%d: the pipeline-pool connection must NOT be tracked", untracked)
+	// One main-pool and one pipeline-pool connection, both tracked.
+	if tracked < 2 || untracked != 0 {
+		t.Fatalf("tracked=%d untracked=%d: every connection must run CLIENT TRACKING", tracked, untracked)
 	}
 }

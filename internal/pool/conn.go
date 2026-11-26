@@ -223,6 +223,11 @@ type Conn struct {
 	// lastCscPeriodicProbeNs throttles bounded fallback reads on platforms and
 	// opaque transports without a non-consuming readiness mechanism.
 	lastCscPeriodicProbeNs atomic.Int64
+
+	// cscOptInOnly marks a conn whose CLIENT TRACKING is OPTIN whatever the
+	// client's tracking mode (a pipeline-pool conn): no CLIENT CACHING NO
+	// prefix may be sent on it.
+	cscOptInOnly atomic.Bool
 }
 
 func NewConn(netConn net.Conn) *Conn {
@@ -1494,6 +1499,13 @@ func (cn *Conn) CheckForData() (bool, error) {
 	}
 	return false, nil
 }
+
+// SetCscOptInOnly records whether the conn tracks in OPTIN mode regardless of
+// the client's tracking mode. Set during connection initialization.
+func (cn *Conn) SetCscOptInOnly(v bool) { cn.cscOptInOnly.Store(v) }
+
+// CscOptInOnly reports the flag set by SetCscOptInOnly.
+func (cn *Conn) CscOptInOnly() bool { return cn.cscOptInOnly.Load() }
 
 // MarkCscReadPending requests one conservative CSC drain after a command read
 // when the transport may retain data that MaybeHasData cannot observe.

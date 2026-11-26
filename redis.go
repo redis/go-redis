@@ -1318,13 +1318,16 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 	// drainer. Once CSC serving stops (owner Close, GC cleanup, or drainer
 	// damping), new and re-inited conns skip tracking — nothing consumes the
 	// pushes into the cache anymore.
-	// Pipeline-pool connections are excluded from CLIENT TRACKING: pipelined
-	// commands never consult or populate the client-side cache (only the
-	// single-command cached path on main-pool connections does), so tracking
-	// reads made on pipeline connections would only grow the server's tracking
-	// table and produce invalidation pushes for keys the cache does not hold.
-	trackingEnabled := !helloFallbackToRESP2 && !cn.IsPubSub() && c.cscTrackingRequested() &&
-		!c.isPipelinePoolConn(cn)
+	// Pipeline-pool connections track in OPTIN mode whatever the client's
+	// mode: the server tracks only reads preceded by CLIENT CACHING YES, so
+	// plain pipelines, half-duplex batches and full-duplex reads that hold no
+	// cache reservation arm nothing. The full-duplex read path is the only
+	// sender of that prefix on these conns.
+	pipeOptIn := c.isPipelinePoolConn(cn)
+	trackingEnabled := !helloFallbackToRESP2 && !cn.IsPubSub() && c.cscTrackingRequested()
+	// Set before the init pipeline and OnConnect run on this conn: neither may
+	// send CLIENT CACHING NO on an OPTIN conn.
+	cn.SetCscOptInOnly(trackingEnabled && pipeOptIn)
 	if trackingEnabled && c.cscConnInitGen(cn.GetID()) == 0 {
 		// First initialization establishes generation 1. Reinitialization
 		// already bumped and evicted through onCscReinit before replacing the
@@ -1351,7 +1354,10 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 
 		if trackingEnabled {
 			// Must run before any cacheable command is issued on this conn.
-			trackingCmd = pipe.ClientTrackingOn(ctx, &ClientTrackingOptions{OptIn: c.cscPolicy.mode == TrackingModeOptIn, OptOut: c.cscPolicy.mode == TrackingModeOptOut})
+			trackingCmd = pipe.ClientTrackingOn(ctx, &ClientTrackingOptions{
+				OptIn:  c.cscPolicy.mode == TrackingModeOptIn || pipeOptIn,
+				OptOut: c.cscPolicy.mode == TrackingModeOptOut && !pipeOptIn,
+			})
 		}
 
 		return nil
@@ -1366,7 +1372,15 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 			break
 		}
 	}
-	if trackingRejected {
+	if trackingRejected && pipeOptIn {
+		// Main-pool conns carry the cache; a pipeline conn that cannot track
+		// stays untracked and usable, and CSC stays on for the client.
+		internal.Logger.Printf(ctx, "csc: CLIENT TRACKING ON OPTIN was rejected on a pipeline connection: %v", trackingCmd.Err())
+		c.cscForgetConn(cn.GetID())
+		cn.SetCscOptInOnly(false)
+		trackingEnabled = false
+		initErr = nil
+	} else if trackingRejected {
 		// A server-side rejection means tracking is unavailable, but the
 		// connection and the preceding init commands are still usable. Disable
 		// CSC globally and continue without caching. Transport and protocol
@@ -2265,7 +2279,14 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 		// Per-socket init generation (not live client-level CSC) decides whether
 		// the socket still carries TRACKING after disableCSCServing (#4236 item 1).
 		flag := byte(0)
-		if c.cscPolicy.mode != TrackingModePlain {
+		if cn.CscOptInOnly() {
+			// A pipeline-pool conn (OPTIN whatever the client's mode): this
+			// path sends no prefix there, so its reads are not tracked and
+			// must not be stored. Only an OnConnect read gets here.
+			if capture != nil {
+				capture.noStore = true
+			}
+		} else if c.cscPolicy.mode != TrackingModePlain {
 			tracked := c.cscConnInitGen(cn.GetID()) != 0
 			if capture != nil && !tracked {
 				capture.noStore = true
