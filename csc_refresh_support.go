@@ -68,10 +68,7 @@ func (s *cacheShard) collectHotAndDelete(redisKey string, sinceToken int64, fetc
 	if !ok {
 		return dst, 0
 	}
-	toRemove := make([]string, 0, len(cacheKeys))
-	for cacheKey := range cacheKeys {
-		toRemove = append(toRemove, cacheKey)
-	}
+	toRemove := cacheKeys.appendTo(make([]string, 0, cacheKeys.len()))
 	removed := 0
 	for _, cacheKey := range toRemove {
 		entry, exists := s.entries[cacheKey]
