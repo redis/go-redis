@@ -109,6 +109,15 @@ func (b *cscWriteBarrier) hashNamespaced(nsKey string) uint64 {
 	return maphash.String(b.seed, nsKey)
 }
 
+// hashKey hashes prefix + key without building the string.
+func (b *cscWriteBarrier) hashKey(prefix, key string) uint64 {
+	var h maphash.Hash
+	h.SetSeed(b.seed)
+	_, _ = h.WriteString(prefix)
+	_, _ = h.WriteString(key)
+	return h.Sum64()
+}
+
 func (b *cscWriteBarrier) stripe(h uint64) *cscBarrierStripe {
 	return &b.stripes[h&(cscBarrierStripes-1)]
 }

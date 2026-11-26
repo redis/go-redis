@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/maphash"
 	"math/rand"
 	"sort"
 	"strings"
@@ -429,15 +428,6 @@ func (b *cscWriteBarrier) registrations() uint64 {
 		st.mu.Unlock()
 	}
 	return n
-}
-
-// hashKey hashes prefix + key without building the string.
-func (b *cscWriteBarrier) hashKey(prefix, key string) uint64 {
-	var h maphash.Hash
-	h.SetSeed(b.seed)
-	_, _ = h.WriteString(prefix)
-	_, _ = h.WriteString(key)
-	return h.Sum64()
 }
 
 // pendingTotal returns the number of pending registrations. Zero means no
