@@ -4190,6 +4190,12 @@ func TestCSCPolicyLiveOptOutPipelineTracking(t *testing.T) {
 					if err := ap.Get(WithCache(ctx), "{optout-pipeline}:fd-missing").Err(); err != Nil {
 						t.Fatal("expected missing FD read", err)
 					}
+					// A standalone FD read is a cached miss now: it is
+					// tracked on the OPTIN pipeline conn. The Pipeline() below
+					// must still add nothing.
+					if !cluster {
+						before = trackedKeys()
+					}
 					pipe = ap.Pipeline()
 				}
 				get := pipe.Get(WithCache(ctx), key)

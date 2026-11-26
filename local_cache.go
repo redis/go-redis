@@ -94,6 +94,10 @@ type cacheEntry struct {
 	// write lock; the read path never touches them.
 	lru              *cacheLRU
 	lruPrev, lruNext *cacheEntry
+
+	// inflightPipe binds an IN_PROGRESS reservation to the full-duplex pipe
+	// that will read its reply (0 = none); see deleteByRedisKeyCollectingHotPipe.
+	inflightPipe uint64
 }
 
 // cacheLRU is an intrusive doubly linked list of entries, oldest first. An
@@ -802,6 +806,11 @@ func (c *LocalCache) peek(cacheKey []byte, countMiss bool) ([]byte, cachePeekRes
 	return value, r
 }
 
+// countMiss counts a miss found without a lookup (presence filter).
+func (c *LocalCache) countMiss(cacheKey []byte) {
+	c.shardFor(util.BytesToString(cacheKey)).misses.Add(1)
+}
+
 // pendingRefused sums the per-shard pending-limit refusals.
 func (c *LocalCache) pendingRefused() (n uint64) {
 	for i := range c.shards {
@@ -836,12 +845,13 @@ func (c *LocalCache) Stats() CSCStats {
 
 // Reserve claims a missing cache key for fetching.
 func (c *LocalCache) Reserve(cacheKey string, redisKeys []string) (token uint64, shouldFetch bool) {
-	return c.reserve(cacheKey, cloneStrings(redisKeys))
+	return c.reservePipe(cacheKey, cloneStrings(redisKeys), 0)
 }
 
-// reserve is Reserve taking ownership of redisKeys. The wait channel is
-// created by the first waiter.
-func (c *LocalCache) reserve(cacheKey string, redisKeys []string) (token uint64, shouldFetch bool) {
+// reservePipe is Reserve for a read whose reply the full-duplex pipe with id
+// pipe reads (0 = none): the reservation is bound to that pipe. It takes
+// ownership of redisKeys. The wait channel is created by the first waiter.
+func (c *LocalCache) reservePipe(cacheKey string, redisKeys []string, pipe uint64) (token uint64, shouldFetch bool) {
 	keysCopy := redisKeys
 	reservedAt := time.Now()
 	sizeBytes := c.sizer(cacheKey, keysCopy, nil)
@@ -890,7 +900,8 @@ func (c *LocalCache) reserve(cacheKey string, redisKeys []string) (token uint64,
 		// Stamp fetch-ISSUE order now so a later invalidation can tell a value
 		// refetched after it (keep) from one that predates it (evict). Carried
 		// through fulfill unchanged. See cacheEntry.fetchSeq.
-		fetchSeq: nextFetchSeq(),
+		fetchSeq:     nextFetchSeq(),
+		inflightPipe: pipe,
 	}
 	entry.lastAccessNs.Store(nextLRUToken())
 
@@ -967,6 +978,7 @@ func (c *LocalCache) fulfill(cacheKey string, token, ownerConnID uint64, value [
 	entry.state = cacheEntryValid
 	entry.validAt = time.Now()
 	entry.token = 0
+	entry.inflightPipe = 0
 	if entry.refreshKeep {
 		// A refresh republish keeps the old entry's standing, set here in the
 		// same lock as the publish so the eviction pass below, and any insert
@@ -1283,7 +1295,7 @@ func (s *cacheShard) nearCapacityLocked() bool {
 
 // overCapacityLocked reports whether the shard is over its caps: Valid
 // entries against maxEntries (IN_PROGRESS placeholders are bounded
-// separately by maxPending, see reserve), all bytes against
+// separately by maxPending, see reservePipe), all bytes against
 // maxMemoryBytes. So a shard holds at most maxEntries Valid entries after
 // every fulfill, plus at most maxPending placeholders.
 func (s *cacheShard) overCapacityLocked() bool {

@@ -151,6 +151,14 @@ func (r *Reader) DiscardCachedReadError() {
 	r.rd.Reset(io.MultiReader(bytes.NewReader(buffered), r.src))
 }
 
+// DiscardBytes skips the next n buffered bytes.
+func (r *Reader) DiscardBytes(n int) (int, error) {
+	if r.fatalErr != nil {
+		return 0, r.fatalErr
+	}
+	return r.rd.Discard(n)
+}
+
 func (r *Reader) Buffered() int {
 	return r.rd.Buffered()
 }
@@ -1217,6 +1225,11 @@ func IsNilReply(line []byte) bool {
 // ReadRawReply reads the next RESP reply and returns it as raw bytes without parsing.
 func (r *Reader) ReadRawReply() ([]byte, error) {
 	return r.readRawReplyBuf(nil)
+}
+
+// ReadRawReplyBuf is ReadRawReply appending the raw reply to buf.
+func (r *Reader) ReadRawReplyBuf(buf []byte) ([]byte, error) {
+	return r.readRawReplyBuf(buf)
 }
 
 func (r *Reader) readRawReplyBuf(buf []byte) ([]byte, error) {

@@ -543,6 +543,11 @@ type baseCmd struct {
 	// Set at submit before the command is visible to an engine, taken once at
 	// its final settle. cloneBaseCmd does not copy it.
 	cscTicket atomic.Pointer[cscWriteTicket]
+
+	// cscMiss is the cache reservation of a full-duplex pipelined miss (see
+	// fdCSCMiss). Set at submit, taken by the FD reader or cancelled at the
+	// final settle. cloneBaseCmd does not copy it.
+	cscMiss atomic.Pointer[fdCSCMiss]
 }
 
 func (cmd *baseCmd) setCSCTicket(t *cscWriteTicket) { cmd.cscTicket.Store(t) }
