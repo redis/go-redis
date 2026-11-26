@@ -248,6 +248,11 @@ type Cmder interface {
 	setClusterRoutingDecision(*clusterRoutingDecision)
 	takeClusterRoutingDecision() *clusterRoutingDecision
 
+	// CSC write-barrier ticket (autopipeline writes).
+	setCSCTicket(*cscWriteTicket)
+	hasCSCTicket() bool
+	takeCSCTicket() *cscWriteTicket
+
 	readTimeout() *time.Duration
 	readReply(rd *proto.Reader) error
 	readRawReply(rd *proto.Reader) error
@@ -542,6 +547,21 @@ type baseCmd struct {
 	_stepCount int8
 	cmdType    CmdType
 	csc        cscCommandState
+
+	// cscTicket is the write-barrier registration of an autopipelined write.
+	// Set at submit before the command is visible to an engine, taken once at
+	// its final settle. cloneBaseCmd does not copy it.
+	cscTicket atomic.Pointer[cscWriteTicket]
+}
+
+func (cmd *baseCmd) setCSCTicket(t *cscWriteTicket) { cmd.cscTicket.Store(t) }
+func (cmd *baseCmd) hasCSCTicket() bool             { return cmd.cscTicket.Load() != nil }
+
+func (cmd *baseCmd) takeCSCTicket() *cscWriteTicket {
+	if cmd.cscTicket.Load() == nil {
+		return nil
+	}
+	return cmd.cscTicket.Swap(nil)
 }
 
 func (cmd *baseCmd) clusterRoutingDecision() *clusterRoutingDecision {

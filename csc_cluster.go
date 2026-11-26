@@ -38,6 +38,8 @@ func (c *ClusterClient) CSCStats() CSCStats {
 		total.Misses += s.Misses
 		total.Entries += s.Entries
 		total.MemoryUsageBytes += s.MemoryUsageBytes
+		total.WriteBarrierBypasses += s.WriteBarrierBypasses
+		total.WriteBarrierFlushes += s.WriteBarrierFlushes
 	}
 	return total
 }

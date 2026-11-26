@@ -96,7 +96,8 @@ func (ap *AutoPipeliner) FDPipelined(ctx context.Context, cmds []Cmder) error {
 	if ap.fd == nil {
 		return ErrFDPipelineUnavailable
 	}
-	return ap.fd.client.wrapPipelineHooks(func(ctx context.Context, cmds []Cmder) error {
+	// One write-barrier ticket for the batch, as for Pipeline().Exec.
+	return ap.cscWrapExec(pipelineExecer(ap.fd.client.wrapPipelineHooks(func(ctx context.Context, cmds []Cmder) error {
 		var start time.Time
 		if otel.Enabled(ap.fd.client.recorder()) {
 			start = time.Now()
@@ -106,7 +107,7 @@ func (ap *AutoPipeliner) FDPipelined(ctx context.Context, cmds []Cmder) error {
 			ap.fdPipelineMetrics(ctx, start, cmds, max(res.attempts, 1), res.cn)
 		}
 		return err
-	})(ctx, cmds)
+	})))(ctx, cmds)
 }
 
 // wrapPipelineHooks folds the client's current hooks around next, in the same
