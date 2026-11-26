@@ -37,8 +37,10 @@ func TestClusterCSCStatsSumsAllCounters(t *testing.T) {
 	lb.barrier.bypasses.Add(3)
 	la.barrier.flushes.Add(5)
 	lb.barrier.flushes.Add(7)
+	la.shards[0].pendingRefused.Add(4)
+	lb.shards[0].pendingRefused.Add(6)
 	got := c.CSCStats()
-	if got.WriteBarrierBypasses != 5 || got.WriteBarrierFlushes != 12 {
-		t.Fatalf("cluster stats %+v: want 5 bypasses, 12 flushes", got)
+	if got.WriteBarrierBypasses != 5 || got.WriteBarrierFlushes != 12 || got.PendingLimitBypasses != 10 {
+		t.Fatalf("cluster stats %+v: want 5 bypasses, 12 flushes, 10 pending-limit bypasses", got)
 	}
 }
