@@ -3530,17 +3530,19 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 	// retryCmds queues the commands that have no definitive outcome for another
 	// attempt: cmds[unread:], whose replies were never read, and the commands
 	// that Redis rejected with a retryable error. A command that already got
-	// a reply keeps it, so a successful write is not applied twice. A
-	// durability barrier (WAIT, WAITAOF) only covers the writes that ran before
-	// it, so it is sent again whenever an earlier command is.
+	// a reply keeps it, so a successful write is not applied twice.
+	//
+	// A durability barrier (WAIT, WAITAOF) only covers the writes that ran
+	// before it on the same connection, so it cannot be sent again on its own:
+	// a batch that contains one is retried as a whole, as it always was.
 	retryCmds := func(unread int) {
 		retry := make([]bool, len(cmds))
-		retrying := false
+		barrier := false
+		for _, cmd := range cmds {
+			barrier = barrier || isDurabilityBarrier(cmd)
+		}
 		for i, cmd := range cmds {
-			redirected := redirects != nil && redirects[i].node != nil
-			retry[i] = i >= unread || c.pipelineCmdNeedsRetry(cmd) ||
-				(retrying && isDurabilityBarrier(cmd))
-			retrying = retrying || redirected || retry[i]
+			retry[i] = barrier || i >= unread || c.pipelineCmdNeedsRetry(cmd)
 		}
 		_ = c.mapCmdsByNodeInViewWith(ctx, failedCmds, cmds, route, func(i int, _ *clusterNode) bool {
 			if redirects != nil && redirects[i].node != nil {

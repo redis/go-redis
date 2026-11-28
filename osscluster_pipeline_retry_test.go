@@ -17,8 +17,16 @@ import (
 // by srv.
 func newSingleNodeRetryClient(t *testing.T, srv string) *ClusterClient {
 	t.Helper()
+	return newSingleNodeRetryClientWithTimeout(t, srv, 0)
+}
+
+// newSingleNodeRetryClientWithTimeout is newSingleNodeRetryClient with a read
+// timeout, for tests that make a reply arrive late.
+func newSingleNodeRetryClientWithTimeout(t *testing.T, srv string, readTimeout time.Duration) *ClusterClient {
+	t.Helper()
 	client := NewClusterClient(&ClusterOptions{
 		Protocol:                 3,
+		ReadTimeout:              readTimeout,
 		DisableIdentity:          true,
 		MaxRedirects:             3,
 		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
@@ -217,10 +225,11 @@ func TestClusterPipelineReadErrorRetriesOnlyUnreadCmds(t *testing.T) {
 	}
 }
 
-// TestClusterPipelineRetryResendsDurabilityBarrier tests that WAIT and WAITAOF
-// run again after an earlier write was retried. The barrier only covers the
-// writes that ran before it, so keeping its first reply would acknowledge a
-// write that has not been replicated.
+// TestClusterPipelineRetryResendsDurabilityBarrier tests that a batch with WAIT
+// or WAITAOF is retried as a whole. The barrier only covers the writes that ran
+// before it on its connection, so retrying it alone, or keeping its reply
+// while an earlier write is retried, would acknowledge a write that has not
+// been replicated.
 func TestClusterPipelineRetryResendsDurabilityBarrier(t *testing.T) {
 	for _, barrier := range []string{"wait", "waitaof"} {
 		t.Run(barrier, func(t *testing.T) {
@@ -339,5 +348,57 @@ func TestClusterPipelineRetryAppliesHImportBookkeeping(t *testing.T) {
 	}
 	if _, registered := client.himport.lookup("fs"); !registered {
 		t.Fatal("fieldset fs is not registered after a successful PREPARE")
+	}
+}
+
+// TestClusterPipelineBarrierReadErrorResendsWrites tests a connection that fails
+// while the reply of a WAIT is read. The retry runs on a new connection, which
+// has not seen the earlier SET, so the SET must run again before the WAIT.
+func TestClusterPipelineBarrierReadErrorResendsWrites(t *testing.T) {
+	var mu sync.Mutex
+	counts := map[string]int{}
+	srv := newClusterCSCTestServer(t, func(cmd string) string {
+		if cmd == "hello" {
+			return "%0\r\n"
+		}
+		mu.Lock()
+		counts[cmd]++
+		n := counts[cmd]
+		mu.Unlock()
+		if cmd == "wait" {
+			if n == 1 {
+				// Reply after the client's read timeout expired.
+				time.Sleep(3 * time.Second / 5)
+			}
+			return ":1\r\n"
+		}
+		return "+OK\r\n"
+	})
+	client := newSingleNodeRetryClientWithTimeout(t, srv, 200*time.Millisecond)
+	ctx := context.Background()
+
+	var set *StatusCmd
+	var wait *Cmd
+	_, err := client.Pipelined(ctx, func(pipe Pipeliner) error {
+		set = pipe.Set(ctx, "key", "v", 0)
+		wait = pipe.Do(ctx, "wait", 1, 0)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("exec error: %q; want nil", err)
+	}
+	if err := set.Err(); err != nil {
+		t.Fatalf("set error: %q; want nil", err)
+	}
+	if err := wait.Err(); err != nil {
+		t.Fatalf("wait error: %q; want nil", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for cmd, want := range map[string]int{"set": 2, "wait": 2} {
+		if counts[cmd] != want {
+			t.Errorf("server received %d %s, want %d", counts[cmd], cmd, want)
+		}
 	}
 }
