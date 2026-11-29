@@ -1061,18 +1061,18 @@ func parseURL(redisURL string) (*url.URL, error) {
 	if err != nil {
 		var uerr *url.Error
 		if errors.As(err, &uerr) {
-			var password string
-			uerr.URL, password = redactRawURL(redisURL)
-			// url.Parse ends the authority at the first '/', '?' or '#', so
-			// with one of them unescaped in the password it parses part of
-			// the password as host or port and quotes it in uerr.Err. An
-			// invalid escape in the password is quoted as well.
+			var ok bool
+			uerr.URL, ok = redactRawURL(redisURL)
+			// When the userinfo can't be told apart from the rest of the
+			// input, url.Parse may have read a part of the password as the
+			// host or the port and quoted it in uerr.Err. An invalid escape
+			// is quoted wherever it is, the password included.
 			var escErr url.EscapeError
 			switch {
-			case strings.ContainsAny(password, "/?#"):
-				uerr.Err = errors.New("password contains unescaped '/', '?' or '#'")
-			case errors.As(uerr.Err, &escErr) && strings.Contains(password, string(escErr)):
-				uerr.Err = errors.New("password contains an invalid URL escape")
+			case !ok:
+				uerr.Err = errHiddenURL
+			case errors.As(uerr.Err, &escErr):
+				uerr.Err = errHiddenURLEscape
 			}
 		}
 		return nil, err
@@ -1082,10 +1082,15 @@ func parseURL(redisURL string) (*url.URL, error) {
 
 // redactRawURL returns a URL that failed to parse with the password replaced
 // by "xxxxx", like url.URL.Redacted, and the query and fragment dropped, since
-// ParseFailoverURL reads a password from the query. It also returns the
-// password it found. The userinfo ends at the last '@', so a password
-// containing unescaped '@' or '/' is still covered.
-func redactRawURL(s string) (string, string) {
+// ParseFailoverURL reads a password from the query.
+//
+// ok reports whether the userinfo could be told apart from the rest of the
+// input. It is false when the input holds more than one '@', when its only '@'
+// comes after the query or the fragment, or when the userinfo holds a '/',
+// because url.Parse ends the authority at the first '/', '?' or '#' and the
+// userinfo at the last '@'. Only the scheme is returned then, and the error
+// url.Parse produced must not be quoted either.
+func redactRawURL(s string) (string, bool) {
 	start := 0
 	if i := strings.Index(s, "://"); i >= 0 && !strings.ContainsAny(s[:i], "?#") {
 		start = i + len("://")
@@ -1094,70 +1099,75 @@ func redactRawURL(s string) (string, string) {
 	if i := strings.IndexAny(s[start:], "?#"); i >= 0 {
 		end = start + i
 	}
-	at := strings.LastIndexByte(s, '@')
-	if at < start {
-		return s[:end], ""
+	at := strings.IndexByte(s[start:], '@')
+	if at < 0 {
+		return s[:end], true
 	}
-	user, password, ok := strings.Cut(s[start:at], ":")
-	switch {
-	case at > end:
-		// The '@' is in the password or in a query value, and the two
-		// can't be told apart, so quote only the scheme. An earlier '@'
-		// ends the userinfo that url.Parse read, so return that password.
-		if i := strings.LastIndexByte(s[start:end], '@'); i >= 0 {
-			_, password, _ = strings.Cut(s[start:start+i], ":")
-		}
-		return s[:start], password
-	case !ok:
-		return s[:end], ""
-	default:
-		return s[:start] + user + ":xxxxx" + s[at:end], password
+	at += start
+	if at >= end || strings.IndexByte(s[at+1:], '@') >= 0 || strings.Contains(s[start:at], "/") {
+		return s[:start], false
 	}
+	user, _, hasPassword := strings.Cut(s[start:at], ":")
+	if !hasPassword {
+		return s[:end], true
+	}
+	return s[:start] + user + ":xxxxx" + s[at:end], true
 }
 
-// hiddenURLPart returns why parts can't be quoted in an error message, or ""
-// when the last of them is safe to show. A part with an '@' likely holds a
-// password that url.Parse split at an unescaped '/', '?' or '#'. A query with
-// a password= value may hold the rest of that password after an unescaped '&'.
-func hiddenURLPart(parts ...string) string {
-	for _, p := range parts {
-		if strings.Contains(p, "@") {
-			return "(not shown: it contains '@'; escape '/', '?' and '#' in the password)"
+// urlMayHoldPassword reports whether values in u may hold part of a password.
+// url.Parse splits a password with an unescaped '/', '?' or '#' into the path
+// or query (leaving an '@' there), and a query password with an unescaped '&'
+// into more query keys. Errors must then not quote values or keys from u.
+func urlMayHoldPassword(u *url.URL) bool {
+	if strings.Contains(u.Path, "@") || strings.Contains(u.RawQuery, "@") || strings.Contains(u.Fragment, "@") {
+		return true
+	}
+	// Read the keys from the raw query: u.Query drops a pair whose value has
+	// an invalid escape, and that value may be the password.
+	for _, pair := range strings.Split(u.RawQuery, "&") {
+		key, _, _ := strings.Cut(pair, "=")
+		if k, err := url.QueryUnescape(key); err == nil {
+			key = k
+		}
+		if strings.EqualFold(key, "password") {
+			return true
 		}
 	}
-	for _, p := range parts {
-		if strings.Contains(p, "password=") {
-			return "(not shown: the query has a password; escape '&' in it)"
-		}
-	}
-	return ""
+	return false
 }
 
-// quoteURLPart returns the last of parts for an error message, or the reason
-// it is left out.
-func quoteURLPart(parts ...string) string {
-	if hidden := hiddenURLPart(parts...); hidden != "" {
-		return hidden
+const hiddenURLValue = "(not shown: the URL may contain a password)"
+
+var (
+	errHiddenURL       = errors.New("malformed URL " + hiddenURLValue)
+	errHiddenURLEscape = errors.New("invalid URL escape")
+)
+
+// urlValue returns s for an error message, or a placeholder when the URL it
+// comes from may hold a password.
+func urlValue(hide bool, s string) string {
+	if hide {
+		return hiddenURLValue
 	}
-	return parts[len(parts)-1]
+	return s
 }
 
-// quoteURLError is quoteURLPart for an error that quotes the last of parts. A
+// urlValueError is urlValue for an error that quotes a value from the URL. A
 // *strconv.NumError keeps its type, so errors.As and errors.Is still work.
-func quoteURLError(err error, parts ...string) error {
-	hidden := hiddenURLPart(parts...)
-	if hidden == "" {
+func urlValueError(hide bool, err error) error {
+	if !hide {
 		return err
 	}
 	var numErr *strconv.NumError
 	if errors.As(err, &numErr) {
-		return &strconv.NumError{Func: numErr.Func, Num: hidden, Err: numErr.Err}
+		return &strconv.NumError{Func: numErr.Func, Num: hiddenURLValue, Err: numErr.Err}
 	}
-	return errors.New(hidden)
+	return errors.New(hiddenURLValue)
 }
 
 func setupTCPConn(u *url.URL) (*Options, error) {
 	o := &Options{Network: "tcp"}
+	hide := urlMayHoldPassword(u)
 
 	o.Username, o.Password = getUserPassword(u)
 
@@ -1173,15 +1183,15 @@ func setupTCPConn(u *url.URL) (*Options, error) {
 	case 1:
 		var err error
 		if o.DB, err = strconv.Atoi(f[0]); err != nil {
-			return nil, fmt.Errorf("redis: invalid database number: %s", quoteURLPart(strconv.Quote(f[0])))
+			return nil, fmt.Errorf("redis: invalid database number: %s", urlValue(hide, strconv.Quote(f[0])))
 		}
 		// A negative index parses fine but makes every connection fail on
 		// SELECT, so reject it when the URL is read.
 		if o.DB < 0 {
-			return nil, fmt.Errorf("redis: invalid database number: %q", f[0])
+			return nil, fmt.Errorf("redis: invalid database number: %s", urlValue(hide, strconv.Quote(f[0])))
 		}
 	default:
-		return nil, fmt.Errorf("redis: invalid URL path: %s", quoteURLPart(u.Path))
+		return nil, fmt.Errorf("redis: invalid URL path: %s", urlValue(hide, u.Path))
 	}
 
 	if u.Scheme == "rediss" {
@@ -1227,9 +1237,11 @@ func setupUnixConn(u *url.URL) (*Options, error) {
 }
 
 type queryOptions struct {
-	q   url.Values
-	raw string // u.RawQuery, checked by quoteURLPart before a value is quoted
-	err error
+	q url.Values
+	// hide is urlMayHoldPassword(u): leave values and keys from the URL out
+	// of every error built here.
+	hide bool
+	err  error
 }
 
 func (o *queryOptions) has(name string) bool {
@@ -1261,7 +1273,7 @@ func (o *queryOptions) int(name string) int {
 		return i
 	}
 	if o.err == nil {
-		o.err = fmt.Errorf("redis: invalid %s number: %s", name, quoteURLError(err, o.raw, s))
+		o.err = fmt.Errorf("redis: invalid %s number: %s", name, urlValueError(o.hide, err))
 	}
 	return 0
 }
@@ -1286,9 +1298,11 @@ func (o *queryOptions) dialerRetryTimeout() (time.Duration, func(int) time.Durat
 		s += "s"
 	}
 	d, err := time.ParseDuration(s)
-	// Check the sign too: ParseDuration rounds negative fractions of a
-	// nanosecond to zero, but those are still invalid configuration values.
-	if err == nil && strings.HasPrefix(s, "-") {
+	if err != nil {
+		err = urlValueError(o.hide, err)
+	} else if strings.HasPrefix(s, "-") {
+		// Check the sign too: ParseDuration rounds negative fractions of a
+		// nanosecond to zero, but those are still invalid configuration values.
 		err = errors.New("must be non-negative")
 	}
 	if err != nil {
@@ -1337,7 +1351,7 @@ func (o *queryOptions) duration(name string) time.Duration {
 		return dur
 	}
 	if o.err == nil {
-		o.err = fmt.Errorf("redis: invalid %s duration: %w", name, quoteURLError(err, o.raw, s))
+		o.err = fmt.Errorf("redis: invalid %s duration: %w", name, urlValueError(o.hide, err))
 	}
 	return 0
 }
@@ -1350,7 +1364,7 @@ func (o *queryOptions) bool(name string) bool {
 		return false
 	default:
 		if o.err == nil {
-			o.err = fmt.Errorf("redis: invalid %s boolean: expected true/false/1/0 or an empty string, got %s", name, quoteURLPart(o.raw, strconv.Quote(s)))
+			o.err = fmt.Errorf("redis: invalid %s boolean: expected true/false/1/0 or an empty string, got %s", name, urlValue(o.hide, strconv.Quote(s)))
 		}
 		return false
 	}
@@ -1367,16 +1381,17 @@ func (o *queryOptions) remaining() []string {
 
 // setupConnParams converts query parameters in u to option value in o.
 func setupConnParams(u *url.URL, o *Options) (*Options, error) {
-	q := queryOptions{q: u.Query(), raw: u.RawQuery}
+	hide := urlMayHoldPassword(u)
+	q := queryOptions{q: u.Query(), hide: hide}
 
 	// compat: a future major release may use q.int("db")
 	if tmp := q.string("db"); tmp != "" {
 		db, err := strconv.Atoi(tmp)
 		if err != nil {
-			return nil, fmt.Errorf("redis: invalid database number: %w", quoteURLError(err, u.RawQuery, tmp))
+			return nil, fmt.Errorf("redis: invalid database number: %w", urlValueError(hide, err))
 		}
 		if db < 0 {
-			return nil, fmt.Errorf("redis: invalid database number: %q", tmp)
+			return nil, fmt.Errorf("redis: invalid database number: %s", urlValue(hide, strconv.Quote(tmp)))
 		}
 		o.DB = db
 	}
@@ -1434,7 +1449,7 @@ func setupConnParams(u *url.URL, o *Options) (*Options, error) {
 
 	// any parameters left?
 	if r := q.remaining(); len(r) > 0 {
-		return nil, fmt.Errorf("redis: unexpected option: %s", quoteURLPart(u.RawQuery, strings.Join(r, ", ")))
+		return nil, fmt.Errorf("redis: unexpected option: %s", urlValue(hide, strings.Join(r, ", ")))
 	}
 
 	return o, nil
