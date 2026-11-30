@@ -313,7 +313,8 @@ type ClusterOptions struct {
 	// seen only on the next reload: periodic, or after errors from the old
 	// nodes. Until then commands still go to the old nodes. The default
 	// ClusterStateReloadInterval is 10 seconds with this option to keep that
-	// window short.
+	// window short. Open Pub/Sub connections stay on their node until they
+	// reconnect.
 	//
 	// Write cluster-safe code even while the endpoint is standalone: a
 	// standalone server accepts keys from any slot, a cluster does not.
@@ -4401,6 +4402,20 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...s
 }
 
 // maintenance notifications won't work here for now
+// channelLessPubSubNode picks the node for a Pub/Sub connection with no
+// channel to route by (pattern-only subscriptions). In a cluster any node
+// receives classic Pub/Sub messages, so a random node works. A
+// StandaloneFallback topology has one server: known nodes can still include
+// nodes from an old topology until GC, so use the fallback node.
+func (c *ClusterClient) channelLessPubSubNode(ctx context.Context) (*clusterNode, error) {
+	if c.opt.StandaloneFallback {
+		if state, err := c.state.Get(ctx); err == nil && state.standalone && len(state.Masters) > 0 {
+			return state.Masters[0], nil
+		}
+	}
+	return c.nodes.Random()
+}
+
 func (c *ClusterClient) pubSub() *PubSub {
 	var node *clusterNode
 	pubsub := &PubSub{
@@ -4435,7 +4450,7 @@ func (c *ClusterClient) pubSub() *PubSub {
 					}
 				}
 			} else {
-				node, err = c.nodes.Random()
+				node, err = c.channelLessPubSubNode(ctx)
 				if err != nil {
 					return nil, err
 				}

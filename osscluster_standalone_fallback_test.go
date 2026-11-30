@@ -454,6 +454,83 @@ func TestClusterStandaloneFallbackPrefersSeed(t *testing.T) {
 	}
 }
 
+// A pattern-only subscription has no channel to route by. After a downgrade
+// the known nodes still include the old cluster nodes until GC, so it must
+// use the fallback node, not a random known node.
+func TestClusterStandaloneFallbackPatternPubSub(t *testing.T) {
+	ctx := context.Background()
+
+	var seedAddr, oldAddr string
+	var downgraded atomic.Bool
+	var seedSubs, oldSubs atomic.Int32
+	reply := func(subs *atomic.Int32) func(args []string) string {
+		return func(args []string) string {
+			switch args[0] {
+			case "hello":
+				return "%0\r\n"
+			case "cluster":
+				if downgraded.Load() {
+					return clusterDisabledReply
+				}
+				if args[1] == "slots" {
+					return slotsReply(slotRange{0, 8191, seedAddr}, slotRange{8192, 16383, oldAddr})
+				}
+				return "-ERR unknown subcommand\r\n"
+			case "psubscribe":
+				subs.Add(1)
+				return ">3\r\n$10\r\npsubscribe\r\n$" + strconv.Itoa(len(args[1])) + "\r\n" + args[1] + "\r\n:1\r\n"
+			}
+			return "+OK\r\n"
+		}
+	}
+	seedAddr = newFallbackTestServer(t, reply(&seedSubs))
+	oldAddr = newFallbackTestServer(t, reply(&oldSubs))
+
+	client := newFallbackTestClient(t, &ClusterOptions{Addrs: []string{seedAddr}, StandaloneFallback: true})
+	state, err := client.state.Reload(ctx)
+	if err != nil || state.standalone || len(state.Masters) != 2 {
+		t.Fatalf("cluster state = %+v, %v; want 2 masters", state, err)
+	}
+	// Known nodes are the cluster nodes, as before the delayed GC.
+	client.nodes.GC(state.generation)
+
+	downgraded.Store(true)
+	if _, err := client.state.Reload(ctx); err != nil {
+		t.Fatalf("Reload() = %v", err)
+	}
+	assertStandaloneState(t, client, seedAddr)
+	if addrs, _ := client.nodes.Addrs(); !slices.Contains(addrs, oldAddr) {
+		t.Fatalf("known addrs %v do not include the old node; the test needs it", addrs)
+	}
+
+	// The first PSUBSCRIBE routes by the pattern's slot. A reconnect passes no
+	// channels, so it takes the channel-less path: count only those.
+	const subs = 30
+	for i := 0; i < subs; i++ {
+		pubsub := client.PSubscribe(ctx, "news.*")
+		waitForSubs(t, &seedSubs, &oldSubs, 2*i+1)
+		pubsub.mu.Lock()
+		pubsub.reconnect(ctx, errors.New("test reconnect"))
+		pubsub.mu.Unlock()
+		waitForSubs(t, &seedSubs, &oldSubs, 2*i+2)
+		_ = pubsub.Close()
+	}
+	if n := oldSubs.Load(); n != 0 {
+		t.Fatalf("%d of %d resubscribes went to the old node", n, subs)
+	}
+}
+
+func waitForSubs(t *testing.T, a, b *atomic.Int32, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for int(a.Load()+b.Load()) < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("got %d PSUBSCRIBE commands; want %d", a.Load()+b.Load(), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // Without MOVED, the periodic reload picks up the change.
 func TestClusterStandaloneFallbackPeriodicReload(t *testing.T) {
 	ctx := context.Background()
