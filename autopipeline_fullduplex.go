@@ -25,7 +25,7 @@ import (
 // when its reply lands. Latency is about 1 RTT; throughput saturates the pipe.
 //
 // Ordering: each goroutine's commands run in submit order. Order between
-// goroutines is not defined. The submit channel is MPSC and the connection is
+// goroutines is not defined. The submit queue is MPSC (fdQueue) and the connection
 // FIFO on the wire, so a command's position in the in-flight deque matches its
 // reply.
 //
@@ -38,11 +38,12 @@ import (
 // Pipeline: a command whose write landed but whose reply was lost can re-execute.
 // Only the unacked tail is ambiguous.
 //
-// Enable it with AutoPipelineOptions.FullDuplex. It runs on the ordered
-// single-shard faces of a standalone *Client with a pipeline pool. Tune it with
-// the FullDuplex* options (see their GoDoc). RESP3 push frames are demuxed inline.
-// Cluster support and window auto-tune are follow-ups (see
-// AP_ORDERED_FULLDUPLEX_DESIGN.md).
+// Enable it with AutoPipelineOptions.FullDuplex. It runs on the ordered faces
+// of a standalone *Client with a pipeline pool (see FullDuplexPipes for several
+// held connections) and, on a ClusterClient, natively per node (see
+// autopipeline_cluster_fd.go). Tune it with the FullDuplex* options (see their
+// GoDoc). RESP3 push frames are demuxed inline. Window auto-tune is a
+// follow-up.
 
 var errFDReaderGone = errors.New("redis: autopipeline full-duplex reader exited")
 
@@ -216,6 +217,11 @@ type fdReq struct {
 	// ctx is the caller's submit context, kept so the per-command OTel metric can
 	// be recorded against it (span/baggage correlation), mirroring process().
 	ctx context.Context
+	// ownerToken is the owner-supplied admission handle (see
+	// AutoPipelineOptions.fdOutcome), carried to the outcome report so an
+	// outcome that outlives a reselect of the same member settles in the
+	// episode it was admitted to. Zero for owners that do not account.
+	ownerToken fdOutcomeToken
 	// writtenOff is stamped at the command's FIRST flush to the wire and kept across
 	// replays; the reader uses write→reply as the command's operation duration for
 	// the OTel metric. Anchoring on the first write (not the last replay) makes the
@@ -722,7 +728,7 @@ type fdEngine struct {
 	// outcome, when set by the engine's owner (AutoPipelineOptions.fdOutcome),
 	// receives every command's final outcome the engine itself settles (see
 	// finish). Set once in newFDEngine.
-	outcome func(ctx context.Context, cmd Cmder, err error, grp *fdFailGroup)
+	outcome func(ctx context.Context, cmd Cmder, err error, grp *fdFailGroup, token fdOutcomeToken)
 	// ownerRetries / ownerRetryBudget: the owner's retry policy
 	// (AutoPipelineOptions.fdOwnerRetries / fdRetryBudget). When set,
 	// retryBudget returns ownerRetryBudget and a failed lease reroutes at once.
@@ -895,7 +901,7 @@ func (fd *fdEngine) finishGrouped(r fdReq, grp *fdFailGroup) {
 			r.batch.fdOutcomeOwed = true
 			r.batch.fdOutcomeGroup = grp
 		} else {
-			fd.reportOutcome(r.ctx, r.cmd, nil, grp)
+			fd.reportOutcome(r.ctx, r.cmd, nil, grp, r.ownerToken)
 		}
 	}
 	r.complete()
@@ -906,18 +912,26 @@ func (fd *fdEngine) finishGrouped(r fdReq, grp *fdFailGroup) {
 // can settle through up to three calls (failPipelines for the exhausted set,
 // failPipelines for the NoRetry tail, rerouteReqs), so it is charged once per
 // settle call (bounded per drop), not strictly once.
-type fdFailGroup struct{ charged, detected atomic.Bool }
+type fdFailGroup struct{ charged, detected sync.Map }
 
 // take reports whether the caller is the first to charge the group. A nil
 // group is never shared, so it always charges.
-func (g *fdFailGroup) take() bool {
-	return g == nil || g.charged.CompareAndSwap(false, true)
+func (g *fdFailGroup) take(gen uint64) bool {
+	if g == nil {
+		return true
+	}
+	_, loaded := g.charged.LoadOrStore(gen, struct{}{})
+	return !loaded
 }
 
 // takeDetector is take for a second per-event counter (the MultiDB failure
 // detector), charged independently of the first.
-func (g *fdFailGroup) takeDetector() bool {
-	return g == nil || g.detected.CompareAndSwap(false, true)
+func (g *fdFailGroup) takeDetector(gen uint64) bool {
+	if g == nil {
+		return true
+	}
+	_, loaded := g.detected.LoadOrStore(gen, struct{}{})
+	return !loaded
 }
 
 // fdGroupsByErr returns the failure group for each error of one settle: the
@@ -947,7 +961,7 @@ func fdGroupsByErr() func(err error) *fdFailGroup {
 // nil. The owner's callback and a custom Cmder's Err are user code running on
 // the reader or engine goroutine, so a panic is contained here (logged) and the
 // command still completes.
-func (fd *fdEngine) reportOutcome(ctx context.Context, cmd Cmder, err error, grp *fdFailGroup) {
+func (fd *fdEngine) reportOutcome(ctx context.Context, cmd Cmder, err error, grp *fdFailGroup, token fdOutcomeToken) {
 	defer func() {
 		if r := recover(); r != nil {
 			internal.Logger.Printf(context.Background(), "autopipeline: recovered full-duplex outcome panic: %v", r)
@@ -959,16 +973,17 @@ func (fd *fdEngine) reportOutcome(ctx context.Context, cmd Cmder, err error, grp
 		// itself.
 		err = cmd.rawErr()
 	}
-	fd.outcome(ctx, cmd, err, grp)
+	fd.outcome(ctx, cmd, err, grp, token)
 }
 
-// submit enqueues a command onto the ordered stream and returns its batch.
-// Blocks when the queue is full (backpressure) or bails if the engine is
-// closing. The caller (AutoPipeliner.submit) stamps setReady on the async face.
-// With process hooks installed a per-command host goroutine runs the hook chain
-// (see hostHook) and ctx parents its span; the hook-free path skips that
-// goroutine and channel entirely.
-func (fd *fdEngine) submit(ctx context.Context, cmd Cmder) *apBatch {
+// submitToken enqueues a command onto the ordered stream with the owner
+// admission token recorded on the request (see AutoPipelineOptions.fdOutcome)
+// and returns its batch. Blocks when the queue is full (backpressure) or bails
+// if the engine is closing. The caller (AutoPipeliner.submit) stamps setReady
+// on the async face. With process hooks installed a per-command host goroutine
+// runs the hook chain (see hostHook) and ctx parents its span; the hook-free
+// path skips that goroutine and channel entirely.
+func (fd *fdEngine) submitToken(ctx context.Context, cmd Cmder, token fdOutcomeToken) *apBatch {
 	if fd.ap.isClosed() {
 		cmd.SetErr(ErrClosed)
 		return completedBatch
@@ -991,14 +1006,14 @@ func (fd *fdEngine) submit(ctx context.Context, cmd Cmder) *apBatch {
 	} else {
 		b = newAPBatch()
 	}
-	req := fdReq{cmd: cmd, batch: b, hookDone: hookDone, ctx: ctx, attempts: 1}
+	req := fdReq{cmd: cmd, batch: b, hookDone: hookDone, ctx: ctx, attempts: 1, ownerToken: token}
 
-	// Send under RLock and re-check closed so a send can never win the race with
-	// run()'s shutdown drain (takeQueue: WLock, set closed, drain fd.ch). Once the
-	// final drain has run no new req can land in fd.ch, where it would never be
-	// completed and would hang its caller forever. A send blocked on a full channel
-	// is released by the ctx.Done() branch below, so holding the RLock cannot wedge
-	// the WLock.
+	// Enqueue under RLock and re-check closed so a submit can never win the race
+	// with run()'s shutdown drain (takeQueue: WLock, set closed, drain fd.q). Once
+	// the final drain has run no new req can land in fd.q, where it would never be
+	// completed and would hang its caller forever. A submitter parked on the full
+	// queue is released by its ctx.Done() arms — room only arrives when the writer
+	// takes a wave — so holding the RLock cannot wedge the WLock.
 	fd.submitMu.RLock()
 	if fd.closed {
 		fd.submitMu.RUnlock()
@@ -1038,7 +1053,7 @@ func (fd *fdEngine) submit(ctx context.Context, cmd Cmder) *apBatch {
 			// FullDuplex contract forbids it (see the FullDuplex field doc).
 			if hookDone != nil {
 				fd.hostWg.Add(1)
-				go fd.hostHook(ctx, cmd, b, hookDone)
+				go fd.hostHook(ctx, cmd, b, hookDone, token)
 			}
 			fd.submitMu.RUnlock()
 			return b
@@ -1088,7 +1103,7 @@ func (fd *fdEngine) submit(ctx context.Context, cmd Cmder) *apBatch {
 // hookDone, so an observing hook spans the command's real write→reply latency and
 // a hook that rewrites the result is honored before the waiter wakes. Each
 // command is reported individually (withProcessHook), not as a pipeline batch.
-func (fd *fdEngine) hostHook(ctx context.Context, cmd Cmder, b *apBatch, hookDone chan struct{}) {
+func (fd *fdEngine) hostHook(ctx context.Context, cmd Cmder, b *apBatch, hookDone chan struct{}, token fdOutcomeToken) {
 	// Declared first so it runs last: Close waits hostWg (via run()), and the host
 	// is done only after the recover defer below has also run.
 	defer fd.hostWg.Done()
@@ -1129,7 +1144,7 @@ func (fd *fdEngine) hostHook(ctx context.Context, cmd Cmder, b *apBatch, hookDon
 			}
 			internal.Logger.Printf(ctx, "autopipeline: recovered full-duplex hook panic: %v\n%s", r, debug.Stack())
 			if b.fdOutcomeOwed {
-				fd.reportOutcome(ctx, cmd, nil, b.fdOutcomeGroup)
+				fd.reportOutcome(ctx, cmd, nil, b.fdOutcomeGroup, token)
 			}
 			b.close()
 		}
@@ -1154,7 +1169,7 @@ func (fd *fdEngine) hostHook(ctx context.Context, cmd Cmder, b *apBatch, hookDon
 	fdSetErrSafe(cmd, err) // honor a hook that rewrote / short-circuited the result
 	if b.fdOutcomeOwed {
 		// The owner's report, on the chain's final result (see finish).
-		fd.reportOutcome(ctx, cmd, err, b.fdOutcomeGroup)
+		fd.reportOutcome(ctx, cmd, err, b.fdOutcomeGroup, token)
 	}
 	b.close() // now wake the waiter
 }
@@ -1191,6 +1206,15 @@ func (fd *fdEngine) emitMetricsGuarded(octx context.Context, emit func()) {
 	emit()
 }
 
+// recorder returns the owning client's recorder; an engine built without a
+// client (tests) records to the global recorder.
+func (fd *fdEngine) recorder() otel.Recorder {
+	if fd.client == nil {
+		return otel.Scoped(nil)
+	}
+	return fd.client.recorder()
+}
+
 // reportReplyMetrics runs the inline-completed command's user-settable metric
 // callbacks (OTel operation-duration; native error callback for a non-retryable
 // Redis error, reporting attempts-1 retries like processWithRetry) for parity
@@ -1198,10 +1222,16 @@ func (fd *fdEngine) emitMetricsGuarded(octx context.Context, emit func()) {
 // (panic containment; see there). gid is the calling goroutine's id, or 0 to
 // resolve it here: the reader passes its own, read once per session, because
 // curGoroutineID (runtime.Stack) once per reply capped the reader at about a
-// tenth of its throughput with OTel metrics on.
-func (fd *fdEngine) reportReplyMetrics(octx context.Context, req fdReq, e error, cn *pool.Conn, gid int64) {
+// tenth of its throughput with OTel metrics on. sampled reports that the
+// command's per-command samples (recordCommandSamples) were already recorded:
+// the Close-time flush runs commands through a pooled pipeline whose read loop
+// samples them, so only the duration is recorded here.
+func (fd *fdEngine) reportReplyMetrics(octx context.Context, req fdReq, e error, cn *pool.Conn, gid int64, sampled bool) {
+	if fd.client == nil { // an engine built without a client (tests) has nowhere to record
+		return
+	}
 	fd.emitMetricsGuarded(octx, func() {
-		if cb := otel.GetOperationDurationCallback(); cb != nil {
+		if otel.Enabled(fd.client.recorder()) {
 			// The reader has set req.cmd's final result but has NOT completed the
 			// batch yet — req.complete() runs only after this returns. A custom
 			// duration callback that reads its own command (cmd.Err()/cmd.String())
@@ -1221,13 +1251,15 @@ func (fd *fdEngine) reportReplyMetrics(octx context.Context, req fdReq, e error,
 				req.batch.addExecutor(gid)
 				defer req.batch.removeExecutor(gid)
 			}
-			cb(octx, fd.sinceWritten(req.writtenOff), req.cmd, req.attempts, e, cn, fd.client.opt.DB)
+			d := fd.sinceWritten(req.writtenOff)
+			if sampled {
+				fd.client.recorder().RecordOperationDuration(octx, d, req.cmd, req.attempts, e, cn, fd.client.opt.DB)
+			} else {
+				fd.client.recordCommand(octx, d, req.cmd, req.attempts, e, cn)
+			}
 		}
 		if e != nil {
-			if errorCallback := pool.GetMetricErrorCallback(); errorCallback != nil {
-				errorType, statusCode, isInternal := classifyCommandError(e)
-				errorCallback(octx, errorType, cn, statusCode, isInternal, req.attempts-1)
-			}
+			fd.client.recordCommandError(octx, e, cn, req.attempts-1)
 		}
 	})
 }
@@ -1432,7 +1464,7 @@ func (fd *fdEngine) runReplyReroutes(done chan struct{}) {
 			// Each reply is a failed attempt on this member: report it first,
 			// as rerouteReqs does; the owner's path settles the rerouted one.
 			if fd.outcome != nil {
-				fd.reportOutcome(r.req.ctx, r.req.cmd, r.cause, nil)
+				fd.reportOutcome(r.req.ctx, r.req.cmd, r.cause, nil, r.req.ownerToken)
 			}
 			reqs = append(reqs, r.req)
 		}
@@ -1569,7 +1601,7 @@ func (fd *fdEngine) run() {
 		case fdLeaseErr:
 			// Could not lease/init a connection for a new session (server down, pool
 			// saturated). Retry for a transient outage; once retries are exhausted,
-			// fail-fast the carry tail AND the fd.ch backlog rather than leaving accepted
+			// fail-fast the carry tail AND the fd.q backlog rather than leaving accepted
 			// commands buffered indefinitely, and stay alive to serve again once the
 			// server/pool recovers. Replaying the carry wholesale is safe: any SENT
 			// NoRetry was already failed by the split (a never-sent NoRetry in the carry
@@ -2129,12 +2161,18 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 					// is advanced, so recovery would re-own the already-consumed reply and
 					// replay it — a mutating command twice.
 					if req.pipelined {
-						// A pipelined command is measured with its batch, as in an
-						// ordinary pipeline (fdPipelineMetrics), not per command.
+						// A pipelined command's duration is measured with its batch, as
+						// in an ordinary pipeline (fdPipelineMetrics), not per command.
+						// Its samples are recorded here, per reply read, as the pooled
+						// read loops do: a batch read partly here and partly by the
+						// Close-time flush is then sampled once on each side.
 						req.batch.fdAttempts = req.attempts // published by complete()
 						req.batch.fdConn = cn
+						if e == nil && fd.client != nil && otel.Enabled(fd.client.recorder()) {
+							fd.emitMetricsGuarded(octx, func() { fd.client.recordCommandSamples(octx, req.cmd, cn) })
+						}
 					} else {
-						fd.reportReplyMetrics(octx, req, e, cn, readerGid)
+						fd.reportReplyMetrics(octx, req, e, cn, readerGid, false)
 					}
 					fd.finish(req) // wake the caller, or hand off to the hook host
 					done++
@@ -2532,7 +2570,7 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 
 	switch result {
 	case fdGraceful:
-		// Clean Close: flush the accepted-but-unwritten fd.ch backlog on this
+		// Clean Close: flush the accepted-but-unwritten fd.q backlog on this
 		// connection first, so Close honors "accepted ⇒ completes" instead of failing
 		// it ErrClosed, then let the reader drain every in-flight reply to a RESP
 		// boundary.
@@ -2547,7 +2585,7 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 			// per-command budget partition and the NoRetry split. Because ap.ctx
 			// is cancelled (this is Close), the eligible prefix is then executed by
 			// shutdownFlush on a fresh connection. That honors "accepted ⇒ completes"
-			// for the never-sent fd.ch backlog (attempts==1, never touched the dead
+			// for the never-sent fd.q backlog (attempts==1, never touched the dead
 			// socket) instead of failing it errFDReaderGone, while the NoRetry split
 			// still keeps a written-but-unacked NoRetry command from a second execution
 			// (it is failed by the split, never reaching shutdownFlush). takeRemaining
@@ -2819,7 +2857,7 @@ func fdBatchEnd(reqs []fdReq, start, maxBatch int, byteLimit int64) int {
 // fdBatchEndSafe is fdBatchEnd with a per-command recover. cmd.Args() (used by
 // cmdApproxBytes) is user code and may panic. A carried chunk can include commands
 // that never passed the serve loop's cmdApproxBytesSafe admission — the session-start
-// command handed straight from fd.ch (run() blocks on the first command and re-issues
+// command handed straight from fd.q (run() blocks on the first command and re-issues
 // it as carry) and an unacked tail carried between sessions — so a deterministic
 // panicking Args() can reach here; it must be contained WITHOUT tearing down a healthy
 // connection (nothing in the chunk is written yet, so the conn is not desynced). This
@@ -2868,8 +2906,9 @@ func fdBatchEndSafe(reqs []fdReq, start, maxBatch int, byteLimit int64) (end, ba
 //   - (suffix, errFDConnMoving): the connection was marked for handoff mid-replay
 //     on a still-alive connection. The unwritten suffix is returned OUT-OF-BAND
 //     (not pushed into inflight) so the caller can drain the already-written prefix
-//     to completion, REMOVE the moving connection, and replay ONLY the never-sent
-//     suffix on a fresh connection — the written prefix is not re-executed.
+//     to completion, PUT the connection back (the maintnotifications OnPut hook
+//     performs the seamless handoff — see errFDConnMoving), and replay ONLY the
+//     never-sent suffix on a fresh connection — the written prefix is not re-executed.
 //   - (suffix, errFDMaxHold): the LIVE connection was held past FullDuplexMaxHold
 //     mid-replay. Same out-of-band suffix handling as errFDConnMoving; the caller
 //     clean-recycles (drains the prefix, Puts the conn so the hold ends) and replays
@@ -2906,8 +2945,9 @@ func (fd *fdEngine) writeCarryChunked(bg context.Context, cn *pool.Conn, infligh
 		// large replay must not keep streaming to a moving node. The connection is
 		// still ALIVE, so return the unwritten suffix OUT-OF-BAND (do NOT push it into
 		// inflight): the caller drains the already-written prefix to completion (no
-		// re-execution), REMOVES the moving connection, and replays only the suffix on
-		// a fresh one. ShouldHandoff() is an atomic load, safe to poll here.
+		// re-execution), PUTS the connection back (the maintnotifications OnPut hook
+		// performs the handoff), and replays only the suffix on a
+		// fresh one. ShouldHandoff() is an atomic load, safe to poll here.
 		if cn.ShouldHandoff() {
 			return carry[i:], errFDConnMoving
 		}
@@ -2993,7 +3033,7 @@ func (fd *fdEngine) writeCarryChunked(bg context.Context, cn *pool.Conn, infligh
 		// Carry re-sizing uses cmd.Args() (user code), guarded by fdBatchEndSafe. A
 		// carried chunk CAN include commands that never passed the serve loop's
 		// cmdApproxBytesSafe admission — the session-start command taken straight from
-		// fd.ch (run() blocks on the first command and hands it in as carry) and an
+		// fd.q (run() blocks on the first command and hands it in as carry) and an
 		// unacked tail carried between sessions — so a deterministic panicking Args()
 		// can reach here. (The terminal Close backlog drained by takeQueue does NOT reach
 		// here; it flushes through shutdownFlush/flushReqs, whose own recover aborts the
@@ -3010,7 +3050,7 @@ func (fd *fdEngine) writeCarryChunked(bg context.Context, cn *pool.Conn, infligh
 				// writeBatch pushed carry[i:end] into inflight before the failed write (it
 				// was attempted — at-least-once — so the serialized prefix keeps its bumped count), but
 				// the suffix carry[end:] was never pushed. Push it too, or it sits in neither
-				// fd.ch nor inflight and its callers hang: on fdConnErr takeRemaining replays
+				// fd.q nor inflight and its callers hang: on fdConnErr takeRemaining replays
 				// it, on Close the caller fails it. It is only ever settled via failReqs or
 				// replayed — never completed inline by the reader — so its zero writtenOff
 				// never reaches the write→reply metric. carry[end:] was NEVER written, so
@@ -3242,10 +3282,11 @@ func (fd *fdEngine) failReqsAcct(reqs []fdReq, err error, account bool) {
 	// completion, so emit the native error callback per command. One classification
 	// for the whole set (every req fails with the same err), and no duration metric
 	// — many of these were never written.
-	errorCallback := pool.GetMetricErrorCallback()
+	rec := fd.recorder()
+	recordErrors := otel.Enabled(rec)
 	var errorType, statusCode string
 	var isInternal bool
-	if errorCallback != nil && len(reqs) > 0 {
+	if recordErrors && len(reqs) > 0 {
 		errorType, statusCode, isInternal = classifyCommandErrorGuarded(err)
 	}
 	// One settle: reqs failing with the same error share a failure group.
@@ -3266,7 +3307,7 @@ func (fd *fdEngine) failReqsAcct(reqs []fdReq, err error, account bool) {
 		}
 		// A pipelined command's failure is reported once for its batch
 		// (fdPipelineMetrics), as an ordinary pipeline does.
-		if errorCallback != nil && !reqs[i].pipelined {
+		if recordErrors && !reqs[i].pipelined {
 			octx := reqs[i].ctx
 			if octx == nil {
 				octx = context.Background()
@@ -3277,7 +3318,7 @@ func (fd *fdEngine) failReqsAcct(reqs []fdReq, err error, account bool) {
 			// panicking callback still lets THIS req and every later one settle below.
 			retries := max(0, reqs[i].attempts-1)
 			fd.emitMetricsGuarded(octx, func() {
-				errorCallback(octx, errorType, nil, statusCode, isInternal, retries)
+				rec.RecordError(octx, errorType, nil, statusCode, isInternal, retries)
 			})
 		}
 		if account {
@@ -3292,16 +3333,17 @@ func (fd *fdEngine) failReqsAcct(reqs []fdReq, err error, account bool) {
 	}
 }
 
-// takeQueue closes the submit gate and returns everything buffered in fd.ch. The
-// WLock blocks until in-flight submit sends finish (each either landed in fd.ch,
-// is drained below, or took its ctx.Done() branch), so after the drain no submit
+// takeQueue closes the submit gate and returns everything buffered in fd.q. The
+// WLock blocks until in-flight submits finish (each either landed in fd.q, is
+// drained below, or took its ctx.Done() branch), so after the drain no submit
 // can enqueue work that would be left un-completed.
 //
 // INVARIANT: every takeQueue call is a terminal shutdown drain — run() exits
 // right after, past a ctx-cancel check. Never call it on a non-close path: a
-// submit blocked on a full channel is unwedged only by its ctx.Done() branch, so
-// without a cancelled ctx the WLock deadlocks against the RLock held across that
-// send.
+// submitter parked on the full queue holds the RLock across its wait, and room
+// arrives only when the writer takes a wave — the writer is the goroutine stuck
+// in this WLock — so without a cancelled ctx the WLock deadlocks against that
+// RLock.
 func (fd *fdEngine) takeQueue() []fdReq {
 	fd.submitMu.Lock()
 	fd.closed = true
@@ -3313,7 +3355,7 @@ func (fd *fdEngine) takeQueue() []fdReq {
 }
 
 // shutdownFlush is the between-sessions Close flush: accepted commands in carry
-// (an unacked tail from a failed session, never re-leased) and in fd.ch
+// (an unacked tail from a failed session, never re-leased) and in fd.q
 // (accepted while no session held a connection) are executed on the client's
 // normal pipeline path, honoring the "accepted ⇒ completes" Close contract
 // instead of failing them ErrClosed just because Close won the race between
@@ -3494,7 +3536,7 @@ func (fd *fdEngine) rerouteReqs(bg context.Context, reqs []fdReq, cause error) {
 		grp := &fdFailGroup{}
 		for i := range reqs {
 			if reqs[i].sent {
-				fd.reportOutcome(reqs[i].ctx, reqs[i].cmd, cause, grp)
+				fd.reportOutcome(reqs[i].ctx, reqs[i].cmd, cause, grp, reqs[i].ownerToken)
 			}
 		}
 	}
@@ -3624,13 +3666,14 @@ func (fd *fdEngine) flushReqsVia(bg context.Context, reqs []fdReq, maxRetries in
 			// Per-command metrics, as the reader reports them inline: this path
 			// bypasses the reader. A pipelined command is measured with its
 			// batch (fdPipelineMetrics). Telemetry, so on both branches below;
-			// account only decides the owner's outcome report.
+			// account only decides the owner's outcome report. run's read loop
+			// already recorded the per-command samples (sampled=true).
 			if !reqs[j].pipelined {
 				octx := reqs[j].ctx
 				if octx == nil {
 					octx = bg
 				}
-				fd.reportReplyMetrics(octx, reqs[j], reqs[j].cmd.rawErr(), nil, 0)
+				fd.reportReplyMetrics(octx, reqs[j], reqs[j].cmd.rawErr(), nil, 0, true)
 			}
 			if account {
 				fd.finish(reqs[j])
@@ -3655,16 +3698,17 @@ func (fd *fdEngine) flushReqsVia(bg context.Context, reqs []fdReq, maxRetries in
 	return nil
 }
 
-// failQueue fails every command currently buffered in fd.ch with err WITHOUT
+// failQueue fails every command currently buffered in fd.q with err WITHOUT
 // closing the engine (unlike takeQueue, the shutdown drain, which sets closed).
 // Used on fdLeaseErr, where the carry goes through failReqs and this drains the
 // accepted backlog — both halves emit the native error metric. The engine stays
 // alive, so a command submitted after this returns is served once the
-// server/pool recovers, or failed when the next lease exhausts its retries. The
-// channel receive is safe against a concurrent submit send, so no lock is taken
-// here.
+// server/pool recovers, or failed when the next lease exhausts its retries.
+// drainAll takes the whole backlog under the queue's lock, so a submit racing
+// this drain either lands before it (failed here) or after it (queued).
 func (fd *fdEngine) failQueue(err error) {
-	errorCallback := pool.GetMetricErrorCallback()
+	rec := fd.recorder()
+	recordErrors := otel.Enabled(rec)
 	var errorType, statusCode string
 	var isInternal bool
 	classified := false
@@ -3677,7 +3721,7 @@ func (fd *fdEngine) failQueue(err error) {
 		fdSetErrSafe(r.cmd, err)
 		// A pipelined command's failure is reported once for its batch
 		// (fdPipelineMetrics), as in failReqs.
-		if errorCallback != nil && !r.pipelined {
+		if recordErrors && !r.pipelined {
 			if !classified {
 				errorType, statusCode, isInternal = classifyCommandErrorGuarded(err)
 				classified = true
@@ -3688,7 +3732,7 @@ func (fd *fdEngine) failQueue(err error) {
 			}
 			// Guarded per-req so a panicking callback still lets r.complete() run.
 			fd.emitMetricsGuarded(octx, func() {
-				errorCallback(octx, errorType, nil, statusCode, isInternal, 0)
+				rec.RecordError(octx, errorType, nil, statusCode, isInternal, 0)
 			})
 		}
 		fd.finish(r)
@@ -3696,7 +3740,7 @@ func (fd *fdEngine) failQueue(err error) {
 }
 
 // flushBacklogForClose is the graceful-Close flush: it stops new submits (sets
-// closed) and writes every command still buffered in fd.ch on the current
+// closed) and writes every command still buffered in fd.q on the current
 // connection, in the same MaxBatchSize/MaxBatchBytes chunks as normal writes, so
 // ACCEPTED commands complete instead of failing ErrClosed. The caller then
 // closeGraceful()s the deque so the reader drains these replies before exiting.

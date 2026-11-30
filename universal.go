@@ -128,13 +128,14 @@ type UniversalOptions struct {
 	// If <= 0, defaults to PoolSize. If > PoolSize, it will be capped at PoolSize.
 	MaxConcurrentDials int
 
-	PoolTimeout           time.Duration
-	MinIdleConns          int
-	MaxIdleConns          int
-	MaxActiveConns        int
-	ConnMaxIdleTime       time.Duration
-	ConnMaxLifetime       time.Duration
-	ConnMaxLifetimeJitter time.Duration
+	PoolTimeout                 time.Duration
+	MinIdleConns                int
+	MaxIdleConns                int
+	MaxActiveConns              int
+	ConnMaxIdleTime             time.Duration
+	ConnMaxLifetime             time.Duration
+	ConnMaxLifetimeJitter       time.Duration
+	ConnMaxLifetimeReapInterval time.Duration
 
 	TLSConfig *tls.Config
 
@@ -190,6 +191,11 @@ type UniversalOptions struct {
 
 	// MaintNotificationsConfig provides configuration for maintnotifications upgrades.
 	MaintNotificationsConfig *maintnotifications.Config
+
+	// OTelRecorder records this client's metrics instead of the global recorder
+	// installed by SetOTelRecorder. Every client built from these options and its pools are bound to it
+	// for their whole life. nil records to the global recorder.
+	OTelRecorder OTelRecorder
 
 	// ClientSideCacheConfig enables client-side caching when NewUniversalClient
 	// selects a standalone Client or ClusterClient. Cluster limits apply per node.
@@ -259,6 +265,7 @@ func (o *UniversalOptions) Cluster() *ClusterOptions {
 
 	return &ClusterOptions{
 		ClientSideCacheConfig:                  o.ClientSideCacheConfig,
+		OTelRecorder:                           o.OTelRecorder,
 		ClientSideCacheTrackingMode:            o.ClientSideCacheTrackingMode,
 		ClientSideCacheable:                    o.ClientSideCacheable,
 		ClientSideCacheStrategy:                o.ClientSideCacheStrategy,
@@ -304,16 +311,17 @@ func (o *UniversalOptions) Cluster() *ClusterOptions {
 		PipelinePoolSize:        o.PipelinePoolSize,
 		PipelineMinIdleConns:    o.PipelineMinIdleConns,
 
-		PoolFIFO:              o.PoolFIFO,
-		PoolSize:              o.PoolSize,
-		MaxConcurrentDials:    o.MaxConcurrentDials,
-		PoolTimeout:           o.PoolTimeout,
-		MinIdleConns:          o.MinIdleConns,
-		MaxIdleConns:          o.MaxIdleConns,
-		MaxActiveConns:        o.MaxActiveConns,
-		ConnMaxIdleTime:       o.ConnMaxIdleTime,
-		ConnMaxLifetime:       o.ConnMaxLifetime,
-		ConnMaxLifetimeJitter: o.ConnMaxLifetimeJitter,
+		PoolFIFO:                    o.PoolFIFO,
+		PoolSize:                    o.PoolSize,
+		MaxConcurrentDials:          o.MaxConcurrentDials,
+		PoolTimeout:                 o.PoolTimeout,
+		MinIdleConns:                o.MinIdleConns,
+		MaxIdleConns:                o.MaxIdleConns,
+		MaxActiveConns:              o.MaxActiveConns,
+		ConnMaxIdleTime:             o.ConnMaxIdleTime,
+		ConnMaxLifetime:             o.ConnMaxLifetime,
+		ConnMaxLifetimeJitter:       o.ConnMaxLifetimeJitter,
+		ConnMaxLifetimeReapInterval: o.ConnMaxLifetimeReapInterval,
 
 		TLSConfig: o.TLSConfig,
 
@@ -337,6 +345,7 @@ func (o *UniversalOptions) Failover() *FailoverOptions {
 
 	return &FailoverOptions{
 		ClientSideCacheConfig:                  o.ClientSideCacheConfig,
+		OTelRecorder:                           o.OTelRecorder,
 		ClientSideCacheTrackingMode:            o.ClientSideCacheTrackingMode,
 		ClientSideCacheable:                    o.ClientSideCacheable,
 		ClientSideCacheStrategy:                o.ClientSideCacheStrategy,
@@ -387,16 +396,17 @@ func (o *UniversalOptions) Failover() *FailoverOptions {
 		PipelinePoolSize:        o.PipelinePoolSize,
 		PipelineMinIdleConns:    o.PipelineMinIdleConns,
 
-		PoolFIFO:              o.PoolFIFO,
-		PoolSize:              o.PoolSize,
-		MaxConcurrentDials:    o.MaxConcurrentDials,
-		PoolTimeout:           o.PoolTimeout,
-		MinIdleConns:          o.MinIdleConns,
-		MaxIdleConns:          o.MaxIdleConns,
-		MaxActiveConns:        o.MaxActiveConns,
-		ConnMaxIdleTime:       o.ConnMaxIdleTime,
-		ConnMaxLifetime:       o.ConnMaxLifetime,
-		ConnMaxLifetimeJitter: o.ConnMaxLifetimeJitter,
+		PoolFIFO:                    o.PoolFIFO,
+		PoolSize:                    o.PoolSize,
+		MaxConcurrentDials:          o.MaxConcurrentDials,
+		PoolTimeout:                 o.PoolTimeout,
+		MinIdleConns:                o.MinIdleConns,
+		MaxIdleConns:                o.MaxIdleConns,
+		MaxActiveConns:              o.MaxActiveConns,
+		ConnMaxIdleTime:             o.ConnMaxIdleTime,
+		ConnMaxLifetime:             o.ConnMaxLifetime,
+		ConnMaxLifetimeJitter:       o.ConnMaxLifetimeJitter,
+		ConnMaxLifetimeReapInterval: o.ConnMaxLifetimeReapInterval,
 
 		TLSConfig: o.TLSConfig,
 
@@ -456,16 +466,17 @@ func (o *UniversalOptions) Simple() *Options {
 		PipelinePoolSize:        o.PipelinePoolSize,
 		PipelineMinIdleConns:    o.PipelineMinIdleConns,
 
-		PoolFIFO:              o.PoolFIFO,
-		PoolSize:              o.PoolSize,
-		MaxConcurrentDials:    o.MaxConcurrentDials,
-		PoolTimeout:           o.PoolTimeout,
-		MinIdleConns:          o.MinIdleConns,
-		MaxIdleConns:          o.MaxIdleConns,
-		MaxActiveConns:        o.MaxActiveConns,
-		ConnMaxIdleTime:       o.ConnMaxIdleTime,
-		ConnMaxLifetime:       o.ConnMaxLifetime,
-		ConnMaxLifetimeJitter: o.ConnMaxLifetimeJitter,
+		PoolFIFO:                    o.PoolFIFO,
+		PoolSize:                    o.PoolSize,
+		MaxConcurrentDials:          o.MaxConcurrentDials,
+		PoolTimeout:                 o.PoolTimeout,
+		MinIdleConns:                o.MinIdleConns,
+		MaxIdleConns:                o.MaxIdleConns,
+		MaxActiveConns:              o.MaxActiveConns,
+		ConnMaxIdleTime:             o.ConnMaxIdleTime,
+		ConnMaxLifetime:             o.ConnMaxLifetime,
+		ConnMaxLifetimeJitter:       o.ConnMaxLifetimeJitter,
+		ConnMaxLifetimeReapInterval: o.ConnMaxLifetimeReapInterval,
 
 		TLSConfig: o.TLSConfig,
 
@@ -476,6 +487,7 @@ func (o *UniversalOptions) Simple() *Options {
 		UnstableResp3:               o.UnstableResp3,
 		PushNotificationProcessor:   o.PushNotificationProcessor,
 		MaintNotificationsConfig:    o.MaintNotificationsConfig,
+		OTelRecorder:                o.OTelRecorder,
 		ClientSideCacheConfig:       o.ClientSideCacheConfig,
 		ClientSideCacheTrackingMode: o.ClientSideCacheTrackingMode,
 		ClientSideCacheable:         o.ClientSideCacheable,

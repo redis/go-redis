@@ -60,8 +60,8 @@ func (snh *NotificationHandler) HandlePushNotification(ctx context.Context, hand
 	}
 
 	// Record maintenance notification metric
-	if maintenanceCallback := pool.GetMetricMaintenanceNotificationCallback(); maintenanceCallback != nil {
-		if conn, ok := handlerCtx.Conn.(*pool.Conn); ok {
+	if conn, ok := handlerCtx.Conn.(*pool.Conn); ok {
+		if maintenanceCallback := pool.MetricsOf(conn).MaintenanceNotification; maintenanceCallback != nil {
 			maintenanceCallback(ctx, conn, notificationType)
 		}
 	}
@@ -147,7 +147,7 @@ func (snh *NotificationHandler) handleMoving(ctx context.Context, handlerCtx pus
 		// do this in a goroutine to avoid blocking the notification handler
 		// NOTE: This timer is started while parsing the notification, so the connection is not marked for handoff
 		// and there should be no possibility of a race condition or double handoff.
-		time.AfterFunc(time.Duration(timeS/2)*time.Second, func() {
+		time.AfterFunc(time.Duration(timeS)*time.Second/2, func() {
 			if poolConn == nil || poolConn.IsClosed() {
 				return
 			}
@@ -255,7 +255,7 @@ func (snh *NotificationHandler) handleMigrating(ctx context.Context, handlerCtx 
 	conn.SetRelaxedTimeout(snh.manager.config.RelaxedTimeout, snh.manager.config.RelaxedTimeout)
 
 	// Record relaxed timeout metric
-	if relaxedTimeoutCallback := pool.GetMetricConnectionRelaxedTimeoutCallback(); relaxedTimeoutCallback != nil {
+	if relaxedTimeoutCallback := pool.MetricsOf(conn).ConnectionRelaxedTimeout; relaxedTimeoutCallback != nil {
 		relaxedTimeoutCallback(ctx, 1, conn, PoolNameMain, "MIGRATING")
 	}
 
@@ -321,7 +321,7 @@ func (snh *NotificationHandler) handleFailingOver(ctx context.Context, handlerCt
 	conn.SetRelaxedTimeout(snh.manager.config.RelaxedTimeout, snh.manager.config.RelaxedTimeout)
 
 	// Record relaxed timeout metric
-	if relaxedTimeoutCallback := pool.GetMetricConnectionRelaxedTimeoutCallback(); relaxedTimeoutCallback != nil {
+	if relaxedTimeoutCallback := pool.MetricsOf(conn).ConnectionRelaxedTimeout; relaxedTimeoutCallback != nil {
 		relaxedTimeoutCallback(ctx, 1, conn, PoolNameMain, "FAILING_OVER")
 	}
 
@@ -390,6 +390,12 @@ func (snh *NotificationHandler) handleSMigrating(ctx context.Context, handlerCtx
 		internal.Logger.Printf(ctx, "%s", logs.RelaxedTimeoutDueToNotification(conn.GetID(), "SMIGRATING", snh.manager.config.RelaxedTimeout))
 	}
 	conn.SetRelaxedTimeout(snh.manager.config.RelaxedTimeout, snh.manager.config.RelaxedTimeout)
+
+	// Record relaxed timeout metric
+	if relaxedTimeoutCallback := pool.MetricsOf(conn).ConnectionRelaxedTimeout; relaxedTimeoutCallback != nil {
+		relaxedTimeoutCallback(ctx, 1, conn, PoolNameMain, "SMIGRATING")
+	}
+
 	return nil
 }
 

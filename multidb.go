@@ -379,6 +379,11 @@ type MultiDBOptions struct {
 	// stable member id. Delivered asynchronously (FIFO per database); do not
 	// rely on it running synchronously with the transition.
 	OnCircuitStateChanged func(dbID int, from, to string)
+
+	// OTelRecorder records this client's metrics instead of the global recorder
+	// installed by SetOTelRecorder. MultiDB-level metrics go to it, and member clients without their own OTelRecorder inherit it; their pools are bound to it
+	// for their whole life. nil records to the global recorder.
+	OTelRecorder OTelRecorder
 }
 
 const (
@@ -1134,6 +1139,46 @@ func scriptExistsArgs(hashes []string) []interface{} {
 		args = append(args, h)
 	}
 	return args
+}
+
+// ClusterSlotStats delegates to the active member so a cluster member asks
+// every master and merges the replies (see DBSize).
+func (c *MultiDBClient) ClusterSlotStats(ctx context.Context, startSlot, endSlot int) *ClusterSlotStatsCmd {
+	args := []interface{}{"cluster", "slot-stats", "slotsrange", startSlot, endSlot}
+	return c.clusterSlotStats(ctx, args, func(ctx context.Context, cc *ClusterClient) *ClusterSlotStatsCmd {
+		return cc.ClusterSlotStats(ctx, startSlot, endSlot)
+	})
+}
+
+// ClusterSlotStatsOrderBy delegates to the active member so a cluster member
+// asks every master and merges the replies (see DBSize).
+func (c *MultiDBClient) ClusterSlotStatsOrderBy(ctx context.Context, a *ClusterSlotStatsOrderByArgs) *ClusterSlotStatsCmd {
+	return c.clusterSlotStats(ctx, clusterSlotStatsOrderByArgs(a), func(ctx context.Context, cc *ClusterClient) *ClusterSlotStatsCmd {
+		return cc.ClusterSlotStatsOrderBy(ctx, a)
+	})
+}
+
+func (c *MultiDBClient) clusterSlotStats(
+	ctx context.Context, args []interface{}, run func(context.Context, *ClusterClient) *ClusterSlotStatsCmd,
+) *ClusterSlotStatsCmd {
+	db, err := c.controlTarget(ctx)
+	if err != nil {
+		cmd := NewClusterSlotStatsCmd(ctx, args...)
+		cmd.SetErr(err)
+		return cmd
+	}
+	if db != nil {
+		res := run(ctx, db.cc)
+		rewriteRemovedMemberErr(db, res, c.core.closed.Load())
+		return res
+	}
+	cmd := NewClusterSlotStatsCmd(ctx, args...)
+	_ = c.Process(withClusterControl(ctx, cmd, func(ctx context.Context, cc *ClusterClient) error {
+		res := run(ctx, cc)
+		cmd.SetVal(res.Val())
+		return res.Err()
+	}), cmd)
+	return cmd
 }
 
 // clusterControlKey marks a cluster control command (DBSize, ScriptLoad,

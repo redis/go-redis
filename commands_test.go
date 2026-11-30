@@ -161,6 +161,16 @@ var _ = Describe("Commands", func() {
 			Expect(time.Now()).To(BeTemporally("~", start.Add(wait), 3*time.Second))
 		})
 
+		It("should Wait with a sub-millisecond timeout", func() {
+			// WAIT ... 0 blocks until the replicas acknowledge, which never
+			// happens here: the timeout has to round up to 1ms, not down to 0.
+			start := time.Now()
+			val, err := rawClient.Wait(ctx, 1, 500*time.Microsecond).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal(int64(0)))
+			Expect(time.Since(start)).To(BeNumerically("<", 2*time.Second))
+		})
+
 		It("should WaitAOF", func() {
 			const waitAOF = 3 * time.Second
 
@@ -8348,6 +8358,29 @@ var _ = Describe("Commands", func() {
 			Expect(err).To(Equal(redis.Nil))
 		})
 
+		It("should XRead with a sub-millisecond Block", func() {
+			// BLOCK 0 waits forever: a positive Block below 1ms has to round
+			// up to 1ms, not down to 0.
+			start := time.Now()
+			_, err := client.XRead(ctx, &redis.XReadArgs{
+				Streams: []string{"stream", "$"},
+				Block:   500 * time.Microsecond,
+			}).Result()
+			Expect(err).To(Equal(redis.Nil))
+			Expect(time.Since(start)).To(BeNumerically("<", 2*time.Second))
+
+			Expect(client.XGroupCreate(ctx, "stream", "group", "$").Err()).NotTo(HaveOccurred())
+			start = time.Now()
+			_, err = client.XReadGroup(ctx, &redis.XReadGroupArgs{
+				Group:    "group",
+				Consumer: "consumer",
+				Streams:  []string{"stream", ">"},
+				Block:    500 * time.Microsecond,
+			}).Result()
+			Expect(err).To(Equal(redis.Nil))
+			Expect(time.Since(start)).To(BeNumerically("<", 2*time.Second))
+		})
+
 		It("should XRead with per-stream IDs", Label("NonRedisEnterprise"), func() {
 			_, err := client.XAdd(ctx, &redis.XAddArgs{Stream: "stream2", ID: "1-0", Values: map[string]interface{}{"alpha": "a"}}).Result()
 			Expect(err).NotTo(HaveOccurred())
@@ -9811,6 +9844,15 @@ var _ = Describe("Commands", func() {
 					Dist:      190.4424,
 					GeoHash:   3479099956230698,
 				},
+			}))
+
+			loc, err = client.GeoSearchLocation(ctx, "key1", &redis.GeoSearchLocationQuery{
+				GeoSearchQuery: q.GeoSearchQuery,
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(loc).To(Equal([]redis.GeoLocation{
+				{Name: "Catania"},
+				{Name: "Palermo"},
 			}))
 
 			v, err := client.ZRangeWithScores(ctx, "key2", 0, -1).Result()

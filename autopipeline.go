@@ -77,6 +77,11 @@ type AutoPipelineOptions struct {
 	// ordering, it is only allowed together with Unordered: true — otherwise the
 	// configuration is rejected (see Validate). This makes the trade-off
 	// explicit: you cannot accidentally lose ordering by raising concurrency.
+	//
+	// It only takes effect on the half-duplex path; under FullDuplex it has
+	// no effect: a value above 1 is rejected by Validate as a construction
+	// error. Full-duplex concurrency is governed instead by FullDuplexWindow
+	// (in-flight window per pipe) and FullDuplexPipes (parallel pipes).
 	MaxConcurrentBatches int
 
 	// Unordered must be set to true to allow MaxConcurrentBatches > 1. It is the
@@ -84,6 +89,12 @@ type AutoPipelineOptions struct {
 	// command ordering in exchange for throughput. With the default (false),
 	// MaxConcurrentBatches is forced to 1 (an ordered stream) and any value > 1
 	// is a configuration error.
+	//
+	// It only takes effect on the half-duplex path; under FullDuplex it has
+	// no effect: Validate rejects Unordered:true there as a construction
+	// error. To trade ordering for parallel wires under FullDuplex, raise
+	// FullDuplexPipes — that keeps per-first-key order rather than abandoning
+	// ordering entirely.
 	Unordered bool
 
 	// FullDuplex enables the ordered full-duplex dispatch path: one held
@@ -181,7 +192,7 @@ type AutoPipelineOptions struct {
 	//
 	// TODO(fullduplex): offer opt-in write-gating for blocking hooks — a per-client
 	// or per-command flag that waits for the hook to call next before enqueuing the
-	// command onto fd.ch, so a policy hook can veto the write, at the cost of the
+	// command onto fd.q, so a policy hook can veto the write, at the cost of the
 	// ~1-RTT concurrency for gated commands (observability-only hooks keep the fast
 	// path). Until then the short-circuit-does-not-block semantics above are
 	// intentional, not a bug.
@@ -316,9 +327,11 @@ type AutoPipelineOptions struct {
 	// (unexported). ctx is the command's submit context. grp, when non-nil,
 	// groups the reports of one settle call that carry the same error, so the
 	// owner can count per-event state (the breaker) once per settle call
-	// (fdFailGroup.take); a drop is bounded to a few such calls. See
+	// (fdFailGroup.take); a drop is bounded to a few such calls. token is the
+	// owner's admission handle carried from submit, so the owner can settle
+	// the outcome in the episode the command was admitted to. See
 	// fdEngine.finish.
-	fdOutcome func(ctx context.Context, cmd Cmder, err error, grp *fdFailGroup)
+	fdOutcome func(ctx context.Context, cmd Cmder, err error, grp *fdFailGroup, token fdOutcomeToken)
 
 	// fdOwnerRetries and fdRetryBudget are set internally by an owner that has
 	// its own retry policy (the MultiDB full-duplex router, from CommandRetries;
@@ -504,34 +517,20 @@ func DefaultBlockingAutoPipelineOptions() *AutoPipelineOptions {
 // call, not in NewClient.
 func (cfg *AutoPipelineOptions) Validate() error {
 	if cfg.FullDuplex {
-		// Full-duplex matches replies to commands by FIFO position on one connection,
-		// which Unordered / parallel batches break. Checked BEFORE the generic
-		// MaxConcurrentBatches rule so the message is FullDuplex-specific.
 		if cfg.Unordered {
-			return fmt.Errorf("redis: AutoPipelineOptions.FullDuplex requires an ordered stream " +
-				"(Unordered:false); full-duplex matches replies by in-flight FIFO position, which " +
-				"Unordered breaks")
+			return fmt.Errorf("redis: AutoPipelineOptions.Unordered must not be set with FullDuplex — " +
+				"it has no effect there and contradicts the mode: full-duplex matches replies by " +
+				"in-flight FIFO position on one connection, which an unordered stream breaks; for " +
+				"parallel wires use FullDuplexPipes")
 		}
 		if cfg.MaxConcurrentBatches > 1 {
-			return fmt.Errorf("redis: AutoPipelineOptions.FullDuplex requires MaxConcurrentBatches<=1 "+
-				"(an ordered single stream); got %d", cfg.MaxConcurrentBatches)
+			return fmt.Errorf("redis: AutoPipelineOptions.MaxConcurrentBatches=%d must not be set above 1 "+
+				"with FullDuplex — it has no effect there (full-duplex concurrency is governed by "+
+				"FullDuplexWindow per pipe and FullDuplexPipes); keep it at 0 (default) or 1",
+				cfg.MaxConcurrentBatches)
 		}
-		// A USER-set NumShards>1 contradicts FullDuplex the same way (one held FIFO
-		// connection is one stream); reject it rather than silently falling back to
-		// half-duplex. contentSharded is exempt: that flag is set by the CLUSTER
-		// wiring (never by users), where the silent fallback IS the documented
-		// behavior, since the options type cannot see the client type.
-		// NumShards>1 under FullDuplex means N engines, each holding its own
-		// connection, routed by key hash so per-key order still holds (see
-		// autopipeline_fd_shards.go). It is therefore no longer rejected here.
-		//
-		// This is one half of a TWO-SITED rule: the fdOn gate in
-		// newAutoPipeliner must relax with it. Relaxing only this check leaves
-		// full duplex silently OFF for NumShards>1 — commands fall through to
-		// the half-duplex shards, which are unordered, and a same-key
-		// write-then-read can read the stale value.
-		_ = cfg.contentSharded
 	}
+
 	if cfg.MaxConcurrentBatches > 1 && !cfg.Unordered {
 		return fmt.Errorf("redis: AutoPipelineOptions.MaxConcurrentBatches=%d requires Unordered:true "+
 			"(parallel batches do not preserve command ordering); set Unordered:true to allow it, "+
@@ -1355,11 +1354,10 @@ func newAutoPipeliner(pipeliner cmdableClient, config *AutoPipelineOptions, bloc
 	var fdClient *Client
 	fdOn := false
 	// NOT gated on nShards: NumShards>1 selects several engines rather than
-	// disabling full duplex. This is the second half of the two-sited rule
-	// noted in Validate — while this line also required nShards==1, a
+	// disabling full duplex. While this line also required nShards==1, a
 	// NumShards>1 caller got half-duplex round-robin shards instead of the
 	// ordered engine it asked for, silently.
-	if config.FullDuplex && !config.Unordered && config.MaxConcurrentBatches <= 1 {
+	if config.FullDuplex {
 		if c, ok := pipeliner.(*Client); ok && c.getPipelinePool() != nil {
 			fdOn, fdClient = true, c
 		}
@@ -1367,7 +1365,7 @@ func newAutoPipeliner(pipeliner cmdableClient, config *AutoPipelineOptions, bloc
 	// MultiDB full duplex forces NumShards to 1 (see the mdbFD branch below), so
 	// it is exempt here: rejecting first would make that coercion unreachable.
 	_, isMultiDB := pipeliner.(*MultiDBClient)
-	mdbFDReq := isMultiDB && config.FullDuplex && !config.Unordered && config.MaxConcurrentBatches <= 1
+	mdbFDReq := isMultiDB && config.FullDuplex
 	if config.NumShards > 1 && !config.Unordered && !blocking &&
 		!config.contentSharded && !fdOn && !mdbFDReq {
 		return nil, fmt.Errorf(
@@ -1443,7 +1441,7 @@ func newAutoPipeliner(pipeliner cmdableClient, config *AutoPipelineOptions, bloc
 	// routes past it.
 	var clusterFDCC *ClusterClient
 	clusterFDOn := false
-	if config.FullDuplex && !config.Unordered && config.MaxConcurrentBatches <= 1 {
+	if config.FullDuplex {
 		// The router always routes to the slot's MASTER node child (slotMasterNode).
 		// A client configured for replica routing — ReadOnly, RouteByLatency, or
 		// RouteRandomly — would have those options silently ignored under cluster FD,
@@ -1597,7 +1595,7 @@ func newAutoPipeliner(pipeliner cmdableClient, config *AutoPipelineOptions, bloc
 			sem:     internal.NewFIFOSemaphore(int32(permits)),
 		}
 		for j := range s.stripes {
-			// In full-duplex mode submissions go straight to the FD engine (fd.ch),
+			// In full-duplex mode submissions go straight to the FD engine (fd.q),
 			// or — on a cluster — to a per-node FD child (clusterFD); the shard
 			// queues are never enqueued to and no flusher drains them, so do NOT
 			// preallocate them to MaxBatchSize. Otherwise a large MaxBatchSize with
@@ -1866,6 +1864,18 @@ func (ap *AutoPipeliner) ScriptExists(ctx context.Context, hashes ...string) *Bo
 	return ap.pipeliner.ScriptExists(ctx, hashes...)
 }
 
+// ClusterSlotStats delegates to the underlying client (asks every master and
+// merges on ClusterClient).
+func (ap *AutoPipeliner) ClusterSlotStats(ctx context.Context, startSlot, endSlot int) *ClusterSlotStatsCmd {
+	return ap.pipeliner.ClusterSlotStats(ctx, startSlot, endSlot)
+}
+
+// ClusterSlotStatsOrderBy delegates to the underlying client (asks every
+// master and merges on ClusterClient).
+func (ap *AutoPipeliner) ClusterSlotStatsOrderBy(ctx context.Context, a *ClusterSlotStatsOrderByArgs) *ClusterSlotStatsCmd {
+	return ap.pipeliner.ClusterSlotStatsOrderBy(ctx, a)
+}
+
 // HImportPrepare, HImportDiscard and HImportDiscardAll are the remaining
 // cluster-wide overrides (see the delegation note above): ClusterClient fans
 // them out to every master and updates the shared fieldset registry, so
@@ -2047,7 +2057,7 @@ func runsOutsidePipeline(name string) bool {
 var blockingCommands = map[string]struct{}{
 	"blpop": {}, "brpop": {}, "brpoplpush": {},
 	"blmove": {}, "blmovem": {}, "blmpop": {},
-	"bzpopmin": {}, "bzpopmax": {}, "bzmpop": {},
+	"bzpopmin": {}, "bzpopmax": {}, "bzmpop": {}, "bzmove": {},
 	"wait": {}, "waitaof": {},
 	// MIGRATE blocks the source instance for up to its timeout.
 	"migrate": {},
@@ -2167,6 +2177,13 @@ func resetAutoPipelineCommand(cmd Cmder) {
 
 // submit queues a command without blocking and returns its completion future.
 func (ap *AutoPipeliner) submit(ctx context.Context, cmd Cmder) AutoFuture {
+	return ap.submitToken(ctx, cmd, fdOutcomeToken{})
+}
+
+// submitToken is submit with an owner admission token. Only an owner that
+// accounts full-duplex outcomes (the MultiDB router) supplies one; every other
+// caller uses submit and passes the zero token.
+func (ap *AutoPipeliner) submitToken(ctx context.Context, cmd Cmder, token fdOutcomeToken) AutoFuture {
 	if ap.captureCacheIntent {
 		cscBegin(ctx, cmd)
 	}
@@ -2250,7 +2267,7 @@ func (ap *AutoPipeliner) submit(ctx context.Context, cmd Cmder) AutoFuture {
 		// command's slot. The child is a standalone FD autopipeliner sharing this
 		// face's blocking flag, so its submit honors the same setReady/blocking
 		// contract — return its AutoFuture directly.
-		f := ap.clusterFD.submit(ctx, cmd)
+		f := ap.clusterFD.submitToken(ctx, cmd, token)
 		if f.batch == completedBatch {
 			resetAutoPipelineCommand(cmd)
 		}
@@ -2260,7 +2277,7 @@ func (ap *AutoPipeliner) submit(ctx context.Context, cmd Cmder) AutoFuture {
 		// Ordered full-duplex: stream on one held connection. enqueue's async
 		// setReady is replicated here since we bypass it. ctx is threaded so a
 		// per-command process-hook host can parent its span correctly.
-		b := ap.fdFor(cmd).submit(ctx, cmd)
+		b := ap.fdFor(cmd).submitToken(ctx, cmd, token)
 		if b == completedBatch {
 			resetAutoPipelineCommand(cmd)
 		}
@@ -3969,7 +3986,7 @@ func (ap *AutoPipeliner) fdPipelineHooked(ctx context.Context, cmds []Cmder) err
 func (ap *AutoPipeliner) fdPipelineExec(ctx context.Context, cmds []Cmder) error {
 	opt := ap.fd.client.opt
 	var start time.Time
-	if otel.GetPipelineOperationDurationCallback() != nil {
+	if otel.Enabled(ap.fd.client.recorder()) {
 		start = time.Now()
 	}
 	res, err := ap.fdPipelined(ctx, cmds)

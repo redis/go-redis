@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9/auth"
+	"github.com/redis/go-redis/v9/internal/otel"
 	"github.com/redis/go-redis/v9/internal/pool"
 	"github.com/redis/go-redis/v9/internal/proto"
 	"github.com/redis/go-redis/v9/maintnotifications"
@@ -611,9 +612,13 @@ func TestCommandMetadataViewLivePrecedence(t *testing.T) {
 }
 
 func TestCSCMetadataStoreSurvivesClone(t *testing.T) {
-	client := NewClient(&Options{CommandMetadata: &CommandMetadataConfig{
-		Mode: CommandMetadataPreferLive, Overrides: map[string]*CommandInfo{"get": nil},
-	}})
+	client := NewClient(&Options{
+		Protocol:        3,
+		ClientSideCache: NewLocalCache(CacheConfig{MaxEntries: 8}),
+		CommandMetadata: &CommandMetadataConfig{
+			Mode: CommandMetadataPreferLive, Overrides: map[string]*CommandInfo{"get": nil},
+		},
+	})
 	t.Cleanup(func() { _ = client.Close() })
 	clone := client.WithTimeout(time.Second)
 	if isCacheableInView(clone.metadataView(), makeCmd("get", "k")) {
@@ -1598,14 +1603,12 @@ func TestProcessCached_CoalescerBailCarriesAttempt(t *testing.T) {
 				callsMu sync.Mutex
 				calls   []errCall
 			)
-			pool.SetAllMetricCallbacks(&pool.MetricCallbacks{
-				Error: func(_ context.Context, _ string, cn *pool.Conn, _ string, _ bool, retries int) {
-					callsMu.Lock()
-					calls = append(calls, errCall{cn, retries})
-					callsMu.Unlock()
-				},
+			setTestErrorRecorder(func(_ context.Context, _ string, cn *pool.Conn, _ string, _ bool, retries int) {
+				callsMu.Lock()
+				calls = append(calls, errCall{cn, retries})
+				callsMu.Unlock()
 			})
-			t.Cleanup(func() { pool.SetAllMetricCallbacks(nil) })
+			t.Cleanup(func() { otel.SetGlobalRecorder(nil) })
 			failOnSession(f.mc, cn)
 			cmd, state, err := run(t, f.c, tc.start)
 			if err != sessErr {
@@ -5655,7 +5658,7 @@ func TestCSCPerformanceCompatibility(t *testing.T) {
 	if len(removed) != 0 || len(added) != 0 {
 		t.Fatalf("eligible commands changed: removed %v, added %v", removed, added)
 	}
-	if view.cscFingerprint != "7ae8e649835982e6b9c6718365bc8da4" {
+	if view.cscFingerprint != "4624cdeaed3bcbe281696bfcd11a4522" {
 		t.Fatalf("default CSC fingerprint changed: %s", view.cscFingerprint)
 	}
 	if path := os.Getenv("CSC_COMPATIBILITY_DUMP"); path != "" {

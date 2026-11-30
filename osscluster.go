@@ -98,6 +98,7 @@ type ClusterOptions struct {
 
 	// The maximum number of retries before giving up. Command is retried
 	// on network errors and MOVED/ASK redirects.
+	// -1 (not 0) disables retries. Any other negative value is treated as -1.
 	// Default is 3 retries.
 	MaxRedirects int
 
@@ -184,15 +185,21 @@ type ClusterOptions struct {
 	// each node's Options so the pipeline pool can widen its own dial cap.
 	MaxConcurrentDials int
 
-	PoolFIFO              bool
-	PoolSize              int // applies per cluster node and not for the whole cluster
-	PoolTimeout           time.Duration
-	MinIdleConns          int
-	MaxIdleConns          int
-	MaxActiveConns        int // applies per cluster node and not for the whole cluster
-	ConnMaxIdleTime       time.Duration
-	ConnMaxLifetime       time.Duration
-	ConnMaxLifetimeJitter time.Duration
+	// PoolSize applies per cluster node and not for the whole cluster.
+	// Zero and negative values are both treated the same way: they select the
+	// default pool size (5 * runtime.GOMAXPROCS(0)) for every node.
+	PoolSize       int
+	PoolFIFO       bool
+	PoolTimeout    time.Duration
+	MinIdleConns   int
+	MaxIdleConns   int
+	MaxActiveConns int // applies per cluster node and not for the whole cluster
+
+	// conn lifetime intervals
+	ConnMaxIdleTime             time.Duration
+	ConnMaxLifetime             time.Duration
+	ConnMaxLifetimeJitter       time.Duration
+	ConnMaxLifetimeReapInterval time.Duration
 
 	// ReadBufferSize is the size of the bufio.Reader buffer for each connection.
 	// Larger buffers can improve performance for commands that return large responses.
@@ -268,6 +275,11 @@ type ClusterOptions struct {
 	// Individual node clients handle other maintenance notifications (MOVING, MIGRATING, etc.).
 	MaintNotificationsConfig *maintnotifications.Config
 
+	// OTelRecorder records this client's metrics instead of the global recorder
+	// installed by SetOTelRecorder. Every node client and its pools are bound to it
+	// for their whole life. nil records to the global recorder.
+	OTelRecorder OTelRecorder
+
 	// CommandMetadata configures cluster-owned metadata for routing.
 	//
 	// Experimental: this API may change in a minor release.
@@ -286,10 +298,11 @@ type ClusterOptions struct {
 }
 
 func (opt *ClusterOptions) init() {
-	switch opt.MaxRedirects {
-	case -1:
+	// < 0, not == -1: the redirect loops run while attempt <= MaxRedirects, so
+	// a value below -1 would skip the first attempt and report success.
+	if opt.MaxRedirects < 0 {
 		opt.MaxRedirects = 0
-	case 0:
+	} else if opt.MaxRedirects == 0 {
 		opt.MaxRedirects = 3
 	}
 
@@ -307,7 +320,9 @@ func (opt *ClusterOptions) init() {
 		opt.DialerRetryTimeout = 100 * time.Millisecond
 	}
 
-	if opt.PoolSize == 0 {
+	// <= 0, not == 0: a negative size is copied into every node's pool and
+	// would panic there, so it selects the default like an unset value does.
+	if opt.PoolSize <= 0 {
 		opt.PoolSize = 5 * runtime.GOMAXPROCS(0)
 	}
 	// Do NOT normalize MaxConcurrentDials here. clientOptions() copies this value
@@ -481,7 +496,7 @@ func setupClusterQueryParams(u *url.URL, o *ClusterOptions) (*ClusterOptions, er
 	o.DisableIdentity = q.bool("disable_identity")
 	o.IdentitySuffix = q.string("identity_suffix")
 	o.PoolFIFO = q.bool("pool_fifo")
-	o.PoolSize = q.int("pool_size")
+	o.PoolSize = q.nonNegativeInt("pool_size")
 	o.MaxConcurrentDials = q.int("max_concurrent_dials")
 	o.MinIdleConns = q.int("min_idle_conns")
 	o.MaxIdleConns = q.int("max_idle_conns")
@@ -497,6 +512,7 @@ func setupClusterQueryParams(u *url.URL, o *ClusterOptions) (*ClusterOptions, er
 	if q.has("conn_max_lifetime_jitter") {
 		o.ConnMaxLifetimeJitter = min(q.duration("conn_max_lifetime_jitter"), o.ConnMaxLifetime)
 	}
+	o.ConnMaxLifetimeReapInterval = q.duration("conn_max_lifetime_reap_interval")
 	o.ConnMaxIdleTime = q.duration("conn_max_idle_time")
 	o.FailingTimeoutSeconds = q.int("failing_timeout_seconds")
 	if o.TLSConfig != nil && q.has("skip_verify") {
@@ -581,18 +597,19 @@ func (opt *ClusterOptions) clientOptions() *Options {
 
 		ContextTimeoutEnabled: opt.ContextTimeoutEnabled,
 
-		PoolFIFO:              opt.PoolFIFO,
-		PoolSize:              opt.PoolSize,
-		MaxConcurrentDials:    opt.MaxConcurrentDials,
-		PoolTimeout:           opt.PoolTimeout,
-		MinIdleConns:          opt.MinIdleConns,
-		MaxIdleConns:          opt.MaxIdleConns,
-		MaxActiveConns:        opt.MaxActiveConns,
-		ConnMaxIdleTime:       opt.ConnMaxIdleTime,
-		ConnMaxLifetime:       opt.ConnMaxLifetime,
-		ConnMaxLifetimeJitter: opt.ConnMaxLifetimeJitter,
-		ReadBufferSize:        opt.ReadBufferSize,
-		WriteBufferSize:       opt.WriteBufferSize,
+		PoolFIFO:                    opt.PoolFIFO,
+		PoolSize:                    opt.PoolSize,
+		MaxConcurrentDials:          opt.MaxConcurrentDials,
+		PoolTimeout:                 opt.PoolTimeout,
+		MinIdleConns:                opt.MinIdleConns,
+		MaxIdleConns:                opt.MaxIdleConns,
+		MaxActiveConns:              opt.MaxActiveConns,
+		ConnMaxIdleTime:             opt.ConnMaxIdleTime,
+		ConnMaxLifetime:             opt.ConnMaxLifetime,
+		ConnMaxLifetimeJitter:       opt.ConnMaxLifetimeJitter,
+		ConnMaxLifetimeReapInterval: opt.ConnMaxLifetimeReapInterval,
+		ReadBufferSize:              opt.ReadBufferSize,
+		WriteBufferSize:             opt.WriteBufferSize,
 
 		PipelineReadBufferSize:  opt.PipelineReadBufferSize,
 		PipelineWriteBufferSize: opt.PipelineWriteBufferSize,
@@ -613,6 +630,7 @@ func (opt *ClusterOptions) clientOptions() *Options {
 		cscMetadataSource:         opt.cscMetadataSource,
 		MaintNotificationsConfig:  maintNotificationsConfig,
 		PushNotificationProcessor: opt.PushNotificationProcessor,
+		OTelRecorder:              opt.OTelRecorder,
 	}
 }
 
@@ -645,6 +663,13 @@ func newClusterNodeWithNodeAddress(clOpt *ClusterOptions, addr, nodeAddress stri
 	}
 	if opt.WriteTimeout == 0 {
 		opt.WriteTimeout = -1
+	}
+	// Same for the retry backoffs: -1 (no backoff) arrives here as 0.
+	if opt.MinRetryBackoff == 0 {
+		opt.MinRetryBackoff = -1
+	}
+	if opt.MaxRetryBackoff == 0 {
+		opt.MaxRetryBackoff = -1
 	}
 	node := clusterNode{
 		Client: clOpt.NewClient(opt),
@@ -1362,6 +1387,10 @@ func clusterShardNodeAddr(node Node, origin string, tlsEnabled bool) (string, er
 }
 
 func replaceLoopbackHost(nodeAddr, originHost string) string {
+	// No origin (ClusterOptions.ClusterSlots): there is no host to substitute.
+	if originHost == "" {
+		return nodeAddr
+	}
 	nodeHost, nodePort, err := net.SplitHostPort(nodeAddr)
 	if err != nil {
 		return nodeAddr
@@ -1790,14 +1819,19 @@ func (c *clusterState) slotShardPickerSlaveNode(slot int, shardPicker routing.Sh
 	}
 
 	// nodes[0] is master, nodes[1:] are slaves
-	// First, try all slave nodes for this slot using ShardPicker order
+	// First, try all slave nodes for this slot, starting at the ShardPicker's
+	// choice. Asking the picker again may repeat a slave and skip a healthy one.
 	slaves := nodes[1:]
 	if len(slaves) > 0 {
-		for i := 0; i < len(slaves); i++ {
-			idx := shardPicker.Next(len(slaves))
+		idx := shardPicker.Next(len(slaves))
+		for range slaves {
 			slave := slaves[idx]
 			if c.nodeOnline(slave) && !slave.Failing() && !slave.Loading() {
 				return slave, nil
+			}
+			idx++
+			if idx == len(slaves) {
+				idx = 0
 			}
 		}
 	}
@@ -1987,6 +2021,7 @@ func (c *clusterStateHolder) ReloadOrGet(ctx context.Context) (*clusterState, er
 // multiple goroutines.
 type ClusterClient struct {
 	opt             *ClusterOptions
+	rec             otel.Recorder // cluster-level metrics (redirects, pipelines); see clientRecorder
 	nodes           *clusterNodes
 	state           *clusterStateHolder
 	cmdMeta         *commandMetadataStore
@@ -2015,9 +2050,28 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 		panic("redis: NewClusterClient nil options")
 	}
 	opt.cscCustomFactory = opt.NewClient != nil
+	orig := *opt
 	opt.init()
 	// Preserve caller-visible defaults before taking the private CSC snapshot.
 	optCopy := *opt
+	// init turns a disabled (negative) value into 0, which a second
+	// NewClusterClient call with the same options would read as unset and
+	// replace with the default. Keep what the caller set.
+	if orig.MaxRedirects < 0 {
+		opt.MaxRedirects = orig.MaxRedirects
+	}
+	if orig.ReadTimeout == -1 {
+		opt.ReadTimeout = -1
+	}
+	if orig.WriteTimeout == -1 {
+		opt.WriteTimeout = -1
+	}
+	if orig.MinRetryBackoff == -1 {
+		opt.MinRetryBackoff = -1
+	}
+	if orig.MaxRetryBackoff == -1 {
+		opt.MaxRetryBackoff = -1
+	}
 	if opt.ClientSideCacheConfig != nil {
 		cfg := *opt.ClientSideCacheConfig
 		optCopy.ClientSideCacheConfig = &cfg
@@ -2033,6 +2087,7 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 
 	c := &ClusterClient{
 		opt:             opt,
+		rec:             scopedRecorder(opt.OTelRecorder),
 		nodes:           newClusterNodes(opt),
 		himport:         newHImportRegistry(),
 		autopipelinerMu: &sync.Mutex{},
@@ -2196,6 +2251,7 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 	var moved bool
 	var ask bool
 	var lastErr error
+	var exhaustedEndpoints map[string]error
 	needsInitialNode := c.opt.DisableRoutingPolicies || decision.policy == nil ||
 		decision.policy.Request == routing.ReqDefault
 	for attempt := 0; attempt <= c.opt.MaxRedirects; attempt++ {
@@ -2230,6 +2286,23 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 				}
 				return err
 			}
+		}
+
+		var dialExhausted *atomic.Bool
+		if node != nil {
+			endpoint := node.Client.opt.Addr
+			if err := exhaustedEndpoints[endpoint]; err != nil {
+				lastErr = err
+				if ctx.Err() != nil || cmd.NoRetry() || attempt == c.opt.MaxRedirects {
+					return lastErr
+				}
+				// The slot owner can change during failover. Reselect within
+				// the retry budget without dialing this address again.
+				node = nil
+				moved, ask = false, false
+				continue
+			}
+			ctx, dialExhausted = node.Client.captureFixedDialExhaustion(ctx)
 		}
 
 		if (newPolicy || c.opt.cscCustomFactory) && node != nil {
@@ -2274,6 +2347,54 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 		if errors.As(lastErr, &fanoutErr) {
 			return fanoutErr.err
 		}
+		if specialErr, ok := lastErr.(*clusterSpecialDialExhausted); ok {
+			if specialErr.node != nil {
+				specialErr.node.MarkAsFailing()
+				c.state.LazyReload()
+			}
+			if specialErr.canReselect && specialErr.node != nil && !cmd.NoRetry() && ctx.Err() == nil && attempt < c.opt.MaxRedirects {
+				if exhaustedEndpoints == nil {
+					exhaustedEndpoints = make(map[string]error)
+				}
+				exhaustedEndpoints[specialErr.node.Client.opt.Addr] = specialErr.err
+				// A raw, unpinned SCAN can try another eligible node, but never
+				// re-dial an endpoint already exhausted by this invocation.
+				node = nil
+				if state, err := c.state.Get(ctx); err == nil {
+					candidates := state.Masters
+					if c.opt.ReadOnly && decision.readOnly && decision.policyFromMetadata {
+						// Match ordinary keyless SCAN routing without mutating the topology.
+						candidates = append(append([]*clusterNode(nil), candidates...), state.Slaves...)
+					}
+					for _, candidate := range candidates {
+						if _, failed := exhaustedEndpoints[candidate.Client.opt.Addr]; !failed {
+							node = candidate
+							break
+						}
+					}
+					if node != nil {
+						moved, ask = false, false
+						continue
+					}
+				}
+			}
+			return specialErr.err
+		}
+		if dialExhausted != nil && dialExhausted.Load() {
+			if ctx.Err() != nil || cmd.NoRetry() || attempt == c.opt.MaxRedirects {
+				return lastErr
+			}
+			// A dial failure after MOVED/ASK needs normal retry backoff.
+			moved, ask = false, false
+			if exhaustedEndpoints == nil {
+				exhaustedEndpoints = make(map[string]error)
+			}
+			exhaustedEndpoints[node.Client.opt.Addr] = lastErr
+			node.MarkAsFailing()
+			c.state.LazyReload()
+			node = nil
+			continue
+		}
 		// Fan-out may reject the topology before selecting any target. Only
 		// retry before dispatch; the execution-error guard above prevents replay.
 		if c.reloadTopologyForRetry(ctx, lastErr, attempt) {
@@ -2303,7 +2424,7 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 			redirected = true
 			c.state.LazyReload()
 
-			recordClusterRedirectMetric(ctx, ask)
+			c.recordClusterRedirectMetric(ctx, ask)
 
 			var err error
 			node, err = c.nodes.GetOrCreate(redirectAddr(addr, redirectFrom, servingEp))
@@ -2473,11 +2594,18 @@ func (c *ClusterClient) PoolStats() *PoolStats {
 		acc.Misses += s.Misses
 		acc.Timeouts += s.Timeouts
 		acc.WaitCount += s.WaitCount
+		acc.Unusable += s.Unusable
 		acc.WaitDurationNs += s.WaitDurationNs
 
 		acc.TotalConns += s.TotalConns
 		acc.IdleConns += s.IdleConns
 		acc.StaleConns += s.StaleConns
+		acc.PendingRequests += s.PendingRequests
+
+		pub := client.pubSubPool.Stats()
+		acc.PubSubStats.Created += pub.Created
+		acc.PubSubStats.Untracked += pub.Untracked
+		acc.PubSubStats.Active += pub.Active
 
 		// The dedicated pipeline pool is now created per node by default; fold its
 		// stats into acc.PipelineStats so cluster monitoring reflects it too.
@@ -2487,10 +2615,12 @@ func (c *ClusterClient) PoolStats() *PoolStats {
 			pipe.Misses += ps.Misses
 			pipe.Timeouts += ps.Timeouts
 			pipe.WaitCount += ps.WaitCount
+			pipe.Unusable += ps.Unusable
 			pipe.WaitDurationNs += ps.WaitDurationNs
 			pipe.TotalConns += ps.TotalConns
 			pipe.IdleConns += ps.IdleConns
 			pipe.StaleConns += ps.StaleConns
+			pipe.PendingRequests += ps.PendingRequests
 			havePipe = true
 		}
 	}
@@ -2962,8 +3092,8 @@ func (c *ClusterClient) processPipeline(ctx context.Context, cmds []Cmder) error
 func (c *ClusterClient) processPipelineRetries(ctx context.Context, cmds []Cmder, maxRedirects int) error {
 	// Only call time.Now() if pipeline operation duration callback is set to avoid overhead
 	var operationStart time.Time
-	pipelineOpDurationCallback := otel.GetPipelineOperationDurationCallback()
-	if pipelineOpDurationCallback != nil {
+	recordDuration := otel.Enabled(c.recorder())
+	if recordDuration {
 		operationStart = time.Now()
 	}
 	totalAttempts := 0
@@ -2986,9 +3116,9 @@ func (c *ClusterClient) processPipelineRetries(ctx context.Context, cmds []Cmder
 	if mapErr != nil {
 		err := mapErr
 		setCmdsErr(cmds, err)
-		if pipelineOpDurationCallback != nil {
+		if recordDuration {
 			operationDuration := time.Since(operationStart)
-			pipelineOpDurationCallback(ctx, operationDuration, "PIPELINE", len(cmds), 1, err, nil, 0)
+			c.recorder().RecordPipelineOperationDuration(ctx, operationDuration, "PIPELINE", len(cmds), 1, err, nil, 0)
 		}
 		return err
 	}
@@ -2999,9 +3129,9 @@ func (c *ClusterClient) processPipelineRetries(ctx context.Context, cmds []Cmder
 		if attempt > 0 {
 			if err := internal.Sleep(ctx, c.retryBackoff(attempt)); err != nil {
 				setCmdsErr(cmds, err)
-				if pipelineOpDurationCallback != nil {
+				if recordDuration {
 					operationDuration := time.Since(operationStart)
-					pipelineOpDurationCallback(ctx, operationDuration, "PIPELINE", len(cmds), totalAttempts, err, nil, 0)
+					c.recorder().RecordPipelineOperationDuration(ctx, operationDuration, "PIPELINE", len(cmds), totalAttempts, err, nil, 0)
 				}
 				return err
 			}
@@ -3027,13 +3157,13 @@ func (c *ClusterClient) processPipelineRetries(ctx context.Context, cmds []Cmder
 	}
 
 	// Record pipeline operation duration
-	if pipelineOpDurationCallback != nil {
+	if recordDuration {
 		operationDuration := time.Since(operationStart)
 		finalErr := cmdsFirstErr(cmds)
 		if finalErr == nil {
 			finalErr = lastErr
 		}
-		pipelineOpDurationCallback(ctx, operationDuration, "PIPELINE", len(cmds), totalAttempts, finalErr, nil, 0)
+		c.recorder().RecordPipelineOperationDuration(ctx, operationDuration, "PIPELINE", len(cmds), totalAttempts, finalErr, nil, 0)
 	}
 
 	return cmdsFirstErr(cmds)
@@ -3233,15 +3363,37 @@ func (c *ClusterClient) processPipelineNode(
 		// otherwise, preserving the previous behavior. entered distinguishes
 		// an acquisition failure (fn never ran) from an execution error.
 		entered := false
-		err := node.Client.withPipelineConn(ctx, func(ctx context.Context, cn *pool.Conn) error {
+		attemptCtx, dialExhausted := node.Client.captureFixedPipelineDialExhaustion(ctx)
+		err := node.Client.withPipelineConn(attemptCtx, func(ctx context.Context, cn *pool.Conn) error {
 			entered = true
 			return c.processPipelineNodeConn(ctx, node, cn, cmds, failedCmds, route)
 		})
+		if entered && dialExhausted != nil {
+			dialExhausted.Store(false)
+		}
 		if err != nil && !entered {
-			if !isContextError(err) {
+			if dialExhausted != nil && dialExhausted.Load() {
+				// The endpoint's entire dial sequence failed, but a read-only
+				// batch may recover on a healthy replica or the master. Remap
+				// without ever retrying the exhausted endpoint itself.
 				node.MarkAsFailing()
+				c.state.LazyReload()
+				if !cmdsContainNoRetry(cmds) {
+					remapped := newCmdsMap()
+					if c.mapCmdsByNodeInView(ctx, remapped, cmds, route) == nil {
+						for next, batch := range remapped.m {
+							if next.Client.opt.Addr != node.Client.opt.Addr {
+								failedCmds.Add(next, batch...)
+							}
+						}
+					}
+				}
+			} else {
+				if !isContextError(err) {
+					node.MarkAsFailing()
+				}
+				_ = c.mapCmdsByNodeInView(ctx, failedCmds, cmds, route)
 			}
-			_ = c.mapCmdsByNodeInView(ctx, failedCmds, cmds, route)
 			setCmdsErr(cmds, err)
 		}
 		return err
@@ -3386,6 +3538,7 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 		})
 	}
 
+	samples := otel.Enabled(node.Client.recorder())
 	for i, cmd := range cmds {
 		if flags != nil && flags[i] != 0 {
 			if err := node.Client.readCSCPipelinePrefix(ctx, cn, rd); err != nil {
@@ -3407,6 +3560,9 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 		cmd.SetErr(err)
 
 		if err == nil {
+			if samples {
+				node.Client.recordCommandSamplesGuarded(ctx, cmd, cn)
+			}
 			continue
 		}
 
@@ -3592,19 +3748,19 @@ var errTxDirtyConn = errors.New("redis: connection has unread transaction replie
 
 func (c *ClusterClient) processTxPipeline(ctx context.Context, cmds []Cmder) (retErr error) {
 	var operationStart time.Time
-	pipelineOpDurationCallback := otel.GetPipelineOperationDurationCallback()
-	if pipelineOpDurationCallback != nil {
+	recordDuration := otel.Enabled(c.recorder())
+	if recordDuration {
 		operationStart = time.Now()
 	}
 	totalAttempts := 0
 	var lastErr error
 
 	defer func() {
-		if pipelineOpDurationCallback == nil {
+		if !recordDuration {
 			return
 		}
 		finalErr := cmp.Or(retErr, cmdsFirstErr(cmds), lastErr)
-		pipelineOpDurationCallback(ctx, time.Since(operationStart), "MULTI", len(cmds), totalAttempts, finalErr, nil, 0)
+		c.recorder().RecordPipelineOperationDuration(ctx, time.Since(operationStart), "MULTI", len(cmds), totalAttempts, finalErr, nil, 0)
 	}()
 
 	// Trim multi .. exec.
@@ -3836,7 +3992,8 @@ func (c *ClusterClient) processTxPipelineNode(
 		// connection release exactly like the explicit releaseConn did:
 		// redis errors keep the conn poolable, unread replies poison it.
 		entered := false
-		err := node.Client.withPipelineConn(ctx, func(ctx context.Context, cn *pool.Conn) error {
+		attemptCtx, dialExhausted := node.Client.captureFixedPipelineDialExhaustion(ctx)
+		err := node.Client.withPipelineConn(attemptCtx, func(ctx context.Context, cn *pool.Conn) error {
 			entered = true
 			outcome = c.processTxPipelineNodeConn(ctx, node, cn, wire, cmds, asking)
 			connErr := outcome.err
@@ -3854,7 +4011,9 @@ func (c *ClusterClient) processTxPipelineNode(
 		})
 		if !entered && err != nil {
 			// Connection acquisition failed — fn never ran.
-			if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) {
+			if dialExhausted != nil && dialExhausted.Load() {
+				outcome = &txOutcome{kind: txFatal, err: err}
+			} else if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) {
 				outcome = &txOutcome{kind: txRetryConn, err: err}
 			} else {
 				outcome = &txOutcome{kind: txFatal, err: err}
@@ -4181,7 +4340,8 @@ func (c *ClusterClient) pubSub() *PubSub {
 	var node *clusterNode
 	pubsub := &PubSub{
 		opt: c.opt.clientOptions(),
-		newConn: func(ctx context.Context, addr string, channels []string) (*pool.Conn, error) {
+		rec: c.rec,
+		newConn: func(ctx context.Context, addr string, channels []string, onInit ...func(*pool.Conn)) (*pool.Conn, error) {
 			if node != nil {
 				panic("node != nil")
 			}
@@ -4215,7 +4375,7 @@ func (c *ClusterClient) pubSub() *PubSub {
 					return nil, err
 				}
 			}
-			cn, err := node.Client.newPubSubConn(ctx, node.Client.opt.Addr, channels)
+			cn, err := node.Client.newPubSubConn(ctx, node.Client.opt.Addr, channels, onInit...)
 			if err != nil {
 				node = nil
 				return nil, err

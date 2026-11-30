@@ -2,6 +2,7 @@ package hscan
 
 import (
 	"math"
+	"net"
 	"reflect"
 	"strconv"
 	"strings"
@@ -276,7 +277,7 @@ func TestScanOmitsUntaggedFields(t *testing.T) {
 	var d data
 
 	if err := Scan(&d, i{"empty", "omit", "string"}, i{"value", "value", "str!"}); err != nil {
-		t.Errorf("Scan() unexpected error when: %v", err)
+		t.Errorf("Scan() unexpected error when skipping untagged fields: %v", err)
 	}
 	want := data{
 		String: "str!",
@@ -309,7 +310,7 @@ func TestScanNilPointersOnBadValues(t *testing.T) {
 		t.Errorf("Scan() expected an error for invalid boolRef value %q, got nil", "abc")
 	}
 	if d.BoolRef != nil {
-		t.Errorf("Scan() value got nil for boolRef")
+		t.Errorf("Scan() BoolRef = %v, want nil", d.BoolRef)
 	}
 
 	var td TimeData
@@ -317,7 +318,7 @@ func TestScanNilPointersOnBadValues(t *testing.T) {
 		t.Errorf("Scan() expected an error for invalid login value %q, got nil", "abc")
 	}
 	if td.Time != nil {
-		t.Errorf("Scan() value got nil login")
+		t.Errorf("Scan() Time = %v, want nil", td.Time)
 	}
 }
 
@@ -499,5 +500,49 @@ func TestScanInPlaceUnmarshalerInputSafety(t *testing.T) {
 
 	if val != "HELLO" {
 		t.Errorf("Scan() original input = %q, want %q", val, "HELLO")
+	}
+}
+
+func TestScanIPRawBytesAndText(t *testing.T) {
+	type ipData struct {
+		IP net.IP `redis:"ip"`
+	}
+
+	// HSET stores a net.IP as its raw bytes.
+	for _, ip := range []net.IP{
+		net.IPv4(10, 1, 2, 3).To4(),
+		net.ParseIP("2001:db8::1"),
+	} {
+		var d ipData
+
+		if err := Scan(&d, i{"ip"}, i{string(ip)}); err != nil {
+			t.Errorf("Scan() unexpected error for raw IP %v: %v", ip, err)
+			continue
+		}
+
+		if !d.IP.Equal(ip) {
+			t.Errorf("Scan() IP = %v, want %v", d.IP, ip)
+		}
+	}
+
+	var d ipData
+
+	if err := Scan(&d, i{"ip"}, i{"10.1.2.3"}); err != nil {
+		t.Errorf("Scan() unexpected error for IPv4 text: %v", err)
+	}
+	if got := d.IP.String(); got != "10.1.2.3" {
+		t.Errorf("Scan() IP = %q, want %q", got, "10.1.2.3")
+	}
+
+	// A 4-byte value that is also valid text is read as text.
+	if err := Scan(&d, i{"ip"}, i{"1::1"}); err != nil {
+		t.Errorf("Scan() unexpected error for IPv6 text: %v", err)
+	}
+	if got := d.IP.String(); got != "1::1" {
+		t.Errorf("Scan() IP = %q, want %q", got, "1::1")
+	}
+
+	if err := Scan(&d, i{"ip"}, i{"not an ip"}); err == nil {
+		t.Error("Scan() expected error for invalid IP, got nil")
 	}
 }

@@ -3,9 +3,11 @@ package redis
 import (
 	"context"
 	"fmt"
+	"io"
 	"sync/atomic"
 	"testing"
 
+	"github.com/redis/go-redis/v9/internal/otel"
 	"github.com/redis/go-redis/v9/internal/pool"
 	"github.com/redis/go-redis/v9/internal/proto"
 )
@@ -27,6 +29,28 @@ func TestClassifyCommandErrorNilReply(t *testing.T) {
 	}
 }
 
+// TestClassifyCommandErrorNonServerError pins that only a server error reply
+// yields a Redis error prefix. io.EOF reads "EOF", which looks like a prefix,
+// but it is a dropped connection and must be reported as internal.
+func TestClassifyCommandErrorNonServerError(t *testing.T) {
+	for _, err := range []error{io.EOF, fmt.Errorf("read: %w", io.EOF), io.ErrUnexpectedEOF} {
+		errorType, statusCode, isInternal := classifyCommandError(err)
+		if errorType != "UNKNOWN" || statusCode != "UNKNOWN" || !isInternal {
+			t.Errorf("classifyCommandError(%v) = %q, %q, %v, want UNKNOWN, UNKNOWN, true", err, errorType, statusCode, isInternal)
+		}
+	}
+
+	for _, err := range []error{
+		proto.RedisError("ERR unknown command"),
+		fmt.Errorf("hook: %w", proto.RedisError("ERR unknown command")),
+	} {
+		errorType, statusCode, isInternal := classifyCommandError(err)
+		if errorType != "ERR" || statusCode != "ERR" || isInternal {
+			t.Errorf("classifyCommandError(%v) = %q, %q, %v, want ERR, ERR, false", err, errorType, statusCode, isInternal)
+		}
+	}
+}
+
 // TestPipelineNilReplyErrorType is the pipeline twin: generalProcessPipeline
 // reports the first command's error, so a batch led by a miss emitted one UNKNOWN
 // error per Exec. Needs a server — the error surfaces only from a real reply.
@@ -37,13 +61,11 @@ func TestPipelineNilReplyErrorType(t *testing.T) {
 
 	var calls atomic.Int64
 	var gotType atomic.Value
-	pool.SetAllMetricCallbacks(&pool.MetricCallbacks{
-		Error: func(_ context.Context, errorType string, _ *pool.Conn, _ string, _ bool, _ int) {
-			calls.Add(1)
-			gotType.Store(errorType)
-		},
+	setTestErrorRecorder(func(_ context.Context, errorType string, _ *pool.Conn, _ string, _ bool, _ int) {
+		calls.Add(1)
+		gotType.Store(errorType)
 	})
-	defer pool.SetAllMetricCallbacks(nil)
+	defer otel.SetGlobalRecorder(nil)
 
 	ctx := context.Background()
 	client := NewClient(&Options{Addr: internalTestRedisAddr()})
@@ -66,4 +88,20 @@ func TestPipelineNilReplyErrorType(t *testing.T) {
 	if got := gotType.Load(); got != "NIL" {
 		t.Fatalf("errorType = %v, want NIL", got)
 	}
+}
+
+// testErrorRecorder is a global recorder whose RecordError calls fn and that
+// discards everything else, for tests pinning the client's error metric.
+type testErrorRecorder struct {
+	otel.Recorder
+	fn func(ctx context.Context, errorType string, cn *pool.Conn, statusCode string, isInternal bool, retries int)
+}
+
+func (r testErrorRecorder) RecordError(ctx context.Context, errorType string, cn *pool.Conn, statusCode string, isInternal bool, retries int) {
+	r.fn(ctx, errorType, cn, statusCode, isInternal, retries)
+}
+
+// setTestErrorRecorder installs a testErrorRecorder; undo with otel.SetGlobalRecorder(nil).
+func setTestErrorRecorder(fn func(ctx context.Context, errorType string, cn *pool.Conn, statusCode string, isInternal bool, retries int)) {
+	otel.SetGlobalRecorder(testErrorRecorder{Recorder: otel.NoopRecorder(), fn: fn})
 }
