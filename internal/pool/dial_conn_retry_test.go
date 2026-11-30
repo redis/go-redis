@@ -378,41 +378,52 @@ func TestDialGenerationBorrowDeadline(t *testing.T) {
 		t.Run(fmt.Sprint("wait=", wait), func(t *testing.T) {
 			var epoch atomic.Uint64
 			epoch.Store(1)
-			entered, release := make(chan struct{}), make(chan struct{})
-			var once, releaseOnce sync.Once
-			var armed atomic.Bool
-			metrics := &MetricCallbacks{ConnectionCount: func(_ context.Context, delta int, _ *Conn, state string, pubsub bool) {
-				if armed.Load() && delta == 1 && state == "used" && !pubsub {
-					once.Do(func() { close(entered); <-release })
-				}
-			}}
+			entered, finishDial := make(chan struct{}), make(chan struct{})
+			var firstDial sync.Once
 			p := NewConnPool(&Options{
 				PoolSize: 1, MaxActiveConns: 1, MaxConcurrentDials: 1, PoolTimeout: 20 * time.Millisecond, DialGeneration: &epoch,
-				Metrics: metrics,
 				Dialer: func(ctx context.Context) (net.Conn, error) {
 					SetDialGeneration(ctx, epoch.Load())
+					firstDial.Do(func() {
+						close(entered)
+						<-finishDial
+					})
 					a, b := net.Pipe()
 					t.Cleanup(func() { b.Close() })
 					return a, nil
 				},
 			})
-			t.Cleanup(func() {
-				releaseOnce.Do(func() { close(release) })
-				p.Close()
-			})
+			t.Cleanup(func() { p.Close() })
+			releaseDial := sync.OnceFunc(func() { close(finishDial) })
+			defer releaseDial()
 			done := make(chan error, 1)
-			armed.Store(true)
 			go func() { _, err := p.getConn(context.Background(), wait); done <- err }()
 			select {
 			case <-entered:
 			case <-time.After(time.Second):
-				t.Fatal("connection was not admitted")
+				t.Fatal("dial did not start")
 			}
-			// The socket was admitted but not delivered. Advance its source and
-			// let the existing acquisition deadline expire before delivery.
-			epoch.Add(1)
-			<-time.After(40 * time.Millisecond)
-			releaseOnce.Do(func() { close(release) })
+
+			// Hold delivery while the dial completes and the socket is admitted.
+			p.dialsQueue.mu.RLock()
+			waiter := p.dialsQueue.items[0]
+			p.dialsQueue.mu.RUnlock()
+			func() {
+				waiter.mu.Lock()
+				defer waiter.mu.Unlock()
+				releaseDial()
+				deadline := time.Now().Add(time.Second)
+				for p.Stats().TotalConns != 1 {
+					if time.Now().After(deadline) {
+						t.Fatal("connection was not admitted")
+					}
+					time.Sleep(time.Millisecond)
+				}
+				// Expire the acquisition budget and invalidate the admitted socket
+				// before the borrower receives it.
+				epoch.Add(1)
+				time.Sleep(40 * time.Millisecond)
+			}()
 			want := ErrPoolTryFull
 			if wait {
 				want = ErrPoolTimeout

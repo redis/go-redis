@@ -860,7 +860,7 @@ func TestSentinelCSCActualResubscribe(t *testing.T) {
 				t.Fatal(err)
 			}
 			replacement := sentinelCSCSubscription(t, s)
-			sentinelCSCSend(t, replacement, "+replica-reconf-done", "barrier")
+			sentinelCSCSend(t, replacement, "+slave-reconf-done", "barrier")
 			select {
 			case <-updates:
 			case <-time.After(5 * time.Second):
@@ -906,7 +906,7 @@ func TestSentinelCSCActualResubscribe(t *testing.T) {
 						t.Fatal(err)
 					}
 					replacement = sentinelCSCSubscription(t, s)
-					sentinelCSCSend(t, replacement, "+replica-reconf-done", "barrier")
+					sentinelCSCSend(t, replacement, "+slave-reconf-done", "barrier")
 					waitSentinelCSCSignal(t, updates, "repeated resubscribe")
 					f.mu.RLock()
 					done = f.reconcileDone
@@ -1061,7 +1061,7 @@ func TestSentinelCSCPromotionEventEstablishesBaseline(t *testing.T) {
 		t.Fatal(err)
 	}
 	replacement := sentinelCSCSubscription(t, s)
-	sentinelCSCSend(t, replacement, "+replica-reconf-done", "barrier")
+	sentinelCSCSend(t, replacement, "+slave-reconf-done", "barrier")
 	waitSentinelCSCSignal(t, updates, "resubscribe barrier")
 	f.mu.RLock()
 	done = f.reconcileDone
@@ -1413,7 +1413,7 @@ func TestSentinelCSCBaselineOverlapsResubscribe(t *testing.T) {
 		t.Fatal(err)
 	}
 	replacement := sentinelCSCSubscription(t, s)
-	sentinelCSCSend(t, replacement, "+replica-reconf-done", "barrier")
+	sentinelCSCSend(t, replacement, "+slave-reconf-done", "barrier")
 	waitSentinelCSCSignal(t, updates, "resubscribe barrier")
 	f.mu.RLock()
 	done, pending := f.reconcileDone, f.reconcileUncertain
@@ -1569,13 +1569,16 @@ func TestSentinelCSCRecorderSurvivesFailover(t *testing.T) {
 	if a.count("get") != 1 || b.count("get") != 1 || ownerRecorder.get("op:get") != 4 || ownerRecorder.get("closed") == 0 {
 		t.Fatal("cache ownership or recorder attribution was lost across failover")
 	}
+	if ownerRecorder.connCountForAddr(c.Options().Addr) != 1 {
+		t.Fatal("failover recorder did not observe the active data connection")
+	}
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if ownerRecorder.connCount() != 0 {
-		t.Fatalf("failover connection metrics did not balance: %d", ownerRecorder.connCount())
+	if ownerRecorder.connCountForAddr(c.Options().Addr) != 0 {
+		t.Fatalf("failover connection metrics did not balance: %d", ownerRecorder.connCountForAddr(c.Options().Addr))
 	}
-	if otherRecorder.get("closed") != 0 || otherRecorder.get("op:get") != 0 || otherRecorder.connCount() != 1 {
+	if otherRecorder.get("closed") != 0 || otherRecorder.get("op:get") != 0 || otherRecorder.connCountForAddr(a.addr) != 1 {
 		t.Fatal("failover events reached another client's recorder")
 	}
 }
