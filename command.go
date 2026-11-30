@@ -5384,7 +5384,8 @@ func geoSearchArgs(q *GeoSearchQuery, args []interface{}) []interface{} {
 		args = append(args, "fromlonlat", q.Longitude, q.Latitude)
 	}
 
-	if q.Radius > 0 {
+	if q.Radius > 0 ||
+		(q.RadiusUnit != "" && q.BoxWidth == 0 && q.BoxHeight == 0 && q.BoxUnit == "") {
 		unit := q.RadiusUnit
 		if unit == "" {
 			unit = "km"
