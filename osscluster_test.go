@@ -2258,17 +2258,14 @@ var _ = Describe("ClusterClient with StandaloneFallback", func() {
 			StandaloneFallback: true,
 			RouteRandomly:      true, // READONLY is rejected by standalone servers
 		})
-	})
-
-	AfterEach(func() {
-		if client != nil {
-			Expect(client.Close()).NotTo(HaveOccurred())
-		}
+		// Cleanups run in reverse order, so cleanups registered in It run
+		// before the client is closed. AfterEach would run before them.
+		DeferCleanup(func() { Expect(client.Close()).NotTo(HaveOccurred()) })
 	})
 
 	It("should run commands against a standalone server", func() {
 		keys := []string{"fallback:a", "fallback:b", "fallback:c"}
-		DeferCleanup(func() { client.Del(ctx, keys...) })
+		DeferCleanup(func() { Expect(client.Del(ctx, keys...).Err()).NotTo(HaveOccurred()) })
 
 		Expect(client.Ping(ctx).Err()).NotTo(HaveOccurred())
 
