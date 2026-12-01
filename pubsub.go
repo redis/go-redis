@@ -518,6 +518,16 @@ func (c *PubSub) newMessage(ctx context.Context, cn *pool.Conn, reply interface{
 				// Record PubSub message received
 				c.recorder().RecordPubSubMessage(ctx, cn, "received", channel, sharded)
 				return msg, nil
+			case nil:
+				// CLIENT TRACKING ... REDIRECT over RESP2 sends a null instead of
+				// the keys on __redis__:invalidate when every key is invalidated
+				// (FLUSHALL, FLUSHDB). It arrives with no Payload or PayloadSlice.
+				msg := &Message{
+					Channel: channel,
+				}
+				// Record PubSub message received
+				c.recorder().RecordPubSubMessage(ctx, cn, "received", channel, sharded)
+				return msg, nil
 			default:
 				return nil, fmt.Errorf("redis: unsupported pubsub message payload: %T", payload)
 			}
