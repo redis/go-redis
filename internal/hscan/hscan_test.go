@@ -3,12 +3,11 @@ package hscan
 import (
 	"math"
 	"net"
+	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
-
-	. "github.com/bsm/ginkgo/v2"
-	. "github.com/bsm/gomega"
 
 	"github.com/redis/go-redis/v9/internal/util"
 )
@@ -100,284 +99,450 @@ type InPlaceData struct {
 
 type i []interface{}
 
-func TestGinkgoSuite(t *testing.T) {
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "hscan")
+func TestScanInvalidArgs(t *testing.T) {
+	var d data
+
+	if err := Scan(&d, i{}, i{}); err != nil {
+		t.Errorf("Scan() unexpected error: %v", err)
+	}
+	if !reflect.DeepEqual(d, data{}) {
+		t.Errorf("Scan() = %+v, want empty data", d)
+	}
+
+	if err := Scan(&d, i{"key"}, i{}); err == nil {
+		t.Error("Scan() expected error for mismatched keys and values")
+	}
+
+	if err := Scan(&d, i{"key"}, i{"1", "2"}); err == nil {
+		t.Error("Scan() expected error for extra values")
+	}
+
+	if err := Scan(nil, i{"key", "1"}, i{}); err == nil {
+		t.Error("Scan() expected error for nil destination")
+	}
+
+	var m map[string]interface{}
+
+	if err := Scan(&m, i{"key"}, i{"1"}); err == nil {
+		t.Error("Scan() expected error for nil map")
+	}
+
+	if err := Scan(data{}, i{"key"}, i{"1"}); err == nil {
+		t.Error("Scan() expected error for non-pointer destination")
+	}
+
+	if err := Scan(data{}, i{"key", "string"}, i{nil, nil}); err == nil {
+		t.Error("Scan() expected error for invalid destination and values")
+	}
 }
 
-var _ = Describe("Scan", func() {
-	It("catches bad args", func() {
+func TestScanNumberOutOfRange(t *testing.T) {
+	f := func(v uint64) string {
+		return strconv.FormatUint(v, 10) + "1"
+	}
+	keys := i{"int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float", "float64"}
+	vals := i{
+		f(math.MaxInt8), f(math.MaxInt16), f(math.MaxInt32), f(math.MaxInt64),
+		f(math.MaxUint8), f(math.MaxUint16), f(math.MaxUint32), strconv.FormatUint(math.MaxUint64, 10) + "1",
+		"13.4028234663852886e+38", "11.79769313486231570e+308",
+	}
+	for k, v := range keys {
+		var d data
+		if err := Scan(&d, i{v}, i{vals[k]}); err == nil {
+			t.Errorf("Scan(%q, %q) expected an out-of-range error, got nil", v, vals[k])
+		}
+	}
+
+	// success
+	f = func(v uint64) string {
+		return strconv.FormatUint(v, 10)
+	}
+	keys = i{"int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float", "float64"}
+	vals = i{
+		f(math.MaxInt8), f(math.MaxInt16), f(math.MaxInt32), f(math.MaxInt64),
+		f(math.MaxUint8), f(math.MaxUint16), f(math.MaxUint32), strconv.FormatUint(math.MaxUint64, 10),
+		"3.40282346638528859811704183484516925440e+38", "1.797693134862315708145274237317043567981e+308",
+	}
+	var d data
+
+	if err := Scan(&d, keys, vals); err != nil {
+		t.Errorf("Scan() unexpected error: %v", err)
+	}
+
+	want := data{
+		Int8:    math.MaxInt8,
+		Int16:   math.MaxInt16,
+		Int32:   math.MaxInt32,
+		Int64:   math.MaxInt64,
+		Uint8:   math.MaxUint8,
+		Uint16:  math.MaxUint16,
+		Uint32:  math.MaxUint32,
+		Uint64:  math.MaxUint64,
+		Float:   math.MaxFloat32,
+		Float64: math.MaxFloat64,
+	}
+
+	if !reflect.DeepEqual(d, want) {
+		t.Errorf("Scan() = %+v, want %+v", d, want)
+	}
+}
+
+func TestScanValidValues(t *testing.T) {
+	var d data
+
+	// non-tagged fields.
+	if err := Scan(&d, i{"key"}, i{"value"}); err != nil {
+		t.Errorf("Scan() unexpected error for non-tagged field: %v", err)
+	}
+	if !reflect.DeepEqual(d, data{}) {
+		t.Errorf("Scan() = %+v, want empty data for non-tagged field", d)
+	}
+
+	keys := i{"string", "byte", "int", "int64", "uint", "uint64", "float", "float64", "bool", "boolRef"}
+	vals := i{
+		"str!", "bytes!", "123", "123456789123456789", "456", "987654321987654321",
+		"123.456", "123456789123456789.987654321987654321", "1", "1",
+	}
+
+	if err := Scan(&d, keys, vals); err != nil {
+		t.Errorf("Scan() unexpected error for valid values: %v", err)
+	}
+	want := data{
+		String:  "str!",
+		Bytes:   []byte("bytes!"),
+		Int:     123,
+		Int64:   123456789123456789,
+		Uint:    456,
+		Uint64:  987654321987654321,
+		Float:   123.456,
+		Float64: 1.2345678912345678e+17,
+		Bool:    true,
+		BoolRef: util.ToPtr(true),
+	}
+	if !reflect.DeepEqual(d, want) {
+		t.Errorf("Scan() = %+v, want %+v", d, want)
+	}
+
+	// Scan a different type with the same values to test that
+	// the struct spec maps don't conflict.
+	type data2 struct {
+		String string  `redis:"string"`
+		Bytes  []byte  `redis:"byte"`
+		Int    int     `redis:"int"`
+		Uint   uint    `redis:"uint"`
+		Float  float32 `redis:"float"`
+		Bool   bool    `redis:"bool"`
+	}
+	var d2 data2
+	if err := Scan(&d2, keys, vals); err != nil {
+		t.Errorf("Scan() unexpected error for data2: %v", err)
+	}
+
+	want2 := data2{
+		String: "str!",
+		Bytes:  []byte("bytes!"),
+		Int:    123,
+		Uint:   456,
+		Float:  123.456,
+		Bool:   true,
+	}
+
+	if !reflect.DeepEqual(d2, want2) {
+		t.Errorf("Scan() data2 = %+v, want %+v", d2, want2)
+	}
+
+	if err := Scan(&d, i{"string", "float", "bool"}, i{"", "1", "t"}); err != nil {
+		t.Errorf("Scan() unexpected error when updating fields: %v", err)
+	}
+
+	want = data{
+		String:  "",
+		Bytes:   []byte("bytes!"),
+		Int:     123,
+		Int64:   123456789123456789,
+		Uint:    456,
+		Uint64:  987654321987654321,
+		Float:   1.0,
+		Float64: 1.2345678912345678e+17,
+		Bool:    true,
+		BoolRef: util.ToPtr(true),
+	}
+
+	if !reflect.DeepEqual(d, want) {
+		t.Errorf("Scan() after updating fields = %+v, want %+v", d, want)
+	}
+}
+
+func TestScanOmitsUntaggedFields(t *testing.T) {
+	var d data
+
+	if err := Scan(&d, i{"empty", "omit", "string"}, i{"value", "value", "str!"}); err != nil {
+		t.Errorf("Scan() unexpected error when skipping untagged fields: %v", err)
+	}
+	want := data{
+		String: "str!",
+	}
+	if !reflect.DeepEqual(d, want) {
+		t.Errorf("Scan() data = %+v, want %+v", d, want)
+	}
+}
+
+func TestScanRemainingFieldsAfterBadValue(t *testing.T) {
+	var d data
+
+	if err := Scan(&d, i{"bool", "string", "int"}, i{"-1", "str!", "123"}); err == nil {
+		t.Error("Scan() expected an error for invalid bool value, got nil")
+	}
+
+	want := data{
+		String: "str!",
+		Int:    123,
+	}
+
+	if !reflect.DeepEqual(d, want) {
+		t.Errorf("Scan() data = %+v, want %+v", d, want)
+	}
+}
+
+func TestScanNilPointersOnBadValues(t *testing.T) {
+	var d data
+	if err := Scan(&d, i{"boolRef"}, i{"abc"}); err == nil {
+		t.Errorf("Scan() expected an error for invalid boolRef value %q, got nil", "abc")
+	}
+	if d.BoolRef != nil {
+		t.Errorf("Scan() BoolRef = %v, want nil", d.BoolRef)
+	}
+
+	var td TimeData
+	if err := Scan(&td, i{"login"}, i{"abc"}); err == nil {
+		t.Errorf("Scan() expected an error for invalid login value %q, got nil", "abc")
+	}
+	if td.Time != nil {
+		t.Errorf("Scan() Time = %v, want nil", td.Time)
+	}
+}
+
+func TestScanReturnsFirstError(t *testing.T) {
+	type withUintptr struct {
+		A int     `redis:"a"`
+		P uintptr `redis:"p"`
+	}
+	type withUnexported struct {
+		A int    `redis:"a"`
+		b string `redis:"b"`
+	}
+	type withUnexportedPtr struct {
+		A int     `redis:"a"`
+		b *string `redis:"b"`
+	}
+	type withUnexportedBytes struct {
+		A int    `redis:"a"`
+		b []byte `redis:"b"`
+	}
+	type withString struct {
+		A int    `redis:"a"`
+		B string `redis:"b"`
+	}
+
+	for _, dst := range []interface{}{
+		&withUintptr{}, &withUnexported{}, &withUnexportedPtr{},
+		&withUnexportedBytes{}, &withString{},
+	} {
+		err := Scan(dst, i{"a", "b", "p"}, i{"x", "1", "1"})
+		if err == nil {
+			t.Errorf("Scan(%T) expected an error for invalid field A, got nil", dst)
+			continue
+		}
+		if !strings.Contains(err.Error(), ".A of type int") {
+			t.Errorf("Scan(%T) error = %q, want substring %q",
+				dst, err.Error(), ".A of type int")
+		}
+	}
+
+	var u withUnexported
+	if err := Scan(&u, i{"b"}, i{"1"}); err == nil {
+		t.Errorf("Scan() expected error for unexported field b, got nil")
+	}
+	if u.b != "" {
+		t.Errorf("Scan() unexported field b = %q, want empty string", u.b)
+	}
+}
+
+func TestScanInvalidValues(t *testing.T) {
+	tests := []struct {
+		field string
+		value string
+	}{
+		{"int", "a"},
+		{"uint", "a"},
+		{"uint", ""},
+		{"float", "b"},
+		{"bool", "-1"},
+		{"bool", ""},
+		{"bool", "123"},
+	}
+
+	for _, tt := range tests {
 		var d data
 
-		Expect(Scan(&d, i{}, i{})).NotTo(HaveOccurred())
-		Expect(d).To(Equal(data{}))
-
-		Expect(Scan(&d, i{"key"}, i{})).To(HaveOccurred())
-		Expect(Scan(&d, i{"key"}, i{"1", "2"})).To(HaveOccurred())
-		Expect(Scan(nil, i{"key", "1"}, i{})).To(HaveOccurred())
-
-		var m map[string]interface{}
-		Expect(Scan(&m, i{"key"}, i{"1"})).To(HaveOccurred())
-		Expect(Scan(data{}, i{"key"}, i{"1"})).To(HaveOccurred())
-		Expect(Scan(data{}, i{"key", "string"}, i{nil, nil})).To(HaveOccurred())
-	})
-
-	It("number out of range", func() {
-		f := func(v uint64) string {
-			return strconv.FormatUint(v, 10) + "1"
+		if err := Scan(&d, i{tt.field}, i{tt.value}); err == nil {
+			t.Errorf("Scan(%q, %q) expected an error, got nil",
+				tt.field, tt.value)
 		}
-		keys := i{"int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float", "float64"}
-		vals := i{
-			f(math.MaxInt8), f(math.MaxInt16), f(math.MaxInt32), f(math.MaxInt64),
-			f(math.MaxUint8), f(math.MaxUint16), f(math.MaxUint32), strconv.FormatUint(math.MaxUint64, 10) + "1",
-			"13.4028234663852886e+38", "11.79769313486231570e+308",
-		}
-		for k, v := range keys {
-			var d data
-			Expect(Scan(&d, i{v}, i{vals[k]})).To(HaveOccurred())
-		}
+	}
+}
 
-		// success
-		f = func(v uint64) string {
-			return strconv.FormatUint(v, 10)
-		}
-		keys = i{"int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float", "float64"}
-		vals = i{
-			f(math.MaxInt8), f(math.MaxInt16), f(math.MaxInt32), f(math.MaxInt64),
-			f(math.MaxUint8), f(math.MaxUint16), f(math.MaxUint32), strconv.FormatUint(math.MaxUint64, 10),
-			"3.40282346638528859811704183484516925440e+38", "1.797693134862315708145274237317043567981e+308",
-		}
-		var d data
-		Expect(Scan(&d, keys, vals)).NotTo(HaveOccurred())
-		Expect(d).To(Equal(data{
-			Int8:    math.MaxInt8,
-			Int16:   math.MaxInt16,
-			Int32:   math.MaxInt32,
-			Int64:   math.MaxInt64,
-			Uint8:   math.MaxUint8,
-			Uint16:  math.MaxUint16,
-			Uint32:  math.MaxUint32,
-			Uint64:  math.MaxUint64,
-			Float:   math.MaxFloat32,
-			Float64: math.MaxFloat64,
-		}))
-	})
+func TestScanContinuesAfterFirstFailure(t *testing.T) {
+	var d data
 
-	It("scans good values", func() {
-		var d data
+	keys := i{"bool", "string", "int"}
+	vals := i{"-1", "foobar", "123"}
 
-		// non-tagged fields.
-		Expect(Scan(&d, i{"key"}, i{"value"})).NotTo(HaveOccurred())
-		Expect(d).To(Equal(data{}))
+	err := Scan(&d, keys, vals)
+	if err == nil {
+		t.Error("Scan() expected an error for invalid bool value, got nil")
+	}
+	want := data{
+		Bool:   false,
+		String: "foobar",
+		Int:    123,
+	}
+	if !reflect.DeepEqual(d, want) {
+		t.Errorf("Scan() = %+v, want %+v", d, want)
+	}
+}
 
-		keys := i{"string", "byte", "int", "int64", "uint", "uint64", "float", "float64", "bool", "boolRef"}
-		vals := i{
-			"str!", "bytes!", "123", "123456789123456789", "456", "987654321987654321",
-			"123.456", "123456789123456789.987654321987654321", "1", "1",
-		}
-		Expect(Scan(&d, keys, vals)).NotTo(HaveOccurred())
-		Expect(d).To(Equal(data{
-			String:  "str!",
-			Bytes:   []byte("bytes!"),
-			Int:     123,
-			Int64:   123456789123456789,
-			Uint:    456,
-			Uint64:  987654321987654321,
-			Float:   123.456,
-			Float64: 1.2345678912345678e+17,
-			Bool:    true,
-			BoolRef: util.ToPtr(true),
-		}))
+func TestScanCustomScanner(t *testing.T) {
+	var td TimeData
 
-		// Scan a different type with the same values to test that
-		// the struct spec maps don't conflict.
-		type data2 struct {
-			String string  `redis:"string"`
-			Bytes  []byte  `redis:"byte"`
-			Int    int     `redis:"int"`
-			Uint   uint    `redis:"uint"`
-			Float  float32 `redis:"float"`
-			Bool   bool    `redis:"bool"`
-		}
-		var d2 data2
-		Expect(Scan(&d2, keys, vals)).NotTo(HaveOccurred())
-		Expect(d2).To(Equal(data2{
-			String: "str!",
-			Bytes:  []byte("bytes!"),
-			Int:    123,
-			Uint:   456,
-			Float:  123.456,
-			Bool:   true,
-		}))
+	now := time.Now()
 
-		Expect(Scan(&d, i{"string", "float", "bool"}, i{"", "1", "t"})).NotTo(HaveOccurred())
-		Expect(d).To(Equal(data{
-			String:  "",
-			Bytes:   []byte("bytes!"),
-			Int:     123,
-			Int64:   123456789123456789,
-			Uint:    456,
-			Uint64:  987654321987654321,
-			Float:   1.0,
-			Float64: 1.2345678912345678e+17,
-			Bool:    true,
-			BoolRef: util.ToPtr(true),
-		}))
-	})
+	if err := Scan(&td, i{"name", "login"}, i{"hello", now.Format(time.RFC3339Nano)}); err != nil {
+		t.Errorf("Scan() unexpected error: %v", err)
+	}
 
-	It("omits untagged fields", func() {
-		var d data
+	if td.Name != "hello" {
+		t.Errorf("Scan() Name = %q, want %q", td.Name, "hello")
+	}
 
-		Expect(Scan(&d, i{"empty", "omit", "string"}, i{"value", "value", "str!"})).NotTo(HaveOccurred())
-		Expect(d).To(Equal(data{
-			String: "str!",
-		}))
-	})
+	if td.Time == nil {
+		t.Error("Scan() Time = nil, want non-nil")
+		return
+	}
 
-	It("scans the remaining fields after a bad value", func() {
-		var d data
+	if td.Time.UnixNano() != now.UnixNano() {
+		t.Errorf("Scan() UnixNano = %d, want %d", td.Time.UnixNano(), now.UnixNano())
+	}
 
-		Expect(Scan(&d, i{"bool", "string", "int"}, i{"-1", "str!", "123"})).To(HaveOccurred())
-		Expect(d).To(Equal(data{
-			String: "str!",
-			Int:    123,
-		}))
-	})
+	if got, want := td.Time.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano); got != want {
+		t.Errorf("Scan() formatted time = %q, want %q", got, want)
+	}
+}
 
-	It("leaves nil pointers nil on bad values", func() {
-		var d data
-		Expect(Scan(&d, i{"boolRef"}, i{"abc"})).To(HaveOccurred())
-		Expect(d.BoolRef).To(BeNil())
+func TestScanTimeRFC3339Nano(t *testing.T) {
+	type TimeTime struct {
+		Time time.Time `redis:"time"`
+	}
 
-		var td TimeData
-		Expect(Scan(&td, i{"login"}, i{"abc"})).To(HaveOccurred())
-		Expect(td.Time).To(BeNil())
-	})
+	now := time.Now()
 
-	It("returns the first error when a later field can't be set", func() {
-		type withUintptr struct {
-			A int     `redis:"a"`
-			P uintptr `redis:"p"`
-		}
-		type withUnexported struct {
-			A int    `redis:"a"`
-			b string `redis:"b"`
-		}
-		type withUnexportedPtr struct {
-			A int     `redis:"a"`
-			b *string `redis:"b"`
-		}
-		type withUnexportedBytes struct {
-			A int    `redis:"a"`
-			b []byte `redis:"b"`
-		}
-		type withString struct {
-			A int    `redis:"a"`
-			B string `redis:"b"`
-		}
+	var tt TimeTime
 
-		for _, dst := range []interface{}{
-			&withUintptr{}, &withUnexported{}, &withUnexportedPtr{},
-			&withUnexportedBytes{}, &withString{},
-		} {
-			err := Scan(dst, i{"a", "b", "p"}, i{"x", "1", "1"})
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring(".A of type int"))
-		}
+	if err := Scan(&tt, i{"time"}, i{now.Format(time.RFC3339Nano)}); err != nil {
+		t.Errorf("Scan() unexpected error: %v", err)
+	}
 
-		var u withUnexported
-		Expect(Scan(&u, i{"b"}, i{"1"})).To(HaveOccurred())
-		Expect(u.b).To(BeEmpty())
-	})
+	if got, want := tt.Time.Unix(), now.Unix(); got != want {
+		t.Errorf("Scan() Unix time = %d, want %d", got, want)
+	}
+}
 
-	It("catches bad values", func() {
-		var d data
+func TestScanBinaryUnmarshaler(t *testing.T) {
+	var bd BinaryData
 
-		Expect(Scan(&d, i{"int"}, i{"a"})).To(HaveOccurred())
-		Expect(Scan(&d, i{"uint"}, i{"a"})).To(HaveOccurred())
-		Expect(Scan(&d, i{"uint"}, i{""})).To(HaveOccurred())
-		Expect(Scan(&d, i{"float"}, i{"b"})).To(HaveOccurred())
-		Expect(Scan(&d, i{"bool"}, i{"-1"})).To(HaveOccurred())
-		Expect(Scan(&d, i{"bool"}, i{""})).To(HaveOccurred())
-		Expect(Scan(&d, i{"bool"}, i{"123"})).To(HaveOccurred())
-	})
+	if err := Scan(&bd, i{"binary"}, i{"hello"}); err != nil {
+		t.Errorf("Scan() unexpected error: %v", err)
+	}
 
-	It("does not stop scanning on first failure", func() {
-		var d data
+	if bd.Binary == nil {
+		t.Error("Scan() Binary = nil, want non-nil")
+		return
+	}
 
-		keys := i{"bool", "string", "int"}
-		vals := i{"-1", "foobar", "123"}
+	if bd.Binary.s != "hello" {
+		t.Errorf("Scan() Binary.s = %q, want %q", bd.Binary.s, "hello")
+	}
+}
 
-		err := Scan(&d, keys, vals)
-		Expect(err).To(HaveOccurred())
+func TestScanInPlaceUnmarshalerInputSafety(t *testing.T) {
+	// Built at run time so the write lands on heap memory: a string in
+	// read-only memory faults the process instead, which a spec cannot
+	// assert on.
+	val := string([]byte("HELLO"))
 
-		Expect(d).To(Equal(data{
-			Bool:   false,
-			String: "foobar",
-			Int:    123,
-		}))
-	})
+	var d InPlaceData
 
-	It("Implements Scanner", func() {
-		var td TimeData
+	if err := Scan(&d, i{"binary", "text"}, i{val, val}); err != nil {
+		t.Errorf("Scan() unexpected error: %v", err)
+	}
 
-		now := time.Now()
-		Expect(Scan(&td, i{"name", "login"}, i{"hello", now.Format(time.RFC3339Nano)})).NotTo(HaveOccurred())
-		Expect(td.Name).To(Equal("hello"))
-		Expect(td.Time.UnixNano()).To(Equal(now.UnixNano()))
-		Expect(td.Time.Format(time.RFC3339Nano)).To(Equal(now.Format(time.RFC3339Nano)))
-	})
+	if d.Binary == nil {
+		t.Error("Scan() Binary = nil, want non-nil")
+	} else if d.Binary.s != "hello" {
+		t.Errorf("Scan() Binary.s = %q, want %q", d.Binary.s, "hello")
+	}
 
-	It("should time.Time RFC3339Nano", func() {
-		type TimeTime struct {
-			Time time.Time `redis:"time"`
-		}
+	if d.Text == nil {
+		t.Error("Scan() Text = nil, want non-nil")
+	} else if d.Text.s != "hello" {
+		t.Errorf("Scan() Text.s = %q, want %q", d.Text.s, "hello")
+	}
 
-		now := time.Now()
+	if val != "HELLO" {
+		t.Errorf("Scan() original input = %q, want %q", val, "HELLO")
+	}
+}
 
-		var tt TimeTime
-		Expect(Scan(&tt, i{"time"}, i{now.Format(time.RFC3339Nano)})).NotTo(HaveOccurred())
-		Expect(now.Unix()).To(Equal(tt.Time.Unix()))
-	})
-	It("Implements BinaryUnmarshaler", func() {
-		var bd BinaryData
-		Expect(Scan(&bd, i{"binary"}, i{"hello"})).NotTo(HaveOccurred())
-		Expect(bd.Binary.s).To(Equal("hello"))
-	})
+func TestScanIPRawBytesAndText(t *testing.T) {
+	type ipData struct {
+		IP net.IP `redis:"ip"`
+	}
 
-	It("does not expose the value to an in-place unmarshaler", func() {
-		// Built at run time so the write lands on heap memory: a string in
-		// read-only memory faults the process instead, which a spec cannot
-		// assert on.
-		val := string([]byte("HELLO"))
-
-		var d InPlaceData
-		Expect(Scan(&d, i{"binary", "text"}, i{val, val})).NotTo(HaveOccurred())
-		Expect(d.Binary.s).To(Equal("hello"))
-		Expect(d.Text.s).To(Equal("hello"))
-		Expect(val).To(Equal("HELLO"))
-	})
-
-	It("scans a net.IP stored as raw bytes or as text", func() {
-		type ipData struct {
-			IP net.IP `redis:"ip"`
-		}
-
-		// HSET stores a net.IP as its raw bytes.
-		for _, ip := range []net.IP{net.IPv4(10, 1, 2, 3).To4(), net.ParseIP("2001:db8::1")} {
-			var d ipData
-			Expect(Scan(&d, i{"ip"}, i{string(ip)})).NotTo(HaveOccurred())
-			Expect(d.IP.Equal(ip)).To(BeTrue(), "got %v, want %v", d.IP, ip)
-		}
-
+	// HSET stores a net.IP as its raw bytes.
+	for _, ip := range []net.IP{
+		net.IPv4(10, 1, 2, 3).To4(),
+		net.ParseIP("2001:db8::1"),
+	} {
 		var d ipData
-		Expect(Scan(&d, i{"ip"}, i{"10.1.2.3"})).NotTo(HaveOccurred())
-		Expect(d.IP.String()).To(Equal("10.1.2.3"))
 
-		// A 4-byte value that is also valid text is read as text.
-		Expect(Scan(&d, i{"ip"}, i{"1::1"})).NotTo(HaveOccurred())
-		Expect(d.IP.String()).To(Equal("1::1"))
+		if err := Scan(&d, i{"ip"}, i{string(ip)}); err != nil {
+			t.Errorf("Scan() unexpected error for raw IP %v: %v", ip, err)
+			continue
+		}
 
-		Expect(Scan(&d, i{"ip"}, i{"not an ip"})).To(HaveOccurred())
-	})
-})
+		if !d.IP.Equal(ip) {
+			t.Errorf("Scan() IP = %v, want %v", d.IP, ip)
+		}
+	}
+
+	var d ipData
+
+	if err := Scan(&d, i{"ip"}, i{"10.1.2.3"}); err != nil {
+		t.Errorf("Scan() unexpected error for IPv4 text: %v", err)
+	}
+	if got := d.IP.String(); got != "10.1.2.3" {
+		t.Errorf("Scan() IP = %q, want %q", got, "10.1.2.3")
+	}
+
+	// A 4-byte value that is also valid text is read as text.
+	if err := Scan(&d, i{"ip"}, i{"1::1"}); err != nil {
+		t.Errorf("Scan() unexpected error for IPv6 text: %v", err)
+	}
+	if got := d.IP.String(); got != "1::1" {
+		t.Errorf("Scan() IP = %q, want %q", got, "1::1")
+	}
+
+	if err := Scan(&d, i{"ip"}, i{"not an ip"}); err == nil {
+		t.Error("Scan() expected error for invalid IP, got nil")
+	}
+}
