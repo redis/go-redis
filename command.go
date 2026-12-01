@@ -7077,7 +7077,9 @@ type LatencyHistogram struct {
 	Calls int64
 	// HistogramUsec maps the upper bound of a time bucket, in microseconds,
 	// to the number of calls that took at most that long. The counts are
-	// cumulative and empty buckets are left out.
+	// cumulative and empty buckets are left out. As with any Go map, the
+	// iteration order is not defined; sort the keys to walk the buckets in
+	// order.
 	HistogramUsec map[int64]int64
 }
 
