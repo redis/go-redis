@@ -79,11 +79,15 @@ type FailoverOptions struct {
 	SentinelAuthEmptyPassword bool
 
 	// SentinelDialer dials sentinel connections. When nil, Dialer is used for
-	// both sentinels and data nodes.
+	// both sentinels and data nodes. It is called with the address of the
+	// sentinel being dialed, both for the configured seed addresses and for the
+	// sentinels discovered from them.
 	SentinelDialer func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	// SentinelTLSConfig is used for sentinel connections. When nil, TLSConfig
-	// is used for both sentinels and data nodes.
+	// is used for both sentinels and data nodes. It has no effect when the
+	// dialer in use is a custom one (SentinelDialer, or Dialer when
+	// SentinelDialer is nil): such a dialer must handle TLS itself.
 	SentinelTLSConfig *tls.Config
 
 	// Push notifications are always enabled for RESP3 connections
