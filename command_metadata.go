@@ -883,6 +883,22 @@ func (s *commandMetadataStore) invalidateLiveAndRequestRefresh() {
 	s.requestRefresh()
 }
 
+// invalidateLiveIfIdentity retires old metadata and schedules a refresh only if
+// the store still holds the identity observed when a probe began.
+func (s *commandMetadataStore) invalidateLiveIfIdentity(expectedFp string, expectedEpoch uint64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.serverFp != expectedFp || s.serverEpoch != expectedEpoch {
+		s.mu.Unlock()
+		return
+	}
+	s.invalidateLiveLocked()
+	s.mu.Unlock()
+	s.requestRefresh()
+}
+
 // beginParentSourceChange blocks refresh publication across a topology change.
 func (s *commandMetadataStore) beginParentSourceChange() {
 	if s == nil {
@@ -1312,9 +1328,12 @@ func (c *baseClient) fetchMetadataIdentity(ctx context.Context, infoCmd *Command
 	// StickyConnPool: claiming a tracked connection there revokes its parent CSC
 	// coverage and unnecessarily evicts that connection's cache entries on every
 	// refresh.
-	expectedFp := ""
+	var (
+		expectedFp    string
+		expectedEpoch uint64
+	)
 	if c.cmdMeta != nil {
-		expectedFp = c.cmdMeta.serverFingerprint()
+		expectedFp, expectedEpoch = c.cmdMeta.serverIdentity()
 	}
 	fetchClient.pipelinePool = nil
 	// Initialization of the borrowed connection must not change the target
@@ -1370,9 +1389,11 @@ func (c *baseClient) fetchMetadataIdentity(ctx context.Context, infoCmd *Command
 	}
 	actualFp := helloServerFingerprint(hello)
 	if expectedFp != "" && actualFp != expectedFp {
-		// Notify the owner when this fetch first observes a server change.
+		// Retire the expected identity and schedule a fresh probe instead of
+		// adopting another connection's fingerprint, which would flip identity
+		// back and forth during a handoff or rolling upgrade.
 		if c.cmdMeta != nil {
-			c.cmdMeta.onServerHello(actualFp)
+			c.cmdMeta.invalidateLiveIfIdentity(expectedFp, expectedEpoch)
 		}
 		return commandMetadataFetchResult{}, fmt.Errorf(
 			"command metadata server changed: got %q, want %q", actualFp, expectedFp,
