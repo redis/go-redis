@@ -298,16 +298,43 @@ func isReadOnlyError(err error) bool {
 // isClusterUnsupportedError reports whether a server rejected a cluster
 // command (CLUSTER SLOTS, READONLY) because it does not run in cluster mode.
 // It matches the server's message, not err.Error(), so a hook that wraps the
-// error does not hide it.
+// error does not hide it. Unknown-command errors count only when they name
+// the cluster command: a connection setup failure (for example an unknown
+// CLIENT command) also reaches CLUSTER SLOTS wrapped, and must not make the
+// node a fallback candidate.
 func isClusterUnsupportedError(err error) bool {
 	var redisErr proto.RedisError
 	if !errors.As(err, &redisErr) {
 		return false
 	}
 	s := strings.ToLower(string(redisErr))
-	return strings.Contains(s, "cluster support disabled") ||
-		strings.HasPrefix(s, "err unknown command") ||
-		strings.HasPrefix(s, "err unknown subcommand")
+	if strings.Contains(s, "cluster support disabled") {
+		return true
+	}
+	if name, ok := quotedName(s, "err unknown command"); ok {
+		return name == "cluster" || name == "readonly"
+	}
+	if name, ok := quotedName(s, "err unknown subcommand"); ok {
+		return name == "slots" || name == "shards"
+	}
+	return false
+}
+
+// quotedName returns the first '...' or `...` quoted word after prefix.
+func quotedName(s, prefix string) (string, bool) {
+	rest, ok := strings.CutPrefix(s, prefix)
+	if !ok {
+		return "", false
+	}
+	rest = strings.TrimLeft(rest, " ")
+	if rest == "" || (rest[0] != '\'' && rest[0] != '`') {
+		return "", false
+	}
+	end := strings.IndexByte(rest[1:], rest[0])
+	if end < 0 {
+		return "", false
+	}
+	return rest[1 : 1+end], true
 }
 
 func isMovedSameConnAddr(err error, addr string) bool {
