@@ -2715,19 +2715,19 @@ func (c *baseClient) generalProcessPipelineFrom(
 		if connAcquired && dialExhausted != nil {
 			dialExhausted.Store(false)
 		}
-		if lastErr == nil {
-			c.retryBudget.RecordSuccess()
-		}
 		// Don't retry if any command in the pipeline explicitly disables retries
 		// (e.g., RawWriteToCmd which writes directly to an io.Writer and cannot
 		// undo partial writes on retry)
 		if lastErr == nil || !canRetry || (dialExhausted != nil && dialExhausted.Load()) || !shouldRetry(lastErr, true) || cmdsContainNoRetry(cmds) ||
-			(attempt < maxRetries && !c.retryBudget.AllowRetry()) {
+			(attempt < maxRetries && !c.retryBudget.AllowRetryN(len(cmds))) {
 			// The error should be set here only when failing to obtain the conn.
 			// A setup failure (!connAcquired) stamps even Redis errors: no
 			// command was sent, so no per-command reply exists to preserve.
 			if !connAcquired || pipelineErrShouldStamp(lastErr) {
 				setCmdsErr(cmds, lastErr)
+			}
+			if connAcquired && c.retryBudget != nil {
+				c.retryBudget.RecordSuccessN(countPipelineSuccesses(cmds))
 			}
 			if recordDuration {
 				c.recorder().RecordPipelineOperationDuration(ctx, time.Since(operationStart), operationName, len(cmds), totalAttempts, lastErr, lastConn, c.opt.DB)
@@ -2750,6 +2750,9 @@ func (c *baseClient) generalProcessPipelineFrom(
 	// failed and no command was sent at all.
 	if !connAcquired || pipelineErrShouldStamp(lastErr) {
 		setCmdsErr(cmds, lastErr)
+	}
+	if connAcquired && c.retryBudget != nil {
+		c.retryBudget.RecordSuccessN(countPipelineSuccesses(cmds))
 	}
 
 	if recordDuration {
@@ -3418,6 +3421,7 @@ func (c *Client) conn(discardOnClose bool) *Conn {
 	// connections from this client's pool, so fieldsets prepared on them
 	// stay valid after the connections are returned.
 	conn := newConn(connOpt, sticky, &c.hooksMixin, c.himport)
+	conn.retryBudget = c.retryBudget
 	// The sticky wrapper borrows this client's fixed endpoint and dial budget.
 	conn.baseClient.fixedDialEndpoint = c.fixedDialEndpoint
 	conn.baseClient.dialExhaustionPool, _ = c.connPool.(*pool.ConnPool)

@@ -3400,7 +3400,7 @@ func (c *ClusterClient) processPipelineNode(
 					remapped := newCmdsMap()
 					if c.mapCmdsByNodeInView(ctx, remapped, cmds, route) == nil {
 						for next, batch := range remapped.m {
-							if next.Client.opt.Addr != node.Client.opt.Addr {
+							if next.Client.opt.Addr != node.Client.opt.Addr && c.retryBudget.AllowRetryN(len(batch)) {
 								failedCmds.Add(next, batch...)
 							}
 						}
@@ -3410,7 +3410,9 @@ func (c *ClusterClient) processPipelineNode(
 				if !isContextError(err) {
 					node.MarkAsFailing()
 				}
-				_ = c.mapCmdsByNodeInView(ctx, failedCmds, cmds, route)
+				if err == pool.ErrClosed || c.retryBudget.AllowRetryN(len(cmds)) {
+					_ = c.mapCmdsByNodeInView(ctx, failedCmds, cmds, route)
+				}
 			}
 			setCmdsErr(cmds, err)
 		}
@@ -3471,7 +3473,7 @@ func (c *ClusterClient) processPipelineNodeConn(
 		if isBadConn(err, false, node.Client.getAddr()) {
 			node.MarkAsFailing()
 		}
-		if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) && c.retryBudget.AllowRetry() {
+		if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) && c.retryBudget.AllowRetryN(len(cmds)) {
 			_ = c.mapCmdsByNodeInView(ctx, failedCmds, cmds, route)
 		}
 		setCmdsErr(cmds, err)
@@ -3486,7 +3488,7 @@ func (c *ClusterClient) processPipelineNodeConn(
 			if isBadConn(err, false, node.Client.getAddr()) {
 				node.MarkAsFailing()
 			}
-			if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) && c.retryBudget.AllowRetry() {
+			if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) && c.retryBudget.AllowRetryN(len(cmds)) {
 				_ = c.mapCmdsByNodeInView(ctx, failedCmds, cmds, route)
 			}
 			setCmdsErr(cmds, err)
@@ -3538,6 +3540,7 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 	// instead, so it neither sends them twice nor reorders the batch.
 	// Track them by index: a Cmder value is not always comparable.
 	var redirects []pipelineRedirect
+	redirectCount := 0
 	defer func() {
 		for _, r := range redirects {
 			if r.node != nil {
@@ -3595,6 +3598,7 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 				redirects = make([]pipelineRedirect, len(cmds))
 			}
 			redirects[i] = r
+			redirectCount++
 			continue
 		}
 
@@ -3603,7 +3607,7 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 		}
 
 		if !isRedisError(err) {
-			if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) && c.retryBudget.AllowRetry() {
+			if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) && c.retryBudget.AllowRetryN(len(cmds)-redirectCount) {
 				retryCmds()
 			}
 			setCmdsErr(cmds[i+1:], err)
@@ -3612,7 +3616,7 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 	}
 
 	// rawErr: execution path; never await an async command's batch here.
-	if err := cmds[0].rawErr(); err != nil && shouldRetry(err, true) && !cmdsContainNoRetry(cmds) && c.retryBudget.AllowRetry() {
+	if err := cmds[0].rawErr(); err != nil && shouldRetry(err, true) && !cmdsContainNoRetry(cmds) && c.retryBudget.AllowRetryN(len(cmds)-redirectCount) {
 		retryCmds()
 		return err
 	}
@@ -3847,6 +3851,9 @@ func (c *ClusterClient) processTxPipeline(ctx context.Context, cmds []Cmder) (re
 		redirected = false
 		switch outcome.kind {
 		case txSuccess:
+			if c.retryBudget != nil {
+				c.retryBudget.RecordSuccessN(countPipelineSuccesses(cmds))
+			}
 			return cmdsFirstErr(cmds)
 		case txRetryMoved:
 			// Route directly to the authoritative addr from the MOVED; the
@@ -3873,6 +3880,12 @@ func (c *ClusterClient) processTxPipeline(ctx context.Context, cmds []Cmder) (re
 			// slot is still importing). ASKING is harmless if the migration
 			// has since completed, since the flag is only consulted for
 			// importing slots.
+			if attempt < c.opt.MaxRedirects && !c.retryBudget.AllowRetryN(len(cmds)) {
+				if lastErr != nil {
+					setCmdsErr(cmds, lastErr)
+				}
+				return lastErr
+			}
 		case txFatal:
 			// Mark every queued-but-never-executed command with the abort
 			// error; the command that triggered EXECABORT already has its

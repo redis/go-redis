@@ -92,8 +92,22 @@ func newRetryBudget(cfg *RetryBudgetConfig) *retryBudget {
 // When the bucket is already full — the common healthy steady state — it
 // returns after a single atomic load without any CAS contention.
 func (b *retryBudget) RecordSuccess() {
-	if b == nil {
+	b.RecordSuccessN(1)
+}
+
+// RecordSuccessN deposits n*Ratio tokens into the bucket (up to MaxTokens).
+func (b *retryBudget) RecordSuccessN(n int) {
+	if b == nil || n <= 0 {
 		return
+	}
+	if b.tokens.Load() >= b.maxScaled {
+		return
+	}
+	var add int64
+	if int64(n) >= b.maxScaled/b.deposit+1 {
+		add = b.maxScaled
+	} else {
+		add = int64(n) * b.deposit
 	}
 	for {
 		cur := b.tokens.Load()
@@ -101,10 +115,10 @@ func (b *retryBudget) RecordSuccess() {
 			return
 		}
 		var next int64
-		if b.maxScaled-cur <= b.deposit {
+		if b.maxScaled-cur <= add {
 			next = b.maxScaled
 		} else {
-			next = cur + b.deposit
+			next = cur + add
 		}
 		if b.tokens.CompareAndSwap(cur, next) {
 			return
@@ -115,16 +129,40 @@ func (b *retryBudget) RecordSuccess() {
 // AllowRetry attempts to withdraw 1 token from the bucket. It returns true if
 // the retry is permitted, or false if the retry budget is exhausted.
 func (b *retryBudget) AllowRetry() bool {
-	if b == nil {
+	return b.AllowRetryN(1)
+}
+
+// AllowRetryN attempts to withdraw n tokens from the bucket (for retrying a
+// batch of n commands). It returns true if all n tokens were reserved, or
+// false without modifying the bucket if insufficient tokens remain.
+func (b *retryBudget) AllowRetryN(n int) bool {
+	if b == nil || n <= 0 {
 		return true
+	}
+	if int64(n) > maxRetryBudgetTokens {
+		return false
+	}
+	cost := int64(n) * retryBudgetScale
+	if cost > b.maxScaled {
+		return false
 	}
 	for {
 		cur := b.tokens.Load()
-		if cur < retryBudgetScale {
+		if cur < cost {
 			return false
 		}
-		if b.tokens.CompareAndSwap(cur, cur-retryBudgetScale) {
+		if b.tokens.CompareAndSwap(cur, cur-cost) {
 			return true
 		}
 	}
+}
+
+func countPipelineSuccesses(cmds []Cmder) int {
+	n := 0
+	for _, cmd := range cmds {
+		if err := cmd.rawErr(); err == nil || err == Nil {
+			n++
+		}
+	}
+	return n
 }

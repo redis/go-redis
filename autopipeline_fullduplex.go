@@ -2115,7 +2115,8 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 								done++
 								continue
 							}
-							if !ownerRetries && fd.redirectAware && shouldRetry(e, false) {
+							if !ownerRetries && fd.redirectAware && shouldRetry(e, false) &&
+								(fd.client == nil || fd.client.retryBudget.AllowRetry()) {
 								fd.retryOnNormalConn(req, retryStartAttempt(false, false))
 								done++
 								continue
@@ -2131,7 +2132,8 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 							if !ownerRetries && !moved && !ask &&
 								shouldRetry(e, false) &&
 								fd.client.opt.MaxRetries > 0 &&
-								req.attempts <= fd.client.opt.MaxRetries {
+								req.attempts <= fd.client.opt.MaxRetries &&
+								fd.client.retryBudget.AllowRetry() {
 								// The retryable reply executed on the FD socket, so the divert starts
 								// one attempt in; add req.attempts-1 for FD attempts already spent on
 								// carry replays so a carried-then-diverted command does not run the
@@ -2144,6 +2146,9 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 						}
 					}
 					fdSetErrSafe(req.cmd, e) // nil, a redirect (MOVED/ASK), or a non-retryable Redis error; panic-safe (see fdSetErrSafe)
+					if (e == nil || e == Nil) && fd.client != nil {
+						fd.client.retryBudget.RecordSuccess()
+					}
 					// Per-command OTel duration (write→reply): the FD reader bypasses
 					// process, which is what normally emits it. Inline-completed commands
 					// only — a diverted command emits its own through process.
