@@ -1556,11 +1556,12 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 		// Without HELLO, a reconnect must verify the old identity in the
 		// background.
 		if helloOK {
-			var generation *atomic.Uint64
-			if c.opt.failover != nil {
-				generation = &c.opt.failover.epoch
+			fingerprint := helloServerFingerprint(helloCmd.Val())
+			if failover := c.opt.failover; failover != nil {
+				c.cmdMeta.onServerHelloForSource(fingerprint, &failover.epoch, cn.DialGeneration())
+			} else {
+				c.cmdMeta.onServerHello(fingerprint)
 			}
-			c.cmdMeta.onServerHelloForSource(helloServerFingerprint(helloCmd.Val()), generation, cn.DialGeneration())
 		} else {
 			c.cmdMeta.requestVerification()
 		}

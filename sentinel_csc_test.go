@@ -38,6 +38,17 @@ func reconcileSentinelCSC(t testing.TB, c *Client, uncertain bool) {
 	}
 }
 
+func sentinelCSCReadyDialer(ready <-chan struct{}) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+}
+
 func TestSentinelCSCConnectionModes(t *testing.T) {
 	for _, mode := range []TrackingMode{TrackingModePlain, TrackingModeOptIn, TrackingModeOptOut} {
 		for _, first := range []string{"client", "conn", "watch", "ephemeral", "coalescer"} {

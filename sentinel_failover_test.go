@@ -74,17 +74,6 @@ func waitSentinelCSCSignal(t testing.TB, signal <-chan struct{}, action string) 
 	}
 }
 
-func sentinelCSCReadyDialer(ready <-chan struct{}) func(context.Context, string, string) (net.Conn, error) {
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		select {
-		case <-ready:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		return (&net.Dialer{}).DialContext(ctx, network, addr)
-	}
-}
-
 func sentinelCSCSubscription(t testing.TB, s *cscPolicyServer) net.Conn {
 	t.Helper()
 	select {
@@ -146,7 +135,7 @@ func TestSentinelRoleMismatchChoosesAnotherObserver(t *testing.T) {
 				return ""
 			})
 			b := sentinelCSCData(t, "b")
-			next := newCSCPolicyServer(t, (&sentinelCSCDiscovery{addr: b.addr, epoch: 1}).reply)
+			next := newCSCPolicyServer(t, (&sentinelCSCDiscovery{addr: b.addr}).reply)
 			oldDiscovery := &sentinelCSCDiscovery{addr: a.addr}
 			old := newCSCPolicyServer(t, func(args []string) string {
 				if len(args) > 1 && args[0] == "sentinel" && args[1] == "sentinels" {
@@ -446,7 +435,7 @@ func TestSentinelRoleRecoverySkipsStalledObserverWithoutCache(t *testing.T) {
 		<-release
 		return "-ERR unavailable\r\n"
 	})
-	goodDiscovery := &sentinelCSCDiscovery{addr: b.addr, epoch: 1}
+	goodDiscovery := &sentinelCSCDiscovery{addr: b.addr}
 	good := newCSCPolicyServer(t, func(args []string) string {
 		if len(args) > 1 && args[0] == "sentinel" && args[1] == "get-master-addr-by-name" {
 			// Prove the losing query has entered blocking socket I/O.
