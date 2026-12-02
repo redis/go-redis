@@ -155,6 +155,13 @@ type Options struct {
 	// default: 1 second;
 	MaxRetryBackoff time.Duration
 
+	// RetryBudget optionally limits the fraction of requests that may be
+	// retried, preventing retry storms when Redis is overloaded.
+	// Internal protocol retries (e.g. Cluster MOVED/ASK redirects, pre-write
+	// closed-connection replays) are exempt and do not consume the budget.
+	// Nil (default) disables retry throttling.
+	RetryBudget *RetryBudgetConfig
+
 	// DialTimeout is the timeout for one attempt to establish a connection.
 	// With the default dialer, a failed dial sequence can take up to
 	// DialTimeout * DialerRetries plus the backoff between attempts. A command
@@ -957,6 +964,8 @@ func (opt *Options) clone() *Options {
 		configClone := *opt.MaintNotificationsConfig
 		clone.MaintNotificationsConfig = &configClone
 	}
+
+	clone.RetryBudget = opt.RetryBudget.clone()
 
 	return &clone
 }

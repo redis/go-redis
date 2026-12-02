@@ -449,10 +449,11 @@ type baseClient struct {
 	// per pool-set, not one per wrapper. See baseClient.Close.
 	apClosed *atomic.Bool
 
-	opt        *Options
-	optLock    sync.RWMutex
-	connPool   pool.Pooler
-	pubSubPool *pool.PubSubPool
+	opt         *Options
+	optLock     sync.RWMutex
+	retryBudget *retryBudget
+	connPool    pool.Pooler
+	pubSubPool  *pool.PubSubPool
 	// pipelinePool is the dedicated connection pool for pipelining
 	// operations (Pipeline, TxPipeline and autopipeline batches), created
 	// unconditionally at NewClient/NewFailoverClient — like pubSubPool — with
@@ -586,6 +587,7 @@ func (c *baseClient) clone() *baseClient {
 	clone := &baseClient{
 		apClosed:    c.apClosed,
 		opt:         c.opt,
+		retryBudget: c.retryBudget,
 		rec:         c.rec,
 		poolMetrics: c.poolMetrics,
 		connPool:    c.connPool,
@@ -2070,10 +2072,16 @@ func (c *baseClient) processWithRetry(
 		// the failure was a pre-write desync (forced): the command never reached the
 		// wire, so replaying it is its first execution, which NoRetry does not forbid
 		// (NoRetry guards against a SECOND execution of a possibly-written command).
-		if err == nil || !retry || (cmd.NoRetry() && !forced) {
-			if err != nil {
-				c.recordCommandError(ctx, err, lastConn, totalAttempts-1)
-			}
+		if err == nil {
+			c.retryBudget.RecordSuccess()
+			return nil
+		}
+		if err == Nil {
+			c.retryBudget.RecordSuccess()
+		}
+		if !retry || (cmd.NoRetry() && !forced) ||
+			(!forced && attempt < maxRetries && !c.retryBudget.AllowRetry()) {
+			c.recordCommandError(ctx, err, lastConn, totalAttempts-1)
 			return err
 		}
 
@@ -2707,10 +2715,14 @@ func (c *baseClient) generalProcessPipelineFrom(
 		if connAcquired && dialExhausted != nil {
 			dialExhausted.Store(false)
 		}
+		if lastErr == nil {
+			c.retryBudget.RecordSuccess()
+		}
 		// Don't retry if any command in the pipeline explicitly disables retries
 		// (e.g., RawWriteToCmd which writes directly to an io.Writer and cannot
 		// undo partial writes on retry)
-		if lastErr == nil || !canRetry || (dialExhausted != nil && dialExhausted.Load()) || !shouldRetry(lastErr, true) || cmdsContainNoRetry(cmds) {
+		if lastErr == nil || !canRetry || (dialExhausted != nil && dialExhausted.Load()) || !shouldRetry(lastErr, true) || cmdsContainNoRetry(cmds) ||
+			(attempt < maxRetries && !c.retryBudget.AllowRetry()) {
 			// The error should be set here only when failing to obtain the conn.
 			// A setup failure (!connAcquired) stamps even Redis errors: no
 			// command was sent, so no per-command reply exists to preserve.
@@ -3122,6 +3134,7 @@ func NewClient(opt *Options) *Client {
 		baseClient: &baseClient{
 			apClosed:          &atomic.Bool{},
 			opt:               opt,
+			retryBudget:       newRetryBudget(opt.RetryBudget),
 			fixedDialEndpoint: fixedDialEndpoint,
 			cscPolicy:         opt.cachePolicy(),
 			onClose:           &onCloseHooks{},

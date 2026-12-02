@@ -104,6 +104,11 @@ type RingOptions struct {
 	MinRetryBackoff time.Duration
 	MaxRetryBackoff time.Duration
 
+	// RetryBudget optionally limits the fraction of requests that may be
+	// retried, preventing retry storms when Redis is overloaded.
+	// Nil (default) disables retry throttling.
+	RetryBudget *RetryBudgetConfig
+
 	DialTimeout time.Duration
 
 	// DialerRetries is the maximum number of retry attempts when dialing fails.
@@ -636,6 +641,7 @@ type Ring struct {
 	hooksMixin
 
 	opt               *RingOptions
+	retryBudget       *retryBudget
 	rec               otel.Recorder // see clientRecorder; shard clients carry their own
 	sharding          *ringSharding
 	cmdsInfoCache     *cmdsInfoCache
@@ -654,6 +660,7 @@ func NewRing(opt *RingOptions) *Ring {
 	// clobber each other's) registry.
 	customFactory := opt.NewClient != nil
 	optCopy := *opt
+	optCopy.RetryBudget = opt.RetryBudget.clone()
 	opt = &optCopy
 	opt.init()
 	// The registry must exist before the first shard is created; shards
@@ -664,6 +671,7 @@ func NewRing(opt *RingOptions) *Ring {
 
 	ring := Ring{
 		opt:               opt,
+		retryBudget:       newRetryBudget(opt.RetryBudget),
 		rec:               scopedRecorder(opt.OTelRecorder),
 		sharding:          newRingSharding(opt),
 		heartbeatCancelFn: hbCancel,
@@ -931,7 +939,14 @@ func (c *Ring) process(ctx context.Context, cmd Cmder) error {
 		}
 		attemptCtx, exhausted := shard.Client.captureFixedDialExhaustion(ctx)
 		lastErr = shard.Client.Process(attemptCtx, cmd)
-		if lastErr == nil || !shouldRetry(lastErr, cmd.readTimeout() == nil) || cmd.NoRetry() {
+		if lastErr == nil || lastErr == Nil {
+			c.retryBudget.RecordSuccess()
+			return lastErr
+		}
+		if !shouldRetry(lastErr, cmd.readTimeout() == nil) || cmd.NoRetry() {
+			return lastErr
+		}
+		if attempt < c.opt.MaxRetries && !c.retryBudget.AllowRetry() {
 			return lastErr
 		}
 		if exhausted != nil && exhausted.Load() {

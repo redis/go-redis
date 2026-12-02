@@ -61,6 +61,7 @@ type UniversalOptions struct {
 	MaxRetries      int
 	MinRetryBackoff time.Duration
 	MaxRetryBackoff time.Duration
+	RetryBudget     *RetryBudgetConfig
 
 	DialTimeout time.Duration
 
@@ -294,6 +295,7 @@ func (o *UniversalOptions) Cluster() *ClusterOptions {
 		MaxRetries:      o.MaxRetries,
 		MinRetryBackoff: o.MinRetryBackoff,
 		MaxRetryBackoff: o.MaxRetryBackoff,
+		RetryBudget:     o.RetryBudget.clone(),
 
 		DialTimeout:        o.DialTimeout,
 		DialerRetries:      o.DialerRetries,
@@ -379,6 +381,7 @@ func (o *UniversalOptions) Failover() *FailoverOptions {
 		MaxRetries:      o.MaxRetries,
 		MinRetryBackoff: o.MinRetryBackoff,
 		MaxRetryBackoff: o.MaxRetryBackoff,
+		RetryBudget:     o.RetryBudget.clone(),
 
 		DialTimeout:        o.DialTimeout,
 		DialerRetries:      o.DialerRetries,
@@ -449,6 +452,7 @@ func (o *UniversalOptions) Simple() *Options {
 		MaxRetries:      o.MaxRetries,
 		MinRetryBackoff: o.MinRetryBackoff,
 		MaxRetryBackoff: o.MaxRetryBackoff,
+		RetryBudget:     o.RetryBudget.clone(),
 
 		DialTimeout:        o.DialTimeout,
 		DialerRetries:      o.DialerRetries,
