@@ -67,10 +67,13 @@ type TSReadOptions struct {
 }
 
 type TSOptions struct {
-	Retention         int
-	ChunkSize         int
-	Encoding          string
-	DuplicatePolicy   string
+	Retention       int
+	ChunkSize       int
+	Encoding        string
+	DuplicatePolicy string
+	// OnDuplicate overrides the key's duplicate policy for the sample being
+	// added. Used by TS.ADD only.
+	OnDuplicate       string
 	Labels            map[string]string
 	IgnoreMaxTimeDiff int64
 	IgnoreMaxValDiff  float64
@@ -325,7 +328,7 @@ func (c cmdable) TSAdd(ctx context.Context, key string, timestamp interface{}, v
 
 // TSAddWithArgs - Adds a sample to a time-series key.
 // This function also allows for specifying additional options such as:
-// Retention, ChunkSize, Encoding, DuplicatePolicy and Labels.
+// Retention, ChunkSize, Encoding, DuplicatePolicy, OnDuplicate and Labels.
 // For more information - https://redis.io/commands/ts.add/
 func (c cmdable) TSAddWithArgs(ctx context.Context, key string, timestamp interface{}, value float64, options *TSOptions) *IntCmd {
 	args := []interface{}{"TS.ADD", key, timestamp, value}
@@ -342,6 +345,9 @@ func (c cmdable) TSAddWithArgs(ctx context.Context, key string, timestamp interf
 
 		if options.DuplicatePolicy != "" {
 			args = append(args, "DUPLICATE_POLICY", options.DuplicatePolicy)
+		}
+		if options.OnDuplicate != "" {
+			args = append(args, "ON_DUPLICATE", options.OnDuplicate)
 		}
 		if options.IgnoreMaxTimeDiff != 0 || options.IgnoreMaxValDiff != 0 {
 			args = append(args, "IGNORE", options.IgnoreMaxTimeDiff, options.IgnoreMaxValDiff)
@@ -798,13 +804,13 @@ func (c cmdable) TSRevRangeWithArgs(ctx context.Context, key string, fromTimesta
 		if options.Latest {
 			args = append(args, "LATEST")
 		}
-		if options.FilterByTS != nil {
+		if len(options.FilterByTS) > 0 {
 			args = append(args, "FILTER_BY_TS")
 			for _, f := range options.FilterByTS {
 				args = append(args, f)
 			}
 		}
-		if options.FilterByValue != nil {
+		if len(options.FilterByValue) > 0 {
 			args = append(args, "FILTER_BY_VALUE")
 			for _, f := range options.FilterByValue {
 				args = append(args, f)
@@ -860,13 +866,13 @@ func (c cmdable) TSRangeWithArgs(ctx context.Context, key string, fromTimestamp 
 		if options.Latest {
 			args = append(args, "LATEST")
 		}
-		if options.FilterByTS != nil {
+		if len(options.FilterByTS) > 0 {
 			args = append(args, "FILTER_BY_TS")
 			for _, f := range options.FilterByTS {
 				args = append(args, f)
 			}
 		}
-		if options.FilterByValue != nil {
+		if len(options.FilterByValue) > 0 {
 			args = append(args, "FILTER_BY_VALUE")
 			for _, f := range options.FilterByValue {
 				args = append(args, f)
@@ -1065,13 +1071,13 @@ func (c cmdable) TSMRangeWithArgs(ctx context.Context, fromTimestamp int, toTime
 		if options.Latest {
 			args = append(args, "LATEST")
 		}
-		if options.FilterByTS != nil {
+		if len(options.FilterByTS) > 0 {
 			args = append(args, "FILTER_BY_TS")
 			for _, f := range options.FilterByTS {
 				args = append(args, f)
 			}
 		}
-		if options.FilterByValue != nil {
+		if len(options.FilterByValue) > 0 {
 			args = append(args, "FILTER_BY_VALUE")
 			for _, f := range options.FilterByValue {
 				args = append(args, f)
@@ -1080,7 +1086,7 @@ func (c cmdable) TSMRangeWithArgs(ctx context.Context, fromTimestamp int, toTime
 		if options.WithLabels {
 			args = append(args, "WITHLABELS")
 		}
-		if options.SelectedLabels != nil {
+		if len(options.SelectedLabels) > 0 {
 			args = append(args, "SELECTED_LABELS")
 			args = append(args, options.SelectedLabels...)
 		}
@@ -1162,13 +1168,13 @@ func (c cmdable) TSMRevRangeWithArgs(ctx context.Context, fromTimestamp int, toT
 		if options.Latest {
 			args = append(args, "LATEST")
 		}
-		if options.FilterByTS != nil {
+		if len(options.FilterByTS) > 0 {
 			args = append(args, "FILTER_BY_TS")
 			for _, f := range options.FilterByTS {
 				args = append(args, f)
 			}
 		}
-		if options.FilterByValue != nil {
+		if len(options.FilterByValue) > 0 {
 			args = append(args, "FILTER_BY_VALUE")
 			for _, f := range options.FilterByValue {
 				args = append(args, f)
@@ -1177,7 +1183,7 @@ func (c cmdable) TSMRevRangeWithArgs(ctx context.Context, fromTimestamp int, toT
 		if options.WithLabels {
 			args = append(args, "WITHLABELS")
 		}
-		if options.SelectedLabels != nil {
+		if len(options.SelectedLabels) > 0 {
 			args = append(args, "SELECTED_LABELS")
 			args = append(args, options.SelectedLabels...)
 		}
@@ -1262,7 +1268,7 @@ func (c cmdable) TSMGetWithArgs(ctx context.Context, filters []string, options *
 		if options.WithLabels {
 			args = append(args, "WITHLABELS")
 		}
-		if options.SelectedLabels != nil {
+		if len(options.SelectedLabels) > 0 {
 			args = append(args, "SELECTED_LABELS")
 			args = append(args, options.SelectedLabels...)
 		}

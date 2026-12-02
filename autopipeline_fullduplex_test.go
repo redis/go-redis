@@ -507,8 +507,8 @@ func TestFullDuplexValidateRejects(t *testing.T) {
 		// branch fired rather than a generic check (the FD checks run first).
 		wantMsg string
 	}{
-		{"unordered", AutoPipelineOptions{FullDuplex: true, Unordered: true}, "FullDuplex requires an ordered stream"},
-		{"concurrent-batches", AutoPipelineOptions{FullDuplex: true, MaxConcurrentBatches: 2}, "FullDuplex requires MaxConcurrentBatches"},
+		{"unordered", AutoPipelineOptions{FullDuplex: true, Unordered: true}, "Unordered must not be set with FullDuplex"},
+		{"concurrent-batches", AutoPipelineOptions{FullDuplex: true, MaxConcurrentBatches: 2}, "MaxConcurrentBatches=2 must not be set above 1"},
 		{"neg-window", AutoPipelineOptions{FullDuplex: true, FullDuplexWindow: -1}, "FullDuplexWindow"},
 		{"neg-idle", AutoPipelineOptions{FullDuplex: true, FullDuplexIdleTimeout: -1}, "FullDuplexIdleTimeout"},
 		{"neg-maxhold", AutoPipelineOptions{FullDuplex: true, FullDuplexMaxHold: -1}, "FullDuplexMaxHold"},
@@ -5146,7 +5146,7 @@ func TestClusterFullDuplexReuseAfterClose(t *testing.T) {
 // getOrCreateChild's own pre-existing cached-but-closed rebuild
 // (autopipeline_cluster_fd.go childFor) already satisfies this test on its
 // own — the harder case (a submit that is already parked inside
-// fdEngine.submit's backpressure select when the child closes, per
+// fdEngine.submitToken's backpressure select when the child closes, per
 // autopipeline_fullduplex.go) is a true TOCTOU race with no deterministic
 // repro; clusterFDRouter.submit's post-dispatch retry (same file) narrows
 // that window but is not exercised as a distinct case here.
