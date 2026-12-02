@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -17,9 +16,8 @@ import (
 // sentinelCSCDiscovery supplies protocol replies without relying on global Redis
 // fixtures. Real replication and invalidation are covered by the live tests.
 type sentinelCSCDiscovery struct {
-	mu    sync.Mutex
-	addr  string
-	epoch uint64
+	mu   sync.Mutex
+	addr string
 }
 
 func (d *sentinelCSCDiscovery) reply(args []string) string {
@@ -40,8 +38,6 @@ func (d *sentinelCSCDiscovery) reply(args []string) string {
 	switch args[1] {
 	case "get-master-addr-by-name":
 		return "*2\r\n" + bulk(host) + bulk(port)
-	case "master":
-		return "*8\r\n" + bulk("ip") + bulk(host) + bulk("port") + bulk(port) + bulk("config-epoch") + bulk(strconv.FormatUint(d.epoch, 10)) + bulk("runid") + bulk(d.addr)
 	default:
 		return "*0\r\n"
 	}
@@ -50,7 +46,6 @@ func (d *sentinelCSCDiscovery) reply(args []string) string {
 func (d *sentinelCSCDiscovery) switchTo(addr string) {
 	d.mu.Lock()
 	d.addr = addr
-	d.epoch++
 	d.mu.Unlock()
 }
 
@@ -71,17 +66,6 @@ func waitSentinelCSCSignal(t testing.TB, signal <-chan struct{}, action string) 
 	case <-signal:
 	case <-time.After(6 * time.Second):
 		t.Fatalf("timed out waiting for %s", action)
-	}
-}
-
-func sentinelCSCReadyDialer(ready <-chan struct{}) func(context.Context, string, string) (net.Conn, error) {
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		select {
-		case <-ready:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		return (&net.Dialer{}).DialContext(ctx, network, addr)
 	}
 }
 
@@ -146,7 +130,7 @@ func TestSentinelRoleMismatchChoosesAnotherObserver(t *testing.T) {
 				return ""
 			})
 			b := sentinelCSCData(t, "b")
-			next := newCSCPolicyServer(t, (&sentinelCSCDiscovery{addr: b.addr, epoch: 1}).reply)
+			next := newCSCPolicyServer(t, (&sentinelCSCDiscovery{addr: b.addr}).reply)
 			oldDiscovery := &sentinelCSCDiscovery{addr: a.addr}
 			old := newCSCPolicyServer(t, func(args []string) string {
 				if len(args) > 1 && args[0] == "sentinel" && args[1] == "sentinels" {
@@ -446,7 +430,7 @@ func TestSentinelRoleRecoverySkipsStalledObserverWithoutCache(t *testing.T) {
 		<-release
 		return "-ERR unavailable\r\n"
 	})
-	goodDiscovery := &sentinelCSCDiscovery{addr: b.addr, epoch: 1}
+	goodDiscovery := &sentinelCSCDiscovery{addr: b.addr}
 	good := newCSCPolicyServer(t, func(args []string) string {
 		if len(args) > 1 && args[0] == "sentinel" && args[1] == "get-master-addr-by-name" {
 			// Prove the losing query has entered blocking socket I/O.
