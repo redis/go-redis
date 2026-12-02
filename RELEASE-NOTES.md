@@ -32,8 +32,8 @@
   or half the remaining context budget, whichever is shorter; an unavailable
   peer cannot indefinitely exclude the only responding Sentinel.
 - **Client-side cache publication:** A reply whose tracking connection was
-  removed before its coverage generation was captured is no longer cached.
-  This also protects standalone clients.
+  removed before its coverage generation was captured is returned to the
+  caller without being cached.
 
 # 9.24.1 (2026-11-27)
 

@@ -376,6 +376,19 @@ handles master/replica role changes on Sentinel-triggered failover, and its
 internal hash-slot calculation does not interfere with routing. Prefer it when
 `RouteByLatency` or `RouteRandomly` is needed.
 
+Primary-only failover clients also verify the role when `HELLO` reports one,
+for both RESP2 and RESP3, even without CSC. A non-primary data connection is
+rejected before application commands are sent, and discovery prefers another
+Sentinel. Once the previously selected Sentinel supplies a fallback response,
+peers are preferred for at most 500ms or half the remaining context budget,
+whichever is shorter. If no peer succeeds in that window, discovery uses the
+fallback and still verifies the data connection's role.
+Exhausted acquisition retries return an error matching
+`ErrEndpointChanged`, with endpoint and role details when available.
+Internal Sentinel discovery honors context deadlines, including the current
+data-dial attempt's `DialTimeout`, even when data commands use
+`ContextTimeoutEnabled: false`.
+
 ### Client-side caching
 
 go-redis supports server-assisted client-side caching for standalone and Cluster clients.
@@ -533,19 +546,6 @@ require conservative retirement.
 Use `NewFailoverClient` for each independent failover client with CSC. Passing a
 failover client's `Options()` to `NewClient` creates separate pools that are not
 owned by failover cleanup, so CSC is disabled on that constructor path.
-
-Primary-only failover clients also verify the role when `HELLO` reports one,
-for both RESP2 and RESP3, even without CSC. A non-primary data connection is
-rejected before application commands are sent, and discovery prefers another
-Sentinel. Once the previously selected Sentinel supplies a fallback response,
-peers are preferred for at most 500ms or half the remaining context budget,
-whichever is shorter. If no peer succeeds in that window, discovery uses the
-fallback and still verifies the data connection's role.
-Exhausted acquisition retries return an error matching
-`ErrEndpointChanged`, with endpoint and role details when available.
-Internal Sentinel discovery honors context deadlines, including the current
-data-dial attempt's `DialTimeout`, even when data commands use
-`ContextTimeoutEnabled: false`.
 
 ```go
 rdb := redis.NewFailoverClient(&redis.FailoverOptions{

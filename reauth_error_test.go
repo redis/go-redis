@@ -146,6 +146,148 @@ func TestStreamingReAuthRejectedRetiresConn(t *testing.T) {
 	}
 }
 
+// TestStreamingProviderErrorKeepsConn verifies that a credential-provider error
+// reported via OnError does not close an already authenticated connection
+// (whether idle or in use).
+func TestStreamingProviderErrorKeepsConn(t *testing.T) {
+	srv := startMockRESP2Server(t)
+	defer srv.Close()
+
+	provider := &capturingCredentialsProvider{}
+	client := NewClient(&Options{
+		Addr:                         srv.Addr(),
+		Protocol:                     2,
+		PoolSize:                     1,
+		MaxRetries:                   -1,
+		StreamingCredentialsProvider: provider,
+	})
+	defer client.Close()
+
+	ctx := context.Background()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("initial ping: %v", err)
+	}
+
+	cn, err := client.connPool.Get(ctx)
+	if err != nil {
+		t.Fatalf("get conn before provider error: %v", err)
+	}
+	beforeID := cn.GetID()
+	client.connPool.Put(ctx, cn)
+
+	listener := provider.capturedListener()
+	if listener == nil {
+		t.Fatal("provider was never subscribed")
+	}
+
+	// Provider error while connection is idle must not close or evict it.
+	listener.OnError(errors.New("token endpoint unavailable"))
+
+	if cn.IsClosed() {
+		t.Fatal("provider error closed an authenticated idle connection")
+	}
+	if got := client.connPool.Len(); got != 1 {
+		t.Fatalf("pool size after idle provider error = %d, want 1", got)
+	}
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("ping after idle provider error: %v", err)
+	}
+
+	// Check out the connection so it is IN_USE and deliver another provider
+	// error: it must not interrupt or close the active connection.
+	afterIdle, err := client.connPool.Get(ctx)
+	if err != nil {
+		t.Fatalf("get conn after idle provider error: %v", err)
+	}
+	if afterIdle.GetID() != beforeID {
+		client.connPool.Put(ctx, afterIdle)
+		t.Fatalf("provider error replaced authenticated connection: conn id %d -> %d", beforeID, afterIdle.GetID())
+	}
+
+	listener.OnError(errors.New("provider timeout"))
+	if afterIdle.IsClosed() {
+		client.connPool.Put(ctx, afterIdle)
+		t.Fatal("provider error closed an authenticated in-use connection")
+	}
+	client.connPool.Put(ctx, afterIdle)
+
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("ping after in-use provider error: %v", err)
+	}
+
+	afterInUse, err := client.connPool.Get(ctx)
+	if err != nil {
+		t.Fatalf("get conn after in-use provider error: %v", err)
+	}
+	gotID := afterInUse.GetID()
+	if gotID != beforeID {
+		client.connPool.Put(ctx, afterInUse)
+		t.Fatalf("in-use provider error replaced authenticated connection: conn id %d -> %d", beforeID, gotID)
+	}
+
+	// Subsequent credential rotation after provider recovery must still re-auth
+	// the surviving connection.
+	listener.OnNext(auth.NewBasicCredentials("recovered", "fresh"))
+	client.connPool.Put(ctx, afterInUse)
+
+	deadline := time.Now().Add(5 * time.Second)
+	recoveredAuth := false
+	for time.Now().Before(deadline) {
+		for _, cmd := range srv.Commands() {
+			if cmd == "AUTH RECOVERED" {
+				recoveredAuth = true
+				break
+			}
+		}
+		if recoveredAuth {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !recoveredAuth {
+		t.Fatalf("expected re-auth after provider recovery; observed commands: %v", srv.Commands())
+	}
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("ping after recovery re-auth: %v", err)
+	}
+}
+
+// TestStreamingInitialSubscribeErrorClosesConn verifies that a connection that
+// fails initial credential subscription is still closed and not pooled.
+func TestStreamingInitialSubscribeErrorClosesConn(t *testing.T) {
+	srv := startMockRESP2Server(t)
+	defer srv.Close()
+
+	subscribeErr := errors.New("initial token acquisition failed")
+	provider := &failingSubscribeProvider{err: subscribeErr}
+	client := NewClient(&Options{
+		Addr:                         srv.Addr(),
+		Protocol:                     2,
+		PoolSize:                     1,
+		MaxRetries:                   -1,
+		StreamingCredentialsProvider: provider,
+	})
+	defer client.Close()
+
+	err := client.Ping(context.Background()).Err()
+	if !errors.Is(err, subscribeErr) {
+		t.Fatalf("ping error = %v, want %v", err, subscribeErr)
+	}
+	if got := client.connPool.Len(); got != 0 {
+		t.Fatalf("pool size after failed initial subscribe = %d, want 0", got)
+	}
+}
+
+type failingSubscribeProvider struct {
+	err error
+}
+
+func (p *failingSubscribeProvider) Subscribe(
+	auth.CredentialsListener,
+) (auth.Credentials, auth.UnsubscribeFunc, error) {
+	return nil, nil, p.err
+}
+
 // authRejectingServer answers the first AUTH with +OK and every later one with a
 // WRONGPASS error, so the handshake succeeds and only the re-auth is rejected.
 // HELLO is refused to keep the handshake on the RESP2 path.
