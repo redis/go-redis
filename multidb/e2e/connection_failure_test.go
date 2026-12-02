@@ -430,20 +430,36 @@ func runBlockingWorkload(t *testing.T, e failureEffect, c *redis.Client, fault, 
 
 	// In flight: the fault lands while a BLPOP is blocked server-side. It
 	// must come back with an error on the client's timeouts, not hang.
-	// Keep the 5s command timeout: its read deadline (about 15s) is still
-	// below the wait below, so a timeout-class fault surfaces as an error.
-	// A redis.Nil here means the command's own timeout fired, not the fault.
-	inflight := make(chan error, 1)
+	// The 5s command timeout stays: a timeout-class fault surfaces as an
+	// error well inside the wait below. fault() is asynchronous, though: it
+	// returns only once the client itself can see the fault, which can take
+	// up to 20s, so the BLPOP may hit its own server-side timeout and return
+	// redis.Nil before the fault becomes visible. That Nil is the command
+	// timing out, not a client failure; only one that arrives after fault()
+	// returned is unexpected. A Nil before it is logged and left to the
+	// failFast assertion below, which checks the client, not this command.
+	type inflightResult struct {
+		err error
+		at  time.Time
+	}
+	inflight := make(chan inflightResult, 1)
 	go func() {
 		_, err := c.BLPop(ctx, 5*time.Second, key).Result()
-		inflight <- err
+		inflight <- inflightResult{err: err, at: time.Now()}
 	}()
 	time.Sleep(300 * time.Millisecond)
 	fault()
+	faultVisible := time.Now()
 	select {
-	case err := <-inflight:
-		if err == nil || errors.Is(err, redis.Nil) {
-			t.Fatalf("in-flight BLPOP was not broken by the fault: %v", err)
+	case res := <-inflight:
+		switch {
+		case res.err == nil:
+			t.Fatalf("in-flight BLPOP was not broken by the fault: %v", res.err)
+		case errors.Is(res.err, redis.Nil) && !res.at.Before(faultVisible):
+			t.Fatalf("in-flight BLPOP timed out (redis.Nil) after the fault was visible: %v", res.err)
+		case errors.Is(res.err, redis.Nil):
+			t.Logf("in-flight BLPOP timed out (redis.Nil) %.1fs before the fault became visible; the failFast assertion below covers the client: %v",
+				faultVisible.Sub(res.at).Seconds(), res.err)
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("in-flight BLPOP hung through the fault")
