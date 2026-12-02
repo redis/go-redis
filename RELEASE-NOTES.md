@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Sentinel connection verification:** Primary-only failover clients reject
+  a non-primary role reported by `HELLO`, in RESP2 and RESP3, including without
+  CSC. Re-discovery prefers another Sentinel. Acquisition failures can be
+  identified with `errors.Is(err, redis.ErrEndpointChanged)`; role failures
+  retain endpoint and role details. Internal Sentinel operations honor context
+  deadlines, including a data connection's per-attempt dial deadline.
+  Recovery queries Sentinels concurrently, prefers an observer other than the
+  one that reported the rejected endpoint, and closes losing discovery clients
+  before waiting for their queries to finish.
+  Once a fallback response is available, peer preference is limited to 500ms
+  or half the remaining context budget, whichever is shorter; an unavailable
+  peer cannot indefinitely exclude the only responding Sentinel.
 - **Client-side cache publication:** A reply whose tracking connection was
   removed before its coverage generation was captured is returned to the
   caller without being cached.

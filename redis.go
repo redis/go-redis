@@ -837,6 +837,9 @@ func (c *baseClient) initPooledConn(ctx context.Context, p pool.Pooler, cn *pool
 
 	if err := c.initConn(ctx, cn); err != nil {
 		p.Remove(ctx, cn, err)
+		if errors.Is(err, ErrEndpointChanged) {
+			return err
+		}
 		if unwrapped := errors.Unwrap(err); unwrapped != nil {
 			return unwrapped
 		}
@@ -1307,6 +1310,17 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 			}
 		}
 	}
+	if helloOK && !cn.IsPubSub() && c.opt.failover != nil {
+		if role, ok := helloCmd.Val()["role"].(string); ok && role != "master" {
+			addr := c.opt.Addr
+			if remote := cn.RemoteAddr(); remote != nil {
+				addr = remote.String()
+			}
+			c.opt.failover.rejectRole(ctx, cn.DialGeneration(), role, addr)
+			cn.GetStateMachine().Transition(pool.StateClosed)
+			return fmt.Errorf("%w: expected primary at %s, got %s", ErrEndpointChanged, addr, role)
+		}
+	}
 	if helloFallbackToRESP2 {
 		c.disableCSCServing(ctx, "HELLO 3 was rejected and the connection negotiated RESP2")
 	}
@@ -1523,6 +1537,10 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 		}
 	}
 
+	if source := c.opt.failover; source != nil && !cn.IsPubSub() && cn.DialGeneration() != source.epoch.Load() {
+		cn.GetStateMachine().Transition(pool.StateClosed)
+		return pool.ErrDialGenerationChanged
+	}
 	// Call OnConnect hook if configured
 	// The connection is in IDLE state but still owned by this goroutine
 	// If OnConnect needs to send commands, it can use the connection safely
