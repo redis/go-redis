@@ -1087,6 +1087,26 @@ func (c *sentinelFailover) Close() error {
 	return nil
 }
 
+// dropTimedOutSentinel forgets the cached Sentinel when a lookup on it ran out the caller's
+// deadline. The caller's deadline is usually one DialTimeout (MasterAddr runs inside the
+// connection pool's dial), so a Sentinel that stopped answering, e.g. one whose node died
+// silently, uses up all of it. Without this, every later lookup asks the same dead Sentinel
+// first and times out again, and the sweep of the other Sentinels never runs.
+// A cancelled context is the caller giving up, not the Sentinel failing, so it keeps the cache.
+func (c *sentinelFailover) dropTimedOutSentinel(ctx context.Context, sentinel *SentinelClient) {
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sentinel != sentinel {
+		return // another goroutine already replaced it
+	}
+	internal.Logger.Printf(ctx, "sentinel: dropping cached sentinel for master=%q: lookup ran out the deadline",
+		c.opt.MasterName)
+	_ = c.closeSentinel()
+}
+
 func (c *sentinelFailover) closeSentinel() error {
 	firstErr := c.pubsub.Close()
 	c.pubsub = nil
@@ -1132,6 +1152,7 @@ func (c *sentinelFailover) MasterAddr(ctx context.Context) (string, error) {
 		addr, err := c.getMasterAddr(ctx, sentinel)
 		if err != nil {
 			if isContextError(ctx.Err()) {
+				c.dropTimedOutSentinel(ctx, sentinel)
 				return "", err
 			}
 			// Continue on other errors
@@ -1230,6 +1251,7 @@ func (c *sentinelFailover) replicaAddrs(ctx context.Context, useDisconnected boo
 		addrs, err := c.getReplicaAddrs(ctx, sentinel)
 		if err != nil {
 			if isContextError(ctx.Err()) {
+				c.dropTimedOutSentinel(ctx, sentinel)
 				return nil, err
 			}
 			// Continue on other errors
