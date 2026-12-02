@@ -905,3 +905,360 @@ func TestClientFullDuplexRetryBudget(t *testing.T) {
 		t.Fatalf("replenished FD failing command attempts = %d, want 2", got)
 	}
 }
+
+func TestFDPartitionByRetryBudget(t *testing.T) {
+	b := newRetryBudget(&RetryBudgetConfig{Ratio: 0.001, MaxTokens: 1})
+	carry := []fdReq{
+		{sent: false}, // never reached the wire -> exempt
+		{sent: true},  // consumes the single token
+		{sent: true},  // throttled
+		{sent: false}, // never reached the wire -> exempt
+	}
+	kept, throttled := fdPartitionByRetryBudget(carry, b)
+	if len(kept) != 3 {
+		t.Fatalf("kept = %d, want 3 (2 unsent + 1 budgeted)", len(kept))
+	}
+	if len(throttled) != 1 {
+		t.Fatalf("throttled = %d, want 1", len(throttled))
+	}
+	if b.AllowRetry() {
+		t.Fatal("expected bucket to be empty after reserving 1 sent command")
+	}
+}
+
+type eofPipeConn struct {
+	net.Conn
+}
+
+func (c eofPipeConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if err == io.ErrClosedPipe {
+		return n, io.EOF
+	}
+	return n, err
+}
+
+func (c eofPipeConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if err == io.ErrClosedPipe {
+		return n, io.EOF
+	}
+	return n, err
+}
+
+func TestClientFullDuplexCarryReplayRetryBudget(t *testing.T) {
+	ctx := context.Background()
+	var getAttempts atomic.Int64
+
+	rdb := NewClient(&Options{
+		Addr:            "127.0.0.1:6379",
+		Protocol:        2,
+		MaxRetries:      1,
+		MinRetryBackoff: -1,
+		MaxRetryBackoff: -1,
+		DisableIdentity: true,
+		AutoPipelineOptions: &AutoPipelineOptions{
+			FullDuplex: true,
+		},
+		RetryBudget: &RetryBudgetConfig{
+			Ratio:     0.001,
+			MaxTokens: 1,
+		},
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			clientConn, serverConn := net.Pipe()
+			go func() {
+				defer serverConn.Close()
+				br := bufio.NewReader(serverConn)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					line = strings.TrimRight(line, "\r\n")
+					var n int
+					if _, err := fmt.Sscanf(line, "*%d", &n); err != nil || n <= 0 {
+						return
+					}
+					args := make([]string, 0, n)
+					for i := 0; i < n; i++ {
+						hdr, err := br.ReadString('\n')
+						if err != nil {
+							return
+						}
+						var l int
+						if _, err := fmt.Sscanf(strings.TrimRight(hdr, "\r\n"), "$%d", &l); err != nil {
+							return
+						}
+						buf := make([]byte, l+2)
+						if _, err := io.ReadFull(br, buf); err != nil {
+							return
+						}
+						args = append(args, string(buf[:l]))
+					}
+					cmdName := strings.ToLower(args[0])
+					if cmdName == "hello" {
+						_, _ = serverConn.Write([]byte("*0\r\n"))
+						continue
+					}
+					if cmdName == "get" {
+						getAttempts.Add(1)
+						// Drop connection immediately after reading GET to trigger EOF -> fdConnErr carry replay.
+						return
+					}
+					_, _ = serverConn.Write([]byte("+OK\r\n"))
+				}
+			}()
+			return eofPipeConn{clientConn}, nil
+		},
+	})
+	defer rdb.Close()
+
+	ap, err := rdb.AutoPipeline()
+	if err != nil {
+		t.Fatalf("AutoPipeline() failed: %v", err)
+	}
+
+	// 1. First EOF-dropped command consumes the 1 burst token -> replayed once (2 attempts).
+	getAttempts.Store(0)
+	err = ap.Get(ctx, "k").Err()
+	if err == nil {
+		t.Fatal("expected EOF error")
+	}
+	if got := getAttempts.Load(); got != 2 {
+		t.Fatalf("first FD carry replay attempts = %d, want 2 (err=%v)", got, err)
+	}
+
+	// 2. Bucket is now empty -> second EOF-dropped command must NOT be replayed (1 attempt only).
+	getAttempts.Store(0)
+	if err := ap.Get(ctx, "k").Err(); err == nil {
+		t.Fatal("expected EOF error")
+	}
+	if got := getAttempts.Load(); got != 1 {
+		t.Fatalf("throttled FD carry replay attempts = %d, want 1 (0 retries)", got)
+	}
+}
+
+func TestClientFullDuplexPipelineRetryBudget(t *testing.T) {
+	ctx := context.Background()
+	var getAttempts atomic.Int64
+
+	rdb := NewClient(&Options{
+		Addr:            "127.0.0.1:6379",
+		Protocol:        2,
+		MaxRetries:      1,
+		MinRetryBackoff: -1,
+		MaxRetryBackoff: -1,
+		DisableIdentity: true,
+		AutoPipelineOptions: &AutoPipelineOptions{
+			FullDuplex: true,
+		},
+		RetryBudget: &RetryBudgetConfig{
+			Ratio:     0.001,
+			MaxTokens: 1,
+		},
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return startFakeRESPConn(func(cmdName string, args []string) string {
+				if cmdName == "hello" {
+					return "*0\r\n"
+				}
+				if cmdName == "get" {
+					getAttempts.Add(1)
+					return "-LOADING Redis is loading the dataset in memory\r\n"
+				}
+				return "+OK\r\n"
+			}), nil
+		},
+	})
+	defer rdb.Close()
+
+	ap, err := rdb.AutoPipeline()
+	if err != nil {
+		t.Fatalf("AutoPipeline() failed: %v", err)
+	}
+
+	// 1. 2-cmd FD pipeline exceeds MaxTokens=1: must not replay (2 attempts, not 4).
+	getAttempts.Store(0)
+	pipe := ap.Pipeline()
+	pipe.Get(ctx, "a")
+	pipe.Get(ctx, "b")
+	_, _ = pipe.Exec(ctx)
+	if got := getAttempts.Load(); got != 2 {
+		t.Fatalf("2-cmd FD pipeline attempts = %d, want 2 (0 retries)", got)
+	}
+
+	// 2. 1-cmd FD pipeline consumes the 1 token and replays once (2 attempts).
+	getAttempts.Store(0)
+	pipe = ap.Pipeline()
+	pipe.Get(ctx, "a")
+	_, _ = pipe.Exec(ctx)
+	if got := getAttempts.Load(); got != 2 {
+		t.Fatalf("1-cmd FD pipeline attempts = %d, want 2 (1 initial + 1 retry)", got)
+	}
+
+	// 3. Bucket is empty -> next 1-cmd FD pipeline must NOT replay (1 attempt only).
+	getAttempts.Store(0)
+	pipe = ap.Pipeline()
+	pipe.Get(ctx, "a")
+	_, _ = pipe.Exec(ctx)
+	if got := getAttempts.Load(); got != 1 {
+		t.Fatalf("throttled 1-cmd FD pipeline attempts = %d, want 1 (0 retries)", got)
+	}
+}
+
+func TestRingPipelineReplenishesRetryBudget(t *testing.T) {
+	ctx := context.Background()
+	var getAttempts atomic.Int64
+	var failMode atomic.Bool
+
+	ring := NewRing(&RingOptions{
+		Addrs:           map[string]string{"s1": "127.0.0.1:17031"},
+		Protocol:        2,
+		MaxRetries:      3,
+		MinRetryBackoff: -1,
+		MaxRetryBackoff: -1,
+		DisableIdentity: true,
+		RetryBudget: &RetryBudgetConfig{
+			Ratio:     0.01, // 100 commands -> 1 token
+			MaxTokens: 1,
+		},
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return startFakeRESPConn(func(cmdName string, args []string) string {
+				if cmdName == "hello" {
+					return "*0\r\n"
+				}
+				if cmdName == "get" {
+					getAttempts.Add(1)
+					if failMode.Load() {
+						return "-LOADING Redis is loading the dataset in memory\r\n"
+					}
+					if len(args) > 1 && args[1] == "miss" {
+						return "$-1\r\n"
+					}
+					return "$2\r\nok\r\n"
+				}
+				return "+OK\r\n"
+			}), nil
+		},
+	})
+	defer ring.Close()
+
+	// 1. Exhaust the single burst token on Ring.Get.
+	failMode.Store(true)
+	getAttempts.Store(0)
+	_ = ring.Get(ctx, "k").Err()
+	if got := getAttempts.Load(); got != 2 {
+		t.Fatalf("first Ring.Get attempts = %d, want 2", got)
+	}
+
+	// 2. Bucket empty -> throttled to 1 attempt.
+	getAttempts.Store(0)
+	_ = ring.Get(ctx, "k").Err()
+	if got := getAttempts.Load(); got != 1 {
+		t.Fatalf("throttled Ring.Get attempts = %d, want 1", got)
+	}
+
+	// 3. Replenish via 100-cmd Ring.Pipeline (first is redis.Nil).
+	failMode.Store(false)
+	pipe := ring.Pipeline()
+	pipe.Get(ctx, "miss")
+	for i := 1; i < 100; i++ {
+		pipe.Get(ctx, "hit")
+	}
+	_, err := pipe.Exec(ctx)
+	if err != Nil {
+		t.Fatalf("expected Ring.Pipeline first error redis.Nil, got %v", err)
+	}
+
+	// 4. Budget replenished -> Ring.Get can retry once again (2 attempts).
+	failMode.Store(true)
+	getAttempts.Store(0)
+	_ = ring.Get(ctx, "k").Err()
+	if got := getAttempts.Load(); got != 2 {
+		t.Fatalf("replenished Ring.Get attempts = %d, want 2", got)
+	}
+}
+
+func TestClusterWatchRetryBudget(t *testing.T) {
+	ctx := context.Background()
+	const (
+		node1Addr = "127.0.0.1:17041"
+		node2Addr = "127.0.0.1:17042"
+	)
+
+	var node1Watches atomic.Int64
+	var node2Watches atomic.Int64
+	var mode atomic.Int32 // 0=LOADING, 1=MOVED
+
+	cc := NewClusterClient(&ClusterOptions{
+		Addrs:           []string{node1Addr},
+		Protocol:        2,
+		MaxRedirects:    3,
+		MinRetryBackoff: -1,
+		MaxRetryBackoff: -1,
+		DisableIdentity: true,
+		RetryBudget: &RetryBudgetConfig{
+			Ratio:     0.001,
+			MaxTokens: 1,
+		},
+		ClusterSlots: func(ctx context.Context) ([]ClusterSlot, error) {
+			return []ClusterSlot{
+				{
+					Start: 0,
+					End:   16383,
+					Nodes: []ClusterNode{{Addr: node1Addr}},
+				},
+			}, nil
+		},
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return startFakeRESPConn(func(cmdName string, args []string) string {
+				if cmdName == "hello" {
+					return "*0\r\n"
+				}
+				if cmdName == "watch" {
+					if addr == node1Addr {
+						node1Watches.Add(1)
+						if mode.Load() == 0 {
+							return "-LOADING Redis is loading the dataset in memory\r\n"
+						}
+						return fmt.Sprintf("-MOVED 0 %s\r\n", node2Addr)
+					}
+					node2Watches.Add(1)
+					return "+OK\r\n"
+				}
+				return "+OK\r\n"
+			}), nil
+		},
+	})
+	defer cc.Close()
+
+	// 1. First Watch LOADING consumes the 1 burst token -> 2 attempts.
+	mode.Store(0)
+	err := cc.Watch(ctx, func(tx *Tx) error { return nil }, "foo")
+	if err == nil || !strings.Contains(err.Error(), "LOADING") {
+		t.Fatalf("expected LOADING error, got %v", err)
+	}
+	if got := node1Watches.Load(); got != 2 {
+		t.Fatalf("first cluster Watch attempts = %d, want 2", got)
+	}
+
+	// 2. Bucket is empty -> second Watch LOADING is throttled to 1 attempt.
+	node1Watches.Store(0)
+	err = cc.Watch(ctx, func(tx *Tx) error { return nil }, "foo")
+	if err == nil || !strings.Contains(err.Error(), "LOADING") {
+		t.Fatalf("expected LOADING error, got %v", err)
+	}
+	if got := node1Watches.Load(); got != 1 {
+		t.Fatalf("throttled cluster Watch attempts = %d, want 1", got)
+	}
+
+	// 3. Even with 0 tokens left, MOVED redirect on Watch MUST still succeed.
+	mode.Store(1)
+	node1Watches.Store(0)
+	node2Watches.Store(0)
+	if err := cc.Watch(ctx, func(tx *Tx) error { return nil }, "foo"); err != nil {
+		t.Fatalf("expected cluster Watch MOVED to bypass retry budget, got %v", err)
+	}
+	if node1Watches.Load() != 1 || node2Watches.Load() != 1 {
+		t.Fatalf("cluster Watch MOVED counts: node1=%d node2=%d, want 1 and 1", node1Watches.Load(), node2Watches.Load())
+	}
+}

@@ -861,6 +861,7 @@ func NewSentinelClient(opt *Options) *SentinelClient {
 		baseClient: &baseClient{
 			apClosed:          &atomic.Bool{},
 			opt:               opt,
+			retryBudget:       newRetryBudget(opt.RetryBudget),
 			fixedDialEndpoint: fixedDialEndpoint,
 			onClose:           &onCloseHooks{},
 		},

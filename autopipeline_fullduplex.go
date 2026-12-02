@@ -147,6 +147,25 @@ func fdPartitionByBudget(carry []fdReq, maxRetries int) (kept, exhausted []fdReq
 	return kept, exhausted
 }
 
+// fdPartitionByRetryBudget reserves one token from budget for each previously
+// sent command in carry. Commands that never reached the wire (!r.sent) are
+// exempt and kept without consuming tokens. Returns carry, nil with zero
+// allocation when budget is nil.
+func fdPartitionByRetryBudget(carry []fdReq, budget *retryBudget) (kept, throttled []fdReq) {
+	if budget == nil {
+		return carry, nil
+	}
+	kept = make([]fdReq, 0, len(carry))
+	for _, r := range carry {
+		if !r.sent || budget.AllowRetry() {
+			kept = append(kept, r)
+		} else {
+			throttled = append(throttled, r)
+		}
+	}
+	return kept, throttled
+}
+
 // errFDConnMoving signals that carry replay stopped early because the held
 // connection was marked for handoff (MOVING/FAILING_OVER) while a recovered carry
 // was still being written. The connection is still alive, so writeCarryChunked
@@ -1617,7 +1636,8 @@ func (fd *fdEngine) run() {
 			// retries against whatever it selects (e.g. MultiDB's new active member),
 			// so re-leasing this endpoint would only delay that.
 			ownerRetries := fd.reroute != nil && fd.ownerRetries
-			if !ownerRetries && shouldRetry(aerr, true) && leaseAttempts < fd.retryBudget() {
+			if !ownerRetries && shouldRetry(aerr, true) && leaseAttempts < fd.retryBudget() &&
+				(aerr == pool.ErrClosed || fd.client == nil || fd.client.retryBudget.AllowRetry()) {
 				leaseAttempts++
 				fd.sleepBackoff(leaseAttempts)
 				continue // carry unchanged; re-lease
@@ -1702,34 +1722,47 @@ func (fd *fdEngine) run() {
 					if n < len(eligible) {
 						carry = fd.failPipelines(eligible[n:], carry, aerr)
 					}
-					retryAttempts++
-					// Already issued on the failed connection and about to be re-issued;
-					// bump attempts so a later success/failure reports the real
-					// retry_attempts (not always 1). The clean-recycle suffix path
-					// (fdRecycle) leaves attempts at 1 — that tail was never sent, so its
-					// replay is a first attempt.
-					for i := range carry {
-						carry[i].attempts++
-						// Keep a pipelined command's batch in step, so the pipeline
-						// retry charges this replay even if the command then fails
-						// here instead of completing through the reader.
-						if carry[i].pipelined {
-							carry[i].batch.fdAttempts = carry[i].attempts
+					if fd.client != nil && fd.client.retryBudget != nil {
+						var throttled []fdReq
+						carry, throttled = fdPartitionByRetryBudget(carry, fd.client.retryBudget)
+						if len(throttled) > 0 {
+							carry = fd.failPipelines(throttled, carry, aerr)
 						}
 					}
-					if fd.reroute != nil {
-						// Re-issue through the owner rather than on a fresh connection to
-						// this same endpoint, which may be gone (a cluster node replaced
-						// by topology change). Same set, same order as the replay.
-						fd.rerouteReqs(bg, carry, aerr)
-						carry = nil
+					if len(carry) > 0 {
+						retryAttempts++
+						// Already issued on the failed connection and about to be re-issued;
+						// bump attempts so a later success/failure reports the real
+						// retry_attempts (not always 1). The clean-recycle suffix path
+						// (fdRecycle) leaves attempts at 1 — that tail was never sent, so its
+						// replay is a first attempt.
+						for i := range carry {
+							carry[i].attempts++
+							// Keep a pipelined command's batch in step, so the pipeline
+							// retry charges this replay even if the command then fails
+							// here instead of completing through the reader.
+							if carry[i].pipelined {
+								carry[i].batch.fdAttempts = carry[i].attempts
+							}
+						}
+						if fd.reroute != nil {
+							// Re-issue through the owner rather than on a fresh connection to
+							// this same endpoint, which may be gone (a cluster node replaced
+							// by topology change). Same set, same order as the replay.
+							fd.rerouteReqs(bg, carry, aerr)
+							carry = nil
+						}
+						// Back off after the reroute, not before (as on the lease path):
+						// the owner serves the tail now, and the backoff only paces the
+						// re-lease so a flapping endpoint cannot spin this loop. The
+						// same-connection replay backs off before re-issuing.
+						fd.sleepBackoff(retryAttempts)
+						continue
 					}
-					// Back off after the reroute, not before (as on the lease path):
-					// the owner serves the tail now, and the backoff only paces the
-					// re-lease so a flapping endpoint cannot spin this loop. The
-					// same-connection replay backs off before re-issuing.
-					fd.sleepBackoff(retryAttempts)
-					continue
+					// All eligible commands were throttled by the retry budget and
+					// already failed above; clear eligible so the fall-through below
+					// does not fail them a second time.
+					eligible = nil
 				}
 			}
 			// Not retrying (not replayable, none eligible, or NoRetry-headed): fail the
@@ -2116,7 +2149,7 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 								continue
 							}
 							if !ownerRetries && fd.redirectAware && shouldRetry(e, false) &&
-								(fd.client == nil || fd.client.retryBudget.AllowRetry()) {
+								(isReadOnlyError(e) || fd.client == nil || fd.client.retryBudget.AllowRetry()) {
 								fd.retryOnNormalConn(req, retryStartAttempt(false, false))
 								done++
 								continue

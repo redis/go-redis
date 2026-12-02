@@ -4018,7 +4018,8 @@ func (ap *AutoPipeliner) fdPipelineExec(ctx context.Context, cmds []Cmder) error
 		// already have run, and an ordinary pipeline returns that read error
 		// instead of retrying.
 		if e := cmds[0].rawErr(); used == 1 && isRedisError(e) && shouldRetry(e, false) &&
-			fdPipelineTransportErr(cmds) == nil {
+			fdPipelineTransportErr(cmds) == nil &&
+			ap.fd.client.retryBudget.AllowRetryN(len(cmds)) {
 			retry = true
 		}
 	}

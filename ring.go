@@ -1057,6 +1057,7 @@ func (c *Ring) generalProcessPipeline(
 				return
 			}
 
+			userCmds := cmds
 			hook := shard.Client.processPipelineHook
 			if tx {
 				cmds = wrapMultiExec(ctx, cmds)
@@ -1065,6 +1066,9 @@ func (c *Ring) generalProcessPipeline(
 
 			if err = hook(ctx, cmds); err != nil {
 				errs <- err
+			}
+			if c.retryBudget != nil {
+				c.retryBudget.RecordSuccessN(countPipelineSuccesses(userCmds))
 			}
 		}(hash, cmds)
 	}

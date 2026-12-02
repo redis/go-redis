@@ -2364,7 +2364,7 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 				specialErr.node.MarkAsFailing()
 				c.state.LazyReload()
 			}
-			if specialErr.canReselect && specialErr.node != nil && !cmd.NoRetry() && ctx.Err() == nil && attempt < c.opt.MaxRedirects {
+			if specialErr.canReselect && specialErr.node != nil && !cmd.NoRetry() && ctx.Err() == nil && attempt < c.opt.MaxRedirects && c.retryBudget.AllowRetry() {
 				if exhaustedEndpoints == nil {
 					exhaustedEndpoints = make(map[string]error)
 				}
@@ -4360,7 +4360,7 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...s
 			continue
 		}
 
-		if shouldRetry(err, true) {
+		if shouldRetry(err, true) && attempt < c.opt.MaxRedirects && c.retryBudget.AllowRetry() {
 			continue
 		}
 
