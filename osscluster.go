@@ -4401,14 +4401,15 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...s
 	return err
 }
 
-// maintenance notifications won't work here for now
 // channelLessPubSubNode picks the node for a Pub/Sub connection with no
 // channel to route by (pattern-only subscriptions). In a cluster any node
 // receives classic Pub/Sub messages, so a random node works. A
 // StandaloneFallback topology has one server: known nodes can still include
-// nodes from an old topology until GC, so use the fallback node.
+// nodes from an old topology until GC, so use the fallback node. With
+// ClusterSlots the fallback is off; skip the state lookup, which would call
+// the user's ClusterSlots.
 func (c *ClusterClient) channelLessPubSubNode(ctx context.Context) (*clusterNode, error) {
-	if c.opt.StandaloneFallback {
+	if c.opt.StandaloneFallback && c.opt.ClusterSlots == nil {
 		if state, err := c.state.Get(ctx); err == nil && state.standalone && len(state.Masters) > 0 {
 			return state.Masters[0], nil
 		}
@@ -4416,6 +4417,7 @@ func (c *ClusterClient) channelLessPubSubNode(ctx context.Context) (*clusterNode
 	return c.nodes.Random()
 }
 
+// maintenance notifications won't work here for now
 func (c *ClusterClient) pubSub() *PubSub {
 	var node *clusterNode
 	pubsub := &PubSub{

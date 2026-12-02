@@ -39,6 +39,11 @@ func TestIsClusterUnsupportedError(t *testing.T) {
 		{fmt.Errorf("operation failed: %w", proto.RedisError("ERR unknown command 'CLUSTER'")), true},
 		{fmt.Errorf("operation failed: %w", proto.RedisError("ERR unknown subcommand 'SLOTS'")), true},
 		{fmt.Errorf("hook: %w", proto.RedisError("ERR unknown command 'READONLY', with args beginning with: ")), true},
+		// Connection setup failures reach CLUSTER SLOTS wrapped; they are not
+		// "not a cluster" replies.
+		{fmt.Errorf("failed to initialize connection options: %w", proto.RedisError("ERR unknown command 'CLIENT', with args beginning with: 'SETNAME' ")), false},
+		{proto.RedisError("ERR unknown subcommand 'setinfo'. Try CLIENT HELP."), false},
+		{proto.RedisError("ERR unknown command"), false},
 		{proto.RedisError("NOPERM this user has no permissions to run the 'cluster|slots' command"), false},
 		{proto.RedisError("CLUSTERDOWN The cluster is down"), false},
 		{errors.New("ERR This instance has cluster support disabled"), false}, // not a server reply
@@ -383,6 +388,74 @@ func TestClusterStandaloneFallbackWrappedError(t *testing.T) {
 		t.Fatalf("Get() = %q, %v; want %q, nil", val, err, "a")
 	}
 	assertStandaloneState(t, client, addr)
+}
+
+// With ClusterSlots the fallback is off, so a channel-less Pub/Sub must not
+// load the state (which calls the user's ClusterSlots).
+func TestClusterStandaloneFallbackPubSubWithClusterSlots(t *testing.T) {
+	ctx := context.Background()
+	addr := newFallbackTestServer(t, func(args []string) string {
+		if args[0] == "hello" {
+			return "%0\r\n"
+		}
+		return "+OK\r\n"
+	})
+	var calls atomic.Int32
+	client := newFallbackTestClient(t, &ClusterOptions{
+		Addrs:              []string{addr},
+		StandaloneFallback: true,
+		ClusterSlots: func(context.Context) ([]ClusterSlot, error) {
+			calls.Add(1)
+			return []ClusterSlot{{Start: 0, End: 16383, Nodes: []ClusterNode{{Addr: addr}}}}, nil
+		},
+	})
+
+	pubsub := client.Subscribe(ctx)
+	defer pubsub.Close()
+	if err := pubsub.Ping(ctx); err != nil {
+		t.Fatalf("Ping() = %v", err)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("ClusterSlots called %d times; want 0", n)
+	}
+}
+
+// A seed whose connection setup fails is unusable; it must not become the
+// fallback node over a healthy seed.
+func TestClusterStandaloneFallbackSkipsBrokenSeed(t *testing.T) {
+	ctx := context.Background()
+	broken := newFallbackTestServer(t, func(args []string) string {
+		switch {
+		case args[0] == "hello":
+			return "%0\r\n"
+		case args[0] == "client" && args[1] == "setname":
+			return "-ERR unknown command 'CLIENT', with args beginning with: 'SETNAME' \r\n"
+		case args[0] == "cluster":
+			return clusterDisabledReply
+		}
+		return "+OK\r\n"
+	})
+	healthy := newFallbackTestServer(t, func(args []string) string {
+		switch args[0] {
+		case "hello":
+			return "%0\r\n"
+		case "cluster":
+			return clusterDisabledReply
+		case "get":
+			return "$1\r\nh\r\n"
+		}
+		return "+OK\r\n"
+	})
+
+	client := newFallbackTestClient(t, &ClusterOptions{
+		Addrs:              []string{broken, healthy},
+		StandaloneFallback: true,
+		ClientName:         "fallback-test",
+	})
+	if val, err := client.Get(ctx, "key").Result(); err != nil || val != "h" {
+		t.Fatalf("Get() = %q, %v; want %q, nil", val, err, "h")
+	}
+	assertStandaloneState(t, client, healthy)
 }
 
 func TestPickStandaloneAddr(t *testing.T) {
