@@ -1219,3 +1219,159 @@ func TestFailedRetryQueueUntracksMovingOperation(t *testing.T) {
 		t.Fatalf("active operations after the retry could not be queued: got %d, want 0", got)
 	}
 }
+
+type closeTrackingNetConn struct {
+	mockNetConn
+	closes atomic.Int32
+}
+
+func (c *closeTrackingNetConn) Close() error {
+	c.closes.Add(1)
+	return nil
+}
+
+func TestHandoffClosesTransportOnFailureAndSuccess(t *testing.T) {
+	t.Run("closes old conn when initConn fails after socket replacement", func(t *testing.T) {
+		manager := createTestManager("127.0.0.1:6379")
+		newNetConn := &closeTrackingNetConn{mockNetConn: mockNetConn{addr: "new-endpoint:6379"}}
+		processor := NewPoolHook(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return newNetConn, nil
+		}, "tcp", &Config{
+			Mode:              ModeAuto,
+			EndpointType:      EndpointTypeAuto,
+			MaxWorkers:        1,
+			HandoffQueueSize:  10,
+			MaxHandoffRetries: 3,
+		}, manager)
+		defer processor.Shutdown(context.Background())
+
+		oldNetConn := &closeTrackingNetConn{mockNetConn: mockNetConn{addr: "old-endpoint:6379"}}
+		conn := pool.NewConn(oldNetConn)
+		conn.SetUsable(true)
+		conn.SetUsed(true)
+		conn.SetInitConnFunc(func(ctx context.Context, cn *pool.Conn) error {
+			cn.GetStateMachine().Transition(pool.StateClosed)
+			return errors.New("auth failed")
+		})
+
+		handler := &NotificationHandler{manager: manager, operationsManager: manager}
+		if err := handler.markConnForHandoff(conn, "new-endpoint:6379", 1, time.Now().Add(time.Minute)); err != nil {
+			t.Fatalf("markConnForHandoff: %v", err)
+		}
+		if _, _, err := processor.OnPut(context.Background(), conn); err != nil {
+			t.Fatalf("OnPut: %v", err)
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if !processor.IsHandoffPending(conn) && newNetConn.closes.Load() > 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		if got := newNetConn.closes.Load(); got != 1 {
+			t.Fatalf("new net.Conn Close calls: got %d, want 1", got)
+		}
+		if got := oldNetConn.closes.Load(); got != 1 {
+			t.Fatalf("old net.Conn Close calls: got %d, want 1 (leaked after failed initConn)", got)
+		}
+	})
+
+	t.Run("closes new conn when state transition fails before socket replacement", func(t *testing.T) {
+		manager := createTestManager("127.0.0.1:6379")
+		oldNetConn := &closeTrackingNetConn{mockNetConn: mockNetConn{addr: "old-endpoint:6379"}}
+		newNetConn := &closeTrackingNetConn{mockNetConn: mockNetConn{addr: "new-endpoint:6379"}}
+
+		conn := pool.NewConn(oldNetConn)
+		conn.SetUsable(true)
+		conn.SetUsed(true)
+		conn.SetInitConnFunc(func(ctx context.Context, cn *pool.Conn) error {
+			t.Error("initConn should not run after connection is closed")
+			return nil
+		})
+
+		processor := NewPoolHook(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			// Simulate the pool closing the connection while the dial to the new endpoint is in flight.
+			_ = conn.Close()
+			return newNetConn, nil
+		}, "tcp", &Config{
+			Mode:              ModeAuto,
+			EndpointType:      EndpointTypeAuto,
+			MaxWorkers:        1,
+			HandoffQueueSize:  10,
+			MaxHandoffRetries: 3,
+		}, manager)
+		defer processor.Shutdown(context.Background())
+
+		handler := &NotificationHandler{manager: manager, operationsManager: manager}
+		if err := handler.markConnForHandoff(conn, "new-endpoint:6379", 2, time.Now().Add(time.Minute)); err != nil {
+			t.Fatalf("markConnForHandoff: %v", err)
+		}
+		if _, _, err := processor.OnPut(context.Background(), conn); err != nil {
+			t.Fatalf("OnPut: %v", err)
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if !processor.IsHandoffPending(conn) && manager.GetActiveOperationCount() == 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		if got := oldNetConn.closes.Load(); got != 1 {
+			t.Fatalf("old net.Conn Close calls: got %d, want 1", got)
+		}
+		if got := newNetConn.closes.Load(); got != 1 {
+			t.Fatalf("new net.Conn Close calls: got %d, want 1 (leaked when SetNetConnAndInitConn failed before SetNetConn)", got)
+		}
+	})
+
+	t.Run("closes only old conn on successful handoff", func(t *testing.T) {
+		manager := createTestManager("127.0.0.1:6379")
+		newNetConn := &closeTrackingNetConn{mockNetConn: mockNetConn{addr: "new-endpoint:6379"}}
+		processor := NewPoolHook(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return newNetConn, nil
+		}, "tcp", &Config{
+			Mode:              ModeAuto,
+			EndpointType:      EndpointTypeAuto,
+			MaxWorkers:        1,
+			HandoffQueueSize:  10,
+			MaxHandoffRetries: 3,
+		}, manager)
+		defer processor.Shutdown(context.Background())
+
+		oldNetConn := &closeTrackingNetConn{mockNetConn: mockNetConn{addr: "old-endpoint:6379"}}
+		conn := pool.NewConn(oldNetConn)
+		conn.SetUsable(true)
+		conn.SetUsed(true)
+		conn.SetInitConnFunc(func(ctx context.Context, cn *pool.Conn) error {
+			cn.GetStateMachine().Transition(pool.StateIdle)
+			return nil
+		})
+
+		handler := &NotificationHandler{manager: manager, operationsManager: manager}
+		if err := handler.markConnForHandoff(conn, "new-endpoint:6379", 3, time.Now().Add(time.Minute)); err != nil {
+			t.Fatalf("markConnForHandoff: %v", err)
+		}
+		if _, _, err := processor.OnPut(context.Background(), conn); err != nil {
+			t.Fatalf("OnPut: %v", err)
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if conn.IsUsable() && !processor.IsHandoffPending(conn) && manager.GetActiveOperationCount() == 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		if got := oldNetConn.closes.Load(); got != 1 {
+			t.Fatalf("old net.Conn Close calls: got %d, want 1", got)
+		}
+		if got := newNetConn.closes.Load(); got != 0 {
+			t.Fatalf("new net.Conn Close calls: got %d, want 0 while conn is active", got)
+		}
+	})
+}
