@@ -166,3 +166,26 @@ func TestMockFaultInjectorStatusWhileRunning(t *testing.T) {
 		}
 	}
 }
+
+// network_failure's delay is whole seconds; a positive sub-second outage must
+// round up to 1 instead of truncating to 0, which restores immediately.
+func TestNetworkFailureDelaySeconds(t *testing.T) {
+	for _, tc := range []struct {
+		in   time.Duration
+		want int
+	}{
+		{0, 0},
+		{-time.Second, 0},
+		{time.Nanosecond, 1},
+		{500 * time.Millisecond, 1},
+		{time.Second, 1},
+		{1500 * time.Millisecond, 2},
+		// Whole values the matrix passes today must not drift.
+		{10 * time.Second, 10},
+		{30 * time.Second, 30},
+	} {
+		if got := networkFailureDelaySeconds(tc.in); got != tc.want {
+			t.Errorf("networkFailureDelaySeconds(%v) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
