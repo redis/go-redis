@@ -101,38 +101,44 @@ type FailoverOptions struct {
 	DB                           int
 
 	// ClientSideCacheConfig enables an independent cache per node when using
-	// NewFailoverClusterClient. Limits apply per node. Single-node failover
-	// clients and Sentinel discovery connections do not support CSC.
+	// NewFailoverClusterClient. NewFailoverClient supports primary-only CSC;
+	// ReplicaOnly disables it with a warning. Sentinel discovery stays uncached.
 	// As with standalone CSC, caching is disabled when DB is not zero.
 	// See ClusterOptions.ClientSideCacheConfig.
 	// Experimental: this API may change in a minor release.
 	ClientSideCacheConfig *ClientSideCacheConfig
 
+	// ClientSideCache supplies an explicit cache for NewFailoverClient. Storage
+	// is scoped to this client and its clones. It is not distributed to nodes
+	// of NewFailoverClusterClient, which creates independent local caches.
+	// Experimental: this API may change in a minor release.
+	ClientSideCache Cache
+
 	// ClientSideCacheTrackingMode selects the tracking mode for each connection.
 	// The zero value is TrackingModePlain. An invalid value logs a warning and
-	// disables CSC at construction. Only supported by NewFailoverClusterClient.
+	// disables CSC at construction. Supported by primary-only NewFailoverClient and NewFailoverClusterClient.
 	// Experimental: this API may change in a minor release.
 	ClientSideCacheTrackingMode TrackingMode
 
 	// ClientSideCacheable selects eligible unmarked calls for caching. It also
-	// applies with a custom Cache. Only supported by NewFailoverClusterClient.
+	// applies with a custom Cache. Supported by primary-only NewFailoverClient and NewFailoverClusterClient.
 	// See CacheablePredicate for its callback contract.
 	// Experimental: this API may change in a minor release.
 	ClientSideCacheable CacheablePredicate
 	// ClientSideCacheStrategy selects the node clients' tracking strategy.
-	// Only supported by NewFailoverClusterClient.
+	// Supported by primary-only NewFailoverClient and NewFailoverClusterClient.
 	// Experimental: this API may change in a minor release.
 	ClientSideCacheStrategy CSCStrategy
 	// ClientSideCacheRefreshOnInvalidate enables node-local background refresh.
-	// Only supported by NewFailoverClusterClient.
+	// Supported by primary-only NewFailoverClient and NewFailoverClusterClient.
 	// Experimental: this API may change in a minor release.
 	ClientSideCacheRefreshOnInvalidate bool
 	// ClientSideCacheCoalesceMisses coalesces concurrent node-local cache misses.
-	// Only supported by NewFailoverClusterClient.
+	// Supported by primary-only NewFailoverClient and NewFailoverClusterClient.
 	// Experimental: this API may change in a minor release.
 	ClientSideCacheCoalesceMisses bool
 	// ClientSideCacheInvalidationBatchWindow batches node-local invalidations.
-	// Only supported by NewFailoverClusterClient.
+	// Supported by primary-only NewFailoverClient and NewFailoverClusterClient.
 	// Experimental: this API may change in a minor release.
 	ClientSideCacheInvalidationBatchWindow time.Duration
 
@@ -260,8 +266,16 @@ type FailoverOptions struct {
 
 func (opt *FailoverOptions) clientOptions() *Options {
 	return &Options{
-		Addr:       "FailoverClient",
-		ClientName: opt.ClientName,
+		ClientSideCacheConfig:                  opt.ClientSideCacheConfig,
+		ClientSideCache:                        opt.ClientSideCache,
+		ClientSideCacheTrackingMode:            opt.ClientSideCacheTrackingMode,
+		ClientSideCacheable:                    opt.ClientSideCacheable,
+		ClientSideCacheStrategy:                opt.ClientSideCacheStrategy,
+		ClientSideCacheRefreshOnInvalidate:     opt.ClientSideCacheRefreshOnInvalidate,
+		ClientSideCacheCoalesceMisses:          opt.ClientSideCacheCoalesceMisses,
+		ClientSideCacheInvalidationBatchWindow: opt.ClientSideCacheInvalidationBatchWindow,
+		Addr:                                   "FailoverClient",
+		ClientName:                             opt.ClientName,
 
 		Dialer:    opt.Dialer,
 		OnConnect: opt.OnConnect,
@@ -699,6 +713,12 @@ func NewFailoverClient(failoverOpt *FailoverOptions) *Client {
 	opt.Dialer = masterReplicaDialer(failover, opt)
 	if !failoverOpt.ReplicaOnly {
 		opt.failover = failover
+	} else if opt.ClientSideCacheConfig != nil || opt.ClientSideCache != nil {
+		internal.Logger.Printf(context.Background(), "redis: client-side caching is disabled with ReplicaOnly")
+		opt.ClientSideCacheConfig, opt.ClientSideCache = nil, nil
+	}
+	if opt.ClientSideCache != nil {
+		opt.cscCacheScope = generateUniqueID() + cscNamespaceSep
 	}
 	opt.init()
 
@@ -730,11 +750,14 @@ func NewFailoverClient(failoverOpt *FailoverOptions) *Client {
 	rdb.onClose.register(onCloseHookIDSentinelFailover, failover.Close)
 	// The listener owns failover, so it cannot be its own GC cleanup target.
 	// The shared base stays alive through Conn/EphemeralConn pools as well as
-	// Client clones. Keep cleanup non-blocking; Close joins rediscovery.
+	// Client clones. Keep cleanup non-blocking; Close joins reconciliation.
 	runtime.AddCleanup(rdb.baseClient, func(f *sentinelFailover) { go func() { _ = f.Close() }() }, failover)
 	owner := weak.Make(rdb.baseClient)
 	failover.onFailover = func(ctx context.Context, _ string) {
 		if client := owner.Value(); client != nil {
+			if client.cmdMeta != nil {
+				client.cmdMeta.invalidateLiveAndRequestRefresh()
+			}
 			if p, ok := client.connPool.(*pool.ConnPool); ok {
 				_ = p.Filter(func(cn *pool.Conn) bool { return cn.DialGeneration() < failover.epoch.Load() })
 			}
@@ -763,6 +786,7 @@ func NewFailoverClient(failoverOpt *FailoverOptions) *Client {
 	// Initialize push notification processor using shared helper
 	// Use void processor by default for RESP2 connections
 	rdb.pushProcessor = initializePushProcessor(opt)
+	opt.PushNotificationProcessor = rdb.pushProcessor
 
 	// Generate unique pool names for metrics
 	uniqueID := generateUniqueID()
@@ -807,10 +831,18 @@ func NewFailoverClient(failoverOpt *FailoverOptions) *Client {
 	// configured.
 	otel.RegisterPools(rdb.recorder(), rdb.connPool, rdb.pubSubPool, rdb.getPipelinePool())
 
+	rdb.initCacheAndMetadata()
 	failover.mu.Lock()
+	failover.cscActive = rdb.cscActive
 	failover.ready = true
+	hasSource := failover.masterAddr != ""
 	failover.mu.Unlock()
 	failover.cleanOldConnections(context.Background())
+	// Prewarming may have selected an endpoint before CSC was attached. Only
+	// that case needs a baseline here; otherwise preserve lazy discovery.
+	if hasSource && rdb.cscTrackingRequested() {
+		failover.enqueueReconcile(false)
+	}
 
 	built = true
 	return rdb
@@ -1091,13 +1123,20 @@ type sentinelFailover struct {
 	// epoch is published with masterAddr under mu; pool admission only loads it.
 	epoch atomic.Uint64
 	// Fields below are protected by mu. ready publishes fully built pools.
-	ready            bool
-	rediscover       string // Discredited Sentinel address; empty for ordinary discovery.
-	roleWarned       bool
-	reconcileRunning bool
-	reconcileAgain   bool
-	reconcileCancel  context.CancelFunc
-	reconcileDone    chan struct{}
+	ready              bool
+	configEpoch        uint64
+	primaryRunID       string
+	configKnown        bool
+	cscActive          *atomic.Bool
+	rediscover         string // Discredited Sentinel address; empty for ordinary discovery.
+	roleWarned         bool
+	reconcileWarned    bool
+	reconcileRunning   bool
+	reconcileAgain     bool
+	reconcileUncertain bool
+	subscribed         bool
+	reconcileCancel    context.CancelFunc
+	reconcileDone      chan struct{}
 
 	mu         sync.RWMutex
 	masterAddr string
@@ -1450,12 +1489,28 @@ func (c *sentinelFailover) switchMasterIfCurrent(ctx context.Context, addr strin
 		return false
 	}
 	c.masterAddr = addr
+	c.primaryRunID = ""
+	// The version still fences older observers, but it describes the previous
+	// endpoint. Establish the new baseline without retiring its fresh sockets.
+	c.configKnown = false
 	c.roleWarned = false
 	c.epoch.Add(1)
 	c.mu.Unlock()
 	internal.Logger.Printf(ctx, "sentinel: new master=%q addr=%q", c.opt.MasterName, addr)
 	c.cleanOldConnections(ctx)
+	if c.trackingActive() {
+		c.enqueueReconcile(false)
+	}
 	return true
+}
+
+// trackingActive borrows the successful CSC-attachment signal published after
+// construction. Configured-but-disabled caches must not retire data sockets.
+func (c *sentinelFailover) trackingActive() bool {
+	c.mu.RLock()
+	active := c.cscActive
+	c.mu.RUnlock()
+	return active != nil && active.Load()
 }
 
 // rejectRole makes the next discovery prefer a different observer. Repeated
@@ -1476,13 +1531,14 @@ func (c *sentinelFailover) rejectRole(ctx context.Context, generation uint64, ro
 	}
 	warn := !c.roleWarned
 	c.roleWarned = true
+	c.configKnown = false
 	c.epoch.Add(1)
 	c.mu.Unlock()
 	if warn {
 		internal.Logger.Printf(ctx, "sentinel: expected primary at %s, got role %q; rediscovering through Sentinels", addr, role)
 	}
 	c.cleanOldConnections(ctx)
-	c.enqueueReconcile()
+	c.enqueueReconcile(false)
 }
 
 func (c *sentinelFailover) cleanOldConnections(ctx context.Context) {
@@ -1536,14 +1592,34 @@ func (c *sentinelFailover) listen(pubsub *PubSub) {
 	if c.onUpdate != nil {
 		c.onUpdate(ctx)
 	}
-	for msg := range pubsub.Channel() {
+	for event := range pubsub.ChannelWithSubscriptions() {
 		ctx = pubsub.getContext()
-		if msg.Channel == "+switch-master" {
-			parts := strings.Fields(msg.Payload)
-			if len(parts) != 5 || parts[0] != c.opt.MasterName {
-				continue
+		switch msg := event.(type) {
+		case *Subscription:
+			// Exactly one channel's ACK schedules reconciliation, including on
+			// resubscribe. The other channel's ACK must not duplicate the work.
+			if msg.Kind == "subscribe" && msg.Channel == "+switch-master" && !c.opt.ReplicaOnly && c.onFailover != nil {
+				c.mu.Lock()
+				uncertain := c.subscribed
+				c.subscribed = true
+				c.mu.Unlock()
+				if c.trackingActive() {
+					c.enqueueReconcile(uncertain)
+				}
 			}
-			c.trySwitchMaster(ctx, net.JoinHostPort(parts[3], parts[4]))
+			continue
+		case *Message:
+			if msg.Channel == "+switch-master" {
+				parts := strings.Fields(msg.Payload)
+				if len(parts) != 5 || parts[0] != c.opt.MasterName {
+					continue
+				}
+				// Discovery can select the promoted primary before MASTER has
+				// caught up. Even an already-processed switch needs a new baseline.
+				if !c.trySwitchMaster(ctx, net.JoinHostPort(parts[3], parts[4])) && c.trackingActive() {
+					c.enqueueReconcile(false)
+				}
+			}
 		}
 		if c.onUpdate != nil {
 			c.onUpdate(ctx)
@@ -1551,12 +1627,13 @@ func (c *sentinelFailover) listen(pubsub *PubSub) {
 	}
 }
 
-func (c *sentinelFailover) enqueueReconcile() {
+func (c *sentinelFailover) enqueueReconcile(uncertain bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return
 	}
+	c.reconcileUncertain = c.reconcileUncertain || uncertain
 	if c.reconcileRunning {
 		c.reconcileAgain = true
 		return
@@ -1569,11 +1646,14 @@ func (c *sentinelFailover) enqueueReconcile() {
 		defer close(done)
 		defer cancel()
 		for {
+			// Internal discovery is bounded even when application socket
+			// timeouts are disabled. Every reconnect shares this one task.
+			c.mu.Lock()
+			uncertain := c.reconcileUncertain
+			c.reconcileUncertain = false
+			c.mu.Unlock()
 			attemptCtx, stop := context.WithTimeout(ctx, 5*time.Second)
-			observed := c.epoch.Load()
-			if addr, err := c.MasterAddr(attemptCtx); err == nil {
-				c.switchMasterIfCurrent(attemptCtx, addr, observed)
-			}
+			c.reconcilePrimary(attemptCtx, uncertain)
 			stop()
 			c.mu.Lock()
 			if c.closed || !c.reconcileAgain {
@@ -1586,6 +1666,88 @@ func (c *sentinelFailover) enqueueReconcile() {
 		}
 	}()
 }
+
+func (c *sentinelFailover) reconcilePrimary(ctx context.Context, uncertain bool) {
+	observed := c.epoch.Load()
+	addr, err := c.MasterAddr(ctx)
+	if err != nil {
+		// A failed reconnect verification cannot establish that old tracking
+		// still covers the current primary. Retire it only while tracking is active.
+		if uncertain && c.trackingActive() {
+			c.mu.Lock()
+			changed := !c.closed && c.epoch.Load() == observed
+			if changed {
+				c.epoch.Add(1)
+			}
+			c.mu.Unlock()
+			if changed {
+				c.cleanOldConnections(ctx)
+			}
+		}
+		return
+	}
+	c.mu.RLock()
+	sentinel := c.sentinel
+	c.mu.RUnlock()
+	if sentinel == nil {
+		return
+	}
+	// Unlike GET-MASTER-ADDR-BY-NAME, MASTER may still describe the old
+	// address during promotion. Its runid is usable only for the same target.
+	info, infoErr := sentinel.Master(ctx, c.opt.MasterName).Result()
+	config, parseErr := strconv.ParseUint(info["config-epoch"], 10, 64)
+	runID := ""
+	if net.JoinHostPort(info["ip"], info["port"]) == addr {
+		runID = info["runid"]
+	}
+	known := infoErr == nil && parseErr == nil && net.JoinHostPort(info["ip"], info["port"]) == addr
+	active := c.trackingActive()
+	c.mu.Lock()
+	// A reconnect accepted during this baseline's I/O must be evaluated against
+	// the previous baseline, not hidden by this task's newer observation.
+	if c.closed || c.epoch.Load() != observed || !uncertain && c.reconcileUncertain {
+		c.mu.Unlock()
+		return
+	}
+	// Keep the high-water version when an observer is behind or its monitor
+	// was reset. Such an observer cannot roll back the selected endpoint or
+	// prove coverage across a subscription gap. A baseline refresh without a
+	// gap does not, by itself, justify retiring any connection.
+	older := known && config < c.configEpoch
+	coverageChanged := uncertain && (!known || older || !c.configKnown) ||
+		known && !older && c.configKnown && config != c.configEpoch ||
+		!older && addr == c.masterAddr && runID != "" && c.primaryRunID != "" && runID != c.primaryRunID
+	addressChanged := addr != c.masterAddr && !older
+	changed := addressChanged || active && coverageChanged
+	if addressChanged {
+		c.masterAddr = addr
+		c.primaryRunID = ""
+		c.configKnown = false
+		c.roleWarned = false
+	}
+	if known && !older {
+		c.configEpoch, c.configKnown = config, true
+		if runID != "" {
+			c.primaryRunID = runID
+		}
+	}
+	warn := active && uncertain && (!known || older) && !c.reconcileWarned
+	if warn {
+		c.reconcileWarned = true
+	}
+	if changed {
+		c.epoch.Add(1)
+	}
+	c.mu.Unlock()
+	if warn {
+		internal.Logger.Printf(ctx, "sentinel: cannot verify configuration epoch; retiring existing data connections after resubscribe")
+	}
+	if changed {
+		c.cleanOldConnections(ctx)
+	}
+}
+
+//------------------------------------------------------------------------------
 
 // NewFailoverClusterClient returns a client that supports routing read-only commands
 // to a replica node.

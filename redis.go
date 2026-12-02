@@ -1556,7 +1556,12 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 		// Without HELLO, a reconnect must verify the old identity in the
 		// background.
 		if helloOK {
-			c.cmdMeta.onServerHello(helloServerFingerprint(helloCmd.Val()))
+			fingerprint := helloServerFingerprint(helloCmd.Val())
+			if failover := c.opt.failover; failover != nil {
+				c.cmdMeta.onServerHelloForSource(fingerprint, &failover.epoch, cn.DialGeneration())
+			} else {
+				c.cmdMeta.onServerHello(fingerprint)
+			}
 		} else {
 			c.cmdMeta.requestVerification()
 		}
@@ -3131,6 +3136,11 @@ func NewClient(opt *Options) *Client {
 	}
 	// clone to not share options with the caller
 	opt = opt.clone()
+	if opt.failover != nil {
+		// These independent pools do not belong to the borrowed failover's
+		// cleanup callback. Only NewFailoverClient can attach its cache safely.
+		opt.ClientSideCacheConfig, opt.ClientSideCache = nil, nil
+	}
 	fixedDialEndpoint := opt.Dialer == nil
 	opt.init()
 
@@ -3210,43 +3220,7 @@ func NewClient(opt *Options) *Client {
 
 	c.initStreamingCredentials()
 
-	// Cluster node clients share their parent's metadata without owning a store.
-	c.baseClient.metadataSource = opt.cscMetadataSource
-
-	// CSC wiring (SharedTracking): shared cache + per-connection CLIENT TRACKING +
-	// background drainer. attachCSC is the strategy dispatch entry.
-	if opt.Protocol == 3 {
-		var cache Cache
-		if explicit := opt.ClientSideCache; explicit != nil {
-			cache = explicit
-		} else if cfg := opt.ClientSideCacheConfig; cfg != nil {
-			cache = NewLocalCache(*cfg)
-			// We constructed it, so we own it (may flush on drainer stop).
-			c.baseClient.cscOwnsCache = true
-		}
-		// CSC is only supported with the built-in push processor: it depends on the
-		// built-in draining kernel-only readability and treating a boundary read timeout
-		// as benign. Warn (do not fail) when a custom processor is paired with CSC — the
-		// contract is that behavior is otherwise undefined. See .claude/specs/push.md.
-		if cache != nil {
-			if _, builtin := c.pushProcessor.(*push.Processor); !builtin {
-				internal.Logger.Printf(context.Background(),
-					"redis: client-side caching enabled with a custom PushNotificationProcessor; "+
-						"CSC is only supported with the built-in processor, behavior is otherwise undefined "+
-						"(invalidation freshness and idle-connection health not guaranteed)")
-			}
-			// Publish the weak back-reference to the canonical *Client BEFORE attachCSC
-			// starts the drainer. The push-handler adapter's canonical close reads
-			// cscClientWeak on the drainer goroutine; setting it afterwards (it used to be
-			// set only later, in cscRegisterCleanups) raced that read and could miss the
-			// close for a push that arrived in the window. Weak so a dropped *Client stays
-			// collectible and its GC cleanup still fires.
-			c.baseClient.cscClientWeak = weak.Make(&c)
-		}
-		c.baseClient.attachCSC(context.Background(), cache)
-	}
-	// Stop metadata and CSC workers if the client is collected without Close.
-	cscRegisterCleanups(&c)
+	c.initCacheAndMetadata()
 
 	// Initialize maintnotifications first if enabled and protocol is RESP3
 	if opt.MaintNotificationsConfig != nil && opt.MaintNotificationsConfig.Mode != maintnotifications.ModeDisabled && opt.Protocol == 3 {
@@ -4222,4 +4196,46 @@ func (c *baseClient) pushNotificationHandlerContext(cn *pool.Conn) push.Notifica
 		ConnPool: connPool,
 		Conn:     cn, // Wrap in adapter for easier interface access
 	}
+}
+
+// initCacheAndMetadata shares storage, metadata and worker ownership setup.
+func (c *Client) initCacheAndMetadata() {
+	opt := c.opt
+	// Cluster node clients share their parent's metadata without owning a store.
+	c.baseClient.metadataSource = opt.cscMetadataSource
+
+	// CSC wiring (SharedTracking): shared cache + per-connection CLIENT TRACKING +
+	// background drainer. attachCSC is the strategy dispatch entry.
+	if opt.Protocol == 3 {
+		var cache Cache
+		if explicit := opt.ClientSideCache; explicit != nil {
+			cache = explicit
+		} else if cfg := opt.ClientSideCacheConfig; cfg != nil {
+			cache = NewLocalCache(*cfg)
+			// We constructed it, so we own it (may flush on drainer stop).
+			c.baseClient.cscOwnsCache = true
+		}
+		// CSC is only supported with the built-in push processor: it depends on the
+		// built-in draining kernel-only readability and treating a boundary read timeout
+		// as benign. Warn (do not fail) when a custom processor is paired with CSC — the
+		// contract is that behavior is otherwise undefined. See .claude/specs/push.md.
+		if cache != nil {
+			if _, builtin := c.pushProcessor.(*push.Processor); !builtin {
+				internal.Logger.Printf(context.Background(),
+					"redis: client-side caching enabled with a custom PushNotificationProcessor; "+
+						"CSC is only supported with the built-in processor, behavior is otherwise undefined "+
+						"(invalidation freshness and idle-connection health not guaranteed)")
+			}
+			// Publish the weak back-reference to the canonical *Client BEFORE attachCSC
+			// starts the drainer. The push-handler adapter's canonical close reads
+			// cscClientWeak on the drainer goroutine; setting it afterwards (it used to be
+			// set only later, in cscRegisterCleanups) raced that read and could miss the
+			// close for a push that arrived in the window. Weak so a dropped *Client stays
+			// collectible and its GC cleanup still fires.
+			c.baseClient.cscClientWeak = weak.Make(c)
+		}
+		c.baseClient.attachCSC(context.Background(), cache)
+	}
+	// Stop metadata and CSC workers if the client is collected without Close.
+	cscRegisterCleanups(c)
 }

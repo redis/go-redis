@@ -47,7 +47,8 @@ type Limiter interface {
 
 // Options keeps the settings to set up redis connection.
 type Options struct {
-	failover *sentinelFailover
+	failover      *sentinelFailover
+	cscCacheScope string
 	// failoverOwner keeps shared discovery alive when Options are copied to NewClient.
 	failoverOwner *baseClient
 
