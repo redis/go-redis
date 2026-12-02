@@ -12,7 +12,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"weak"
 
 	"github.com/redis/go-redis/v9/auth"
 	"github.com/redis/go-redis/v9/internal"
@@ -527,7 +526,7 @@ type baseClient struct {
 	// purpose: a strong back-reference would make the wrapper reachable from
 	// the drainer goroutine and the drop-without-Close cleanup
 	// (cscRegisterCleanups) could never fire.
-	cscClientWeak weak.Pointer[Client]
+	cscClientWeak weakClient
 	// cscMissCoalescer is atomic: a miss (processCached) races Close, which
 	// Swaps it to nil — readers Load once (a double-load could call fetch on a
 	// nil receiver) and exactly one closer wins the Swap.
@@ -3103,6 +3102,10 @@ type Client struct {
 	autopipeliner       *AutoPipeliner // blocking face (Client.AutoPipeline)
 	asyncAutopipeliner  *AutoPipeliner // deferred face (Client.AsyncAutoPipeline)
 	autopipelinerClosed bool           // set by Close: refuse to resurrect a pipeliner on a closed client
+
+	// selfRef is the target of weak pointers to this client (see weakClient).
+	// Set by the constructors; nil when the client was built another way.
+	selfRef *clientRef
 }
 
 // NewClient returns a client to the Redis Server specified by Options.
@@ -3128,6 +3131,7 @@ func NewClient(opt *Options) *Client {
 			himport:           newHImportRegistry(),
 		},
 	}
+	c.selfRef = &clientRef{c: &c}
 	c.rec, c.poolMetrics = clientRecorder(opt.OTelRecorder)
 	c.init()
 
@@ -3223,7 +3227,7 @@ func NewClient(opt *Options) *Client {
 			// set only later, in cscRegisterCleanups) raced that read and could miss the
 			// close for a push that arrived in the window. Weak so a dropped *Client stays
 			// collectible and its GC cleanup still fires.
-			c.baseClient.cscClientWeak = weak.Make(&c)
+			c.baseClient.cscClientWeak = makeWeakClient(&c)
 		}
 		c.baseClient.attachCSC(context.Background(), cache)
 	}
@@ -3291,6 +3295,8 @@ func (c *Client) WithTimeout(timeout time.Duration) *Client {
 	c.autopipelinerMu.Lock()
 	clone := *c
 	c.autopipelinerMu.Unlock()
+	// Do not share the source's selfRef: it holds the source strongly.
+	clone.selfRef = &clientRef{c: &clone}
 	if c.lifecycleOwner != nil {
 		clone.lifecycleOwner = c.lifecycleOwner
 	} else if c.baseClient.cscDrainHandle != nil || c.baseClient.cmdMeta != nil {
@@ -3306,7 +3312,7 @@ func (c *Client) WithTimeout(timeout time.Duration) *Client {
 	// kept alive by this clone's strong ref, so closeCanonical resolves it and
 	// calls owner.Close() (the full CSC + autopipeliner teardown).
 	if clone.lifecycleOwner != nil {
-		clone.baseClient.cscClientWeak = weak.Make(clone.lifecycleOwner)
+		clone.baseClient.cscClientWeak = makeWeakClient(clone.lifecycleOwner)
 	}
 	clone.init()
 	return &clone

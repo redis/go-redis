@@ -695,6 +695,7 @@ func NewFailoverClient(failoverOpt *FailoverOptions) *Client {
 			himport:   newHImportRegistry(),
 		},
 	}
+	rdb.selfRef = &clientRef{c: rdb}
 	rdb.rec, rdb.poolMetrics = clientRecorder(opt.OTelRecorder)
 	rdb.init()
 

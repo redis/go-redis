@@ -59,6 +59,23 @@ jobs:
           go test ./internal/...
           go test -run 'TestNew(Failover)?ClientPanic|TestSlotNodeWithinLatencyRotationPastIntMax|TestCmdIntFromIntegerReplyOutOfRange' .
 
+  import-archive-size:
+    name: import-archive-size
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      # A package that only references go-redis types must stay small.
+      # See scripts/check-import-archive-size.sh and issue #4468.
+      - name: Check importer archive size
+        run: make check.import-size
+
   benchmark:
     name: benchmark
     needs: go-versions
