@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Client-side cache publication:** A reply whose tracking connection was
+  removed before its coverage generation was captured is returned to the
+  caller without being cached.
+
 # 9.24.1 (2026-11-27)
 
 This is a patch release with bug fixes. It also adds one option to `redisotel-native` (`WithClosedPoolSeriesRetention`), which has a default and needs no change. Upgrading from 9.24.0 is a drop-in replacement. Note the behavior change of `ScanIterator.Vals` below.
