@@ -947,10 +947,15 @@ func (h *cscEvictOnRemoveHook) invalidateAllCoverage() {
 	}
 }
 
-// registerConnEvictHook wires the required OnRemove eviction hook.
+// registerConnEvictHook wires the required OnRemove eviction hook on the main
+// pool and on the pipeline pool, whose conns are tracked too (OPTIN). One hook
+// object, so both pools share one init-generation map.
 func (c *baseClient) registerConnEvictHook(cache Cache, reg poolHookSupport) {
 	h := &cscEvictOnRemoveHook{evictor: cache, initGen: make(map[uint64]uint64)}
 	reg.AddPoolHook(h)
+	if ref := c.loadPipelinePool(); ref != nil {
+		ref.pool.AddPoolHook(h)
+	}
 	c.cscPoolHook = h
 }
 
@@ -1236,6 +1241,12 @@ func (c *baseClient) startBackgroundDrainer() {
 	if !ok {
 		return
 	}
+	// Pipeline-pool conns are tracked too (OPTIN); their idle conns are swept
+	// in a second pass per tick.
+	var pp idleConnDrainer
+	if ref := c.loadPipelinePool(); ref != nil {
+		pp = ref.pool
+	}
 	if c.cscDrainHandle != nil {
 		return // already running (startBackgroundDrainer runs once, in NewClient)
 	}
@@ -1279,6 +1290,9 @@ func (c *baseClient) startBackgroundDrainer() {
 				if reg, ok := c.connPool.(poolHookSupport); ok {
 					reg.RemovePoolHook(c.cscPoolHook)
 				}
+				if ref := c.loadPipelinePool(); ref != nil {
+					ref.pool.RemovePoolHook(c.cscPoolHook)
+				}
 			}
 			if hook := c.cscHook(); hook != nil {
 				hook.invalidateAllCoverage()
@@ -1290,8 +1304,9 @@ func (c *baseClient) startBackgroundDrainer() {
 		}()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		// st persists round/visited across ticks; single-goroutine, no lock.
-		var st pool.DrainState
+		// st and stPipe persist round/visited across ticks; single-goroutine,
+		// no lock.
+		var st, stPipe pool.DrainState
 		consecFatal := 0
 		drain := func(cn *pool.Conn) error {
 			processorSucceeded, err := c.drainPushNotifications(cn)
@@ -1318,6 +1333,9 @@ func (c *baseClient) startBackgroundDrainer() {
 				// ctx bounds the whole pass; the drain read has its own hard deadline.
 				cycleCtx, cancel := context.WithTimeout(context.Background(), interval/2)
 				cp.DrainIdleConns(cycleCtx, &st, drain)
+				if pp != nil {
+					pp.DrainIdleConns(cycleCtx, &stPipe, drain)
+				}
 				cancel()
 				if !builtinProc && consecFatal >= cscDrainCustomErrCap {
 					internal.Logger.Printf(context.Background(),
