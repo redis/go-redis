@@ -82,6 +82,14 @@ func (s *drainTestServer) serve(c net.Conn) {
 					reply = ">2\r\n$10\r\ndrain_test\r\n$3\r\nabc\r\n" + reply
 				}
 			}
+		case "SELECT", "BLPOP":
+			// Never drainable: SELECT changes the session, BLPOP is blocking.
+			time.Sleep(s.slowDelay)
+			if strings.ToUpper(args[0]) == "SELECT" {
+				reply = "+OK\r\n"
+			} else {
+				reply = fmt.Sprintf("*2\r\n$%d\r\n%s\r\n$1\r\nv\r\n", len(args[1]), args[1])
+			}
 		case "MGET":
 			// With splitReply, everything up to the last element is sent before
 			// the delay, so a timed-out read stops between two complete frames
@@ -217,6 +225,42 @@ func TestDrainOnContextTimeoutPartialReplyClosesConn(t *testing.T) {
 
 	if dials := srv.dials.Load(); dials != 2 {
 		t.Fatalf("dials = %d, want 2: a partially read reply must close the conn", dials)
+	}
+}
+
+// TestDrainOnContextTimeoutNotDrainableClosesConn covers commands that pass the
+// zero-bytes check but must still close the conn: a raw blocking command with
+// no read timeout, and a command that changes the connection session.
+func TestDrainOnContextTimeoutNotDrainableClosesConn(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []interface{}
+	}{
+		{"BLPOP", []interface{}{"BLPOP", "list", 0}},
+		{"SELECT", []interface{}{"SELECT", 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &drainTestServer{slowDelay: 150 * time.Millisecond}
+			rdb := newDrainTestClient(startDrainTestServer(t, srv), 2, true, 2*time.Second)
+			defer rdb.Close()
+
+			getFast(t, rdb)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+			defer cancel()
+			if err := rdb.Do(ctx, tc.args...).Err(); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("%s err = %v, want context.DeadlineExceeded", tc.name, err)
+			}
+			// Not drained, so the next command does not wait for the late reply.
+			start := time.Now()
+			getFast(t, rdb)
+			if waited := time.Since(start); waited > 100*time.Millisecond {
+				t.Fatalf("next command waited %v for a %s drain", waited, tc.name)
+			}
+
+			if dials := srv.dials.Load(); dials != 2 {
+				t.Fatalf("dials = %d, want 2: %s must close the conn on timeout", dials, tc.name)
+			}
+		})
 	}
 }
 

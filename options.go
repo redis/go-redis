@@ -212,8 +212,10 @@ type Options struct {
 	//
 	// Only single commands whose deadline expired before any reply bytes arrived
 	// are drained. Write timeouts, partially read replies, pipelines, transactions,
-	// blocking commands, Pub/Sub and client-side caching reads always close the
-	// connection.
+	// blocking commands (by their COMMAND metadata, including raw Do calls),
+	// commands that change the connection session (SELECT, AUTH, HELLO, MULTI,
+	// WATCH, CLIENT SETNAME/TRACKING, ...), unknown commands, Pub/Sub and
+	// client-side caching reads always close the connection.
 	//
 	// default: false
 	DrainOnContextTimeout bool

@@ -1694,12 +1694,17 @@ func (c *baseClient) canDrainOnRelease(p pool.Pooler, cn *pool.Conn, err error) 
 // out, removes the conn as an undrained context timeout always did.
 func (c *baseClient) drainAndRelease(p pool.Pooler, cn *pool.Conn, replies int, cause error) {
 	ctx := context.Background()
-	err := cn.WithReaderHardDeadline(c.contextTimeoutDrainTimeout(), func(rd *proto.Reader) error {
+	budget := c.contextTimeoutDrainTimeout()
+	// Push handlers get a context bounded by the same budget as the read, so a
+	// slow handler cannot hold the pool slot past ContextTimeoutDrainTimeout.
+	pushCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	err := cn.WithReaderHardDeadline(budget, func(rd *proto.Reader) error {
 		for ; replies > 0; replies-- {
 			if c.opt.Protocol == 3 && c.pushProcessor != nil {
 				// Blocking mode: handles every push ahead of the reply and stops
 				// when a non-push frame is next.
-				if err := c.drainPushFrames(ctx, cn, rd, true); err != nil {
+				if err := c.drainPushFrames(pushCtx, cn, rd, true); err != nil {
 					return err
 				}
 			}
@@ -1719,6 +1724,78 @@ func (c *baseClient) drainAndRelease(p pool.Pooler, cn *pool.Conn, replies int, 
 		return
 	}
 	c.releaseConnToPool(ctx, p, cn, nil)
+}
+
+// drainSessionCommands are commands whose effect on the connection session
+// (selected DB, identity, protocol, transaction or tracking state, ...) the
+// server applies even when the caller already gave up on the reply. Closing the
+// conn hides that from the next caller; draining it would not, so they are never
+// drained.
+var drainSessionCommands = map[string]struct{}{
+	"select":       {},
+	"auth":         {},
+	"hello":        {},
+	"reset":        {},
+	"multi":        {},
+	"exec":         {},
+	"discard":      {},
+	"watch":        {},
+	"unwatch":      {},
+	"readonly":     {},
+	"readwrite":    {},
+	"asking":       {},
+	"quit":         {},
+	"monitor":      {},
+	"subscribe":    {},
+	"unsubscribe":  {},
+	"psubscribe":   {},
+	"punsubscribe": {},
+	"ssubscribe":   {},
+	"sunsubscribe": {},
+	"himport":      {},
+}
+
+// drainSessionClientSubcommands are the CLIENT subcommands that change the
+// calling connection's session.
+var drainSessionClientSubcommands = map[string]struct{}{
+	"setname":  {},
+	"setinfo":  {},
+	"tracking": {},
+	"caching":  {},
+	"reply":    {},
+	"no-evict": {},
+	"no-touch": {},
+}
+
+// changesConnSession reports whether cmd changes the state of the connection
+// it runs on (see drainSessionCommands).
+func changesConnSession(cmd Cmder) bool {
+	name := cmd.Name()
+	if _, ok := drainSessionCommands[name]; ok {
+		return true
+	}
+	if name == "client" {
+		_, ok := drainSessionClientSubcommands[internal.ToLower(cmd.stringArg(1))]
+		return ok
+	}
+	return false
+}
+
+// cmdDrainable reports whether a timed-out reply to cmd may be drained instead
+// of closing the conn. Blocking commands are excluded by their COMMAND metadata
+// (the same blocking flag the CSC eligibility check uses), so a raw
+// Do(ctx, "BLPOP", key, 0) without a read timeout is caught too; unknown
+// commands fail closed. Commands that change the connection session are
+// excluded by name.
+func (c *baseClient) cmdDrainable(cmd Cmder) bool {
+	if cmd.readTimeout() != nil {
+		return false
+	}
+	meta, ok := cscLookupMeta(c.cscInvocationView(cmd), cmd)
+	if !ok || meta.bits&cscFlagBlocking != 0 {
+		return false
+	}
+	return !changesConnSession(cmd)
 }
 
 func (c *baseClient) withConn(
@@ -2376,11 +2453,12 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 		// A reply that hits the context deadline can be drained later instead of
 		// closing the conn, but only when this read is the plain one-reply case:
 		// no CSC prefix or raw capture, no injected HIMPORT replies, not a blocking
-		// command (its server-side wait can outlive any drain budget), and nothing
-		// already buffered, so a zero-byte read proves a frame boundary.
+		// command (its server-side wait can outlive any drain budget), not a
+		// command that changes the connection session, and nothing already
+		// buffered, so a zero-byte read proves a frame boundary.
 		canDrain := c.opt.DrainOnContextTimeout && c.opt.ContextTimeoutEnabled &&
 			flag == 0 && capture == nil && len(injected) == 0 &&
-			cmd.readTimeout() == nil && !cn.HasBufferedData()
+			!cn.HasBufferedData() && c.cmdDrainable(cmd)
 		var readStart uint64
 		if canDrain {
 			readStart = cn.BytesRead()
