@@ -16,6 +16,8 @@ var (
 	ErrInvalidEndpointType               = errors.New(logs.InvalidEndpointTypeError())
 	ErrInvalidMaintNotifications         = errors.New(logs.InvalidMaintNotificationsError())
 	ErrMaxHandoffRetriesReached          = errors.New(logs.MaxHandoffRetriesReachedError())
+	ErrInvalidMaintenanceWindowGrace     = errors.New("maintnotifications: MaintenanceWindowGrace must not be negative")
+	ErrInvalidMaintenanceWindowMax       = errors.New("maintnotifications: MaintenanceWindowMax must not be negative")
 
 	// Configuration validation errors
 

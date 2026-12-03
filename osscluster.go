@@ -2457,6 +2457,22 @@ func (c *ClusterClient) OnNewNode(fn func(rdb *Client)) {
 	c.nodes.OnNewNode(fn)
 }
 
+// InMaintenance reports whether any known node client is in a server
+// maintenance window (see Client.InMaintenance). Always false when
+// maintenance notifications are disabled.
+func (c *ClusterClient) InMaintenance() bool {
+	nodes, err := c.nodes.All()
+	if err != nil {
+		return false
+	}
+	for _, node := range nodes {
+		if node.Client.InMaintenance() {
+			return true
+		}
+	}
+	return false
+}
+
 // ForEachMaster concurrently calls the fn on each master node in the cluster.
 // It returns the first error if any.
 func (c *ClusterClient) ForEachMaster(

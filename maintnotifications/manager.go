@@ -104,6 +104,9 @@ type Manager struct {
 	// client is being created and read from the SMIGRATED push handler on that
 	// node's connections, which can overlap during connection init.
 	clusterStateReloadCallback atomic.Pointer[ClusterStateReloadCallback]
+
+	// window tracks the client-level maintenance window (see InMaintenance).
+	window *maintenanceWindow
 }
 
 // MovingOperation tracks an active MOVING operation.
@@ -136,6 +139,13 @@ func NewManager(client interfaces.ClientInterface, pool pool.Pooler, config *Con
 		hooks:           make([]NotificationHook, 0),
 		shutdownTimeout: 10 * time.Second,
 	}
+	// ConnMaxIdleTime comes through an optional method on the options
+	// adapter; without it, assume the go-redis default (30m).
+	connMaxIdle := minSeenRetention
+	if o, ok := hm.options.(interface{ GetConnMaxIdleTime() time.Duration }); ok {
+		connMaxIdle = o.GetConnMaxIdleTime()
+	}
+	hm.window = newMaintenanceWindow(hm.config, connMaxIdle)
 
 	// Set up push notification handling
 	if err := hm.setupPushNotifications(); err != nil {

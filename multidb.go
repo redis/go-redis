@@ -34,6 +34,26 @@ const (
 	InitialDBStateOneAvailable InitialDBState = "one_available"
 )
 
+// MultiDBMaintenanceMode controls how health probes treat a member that is
+// in a maintenance window (Client.InMaintenance / ClusterClient.InMaintenance).
+// It only has an effect on members with maintenance notifications enabled.
+//
+// EXPERIMENTAL: this API is subject to change, use with caution.
+type MultiDBMaintenanceMode string
+
+const (
+	// MultiDBMaintenanceIgnoreTimeouts makes a probe of a member in
+	// maintenance that fails only by timing out neutral: nothing is recorded
+	// on its circuit breaker. Other errors (refused, EOF, LOADING, dial
+	// errors including dial timeouts), fail-back-only (lag-aware) failures
+	// and successes are recorded. This is the default.
+	MultiDBMaintenanceIgnoreTimeouts MultiDBMaintenanceMode = "ignore_timeouts"
+	// MultiDBMaintenanceUnhealthy reports a member in maintenance as
+	// unhealthy without running its checks (fail-back-only checks included).
+	// The failure is recorded like any failed probe.
+	MultiDBMaintenanceUnhealthy MultiDBMaintenanceMode = "unhealthy"
+)
+
 // MultiDBClient errors.
 //
 // EXPERIMENTAL: this API is subject to change, use with caution.
@@ -336,6 +356,10 @@ type MultiDBOptions struct {
 	// performed.
 	InitialDBState InitialDBState
 
+	// MaintenanceMode controls how health probes treat a member in a
+	// maintenance window. Default: MultiDBMaintenanceIgnoreTimeouts.
+	MaintenanceMode MultiDBMaintenanceMode
+
 	// MaxFailoverAttempts is the number of consecutive failed failover
 	// attempts after which ErrPermanentlyNotAvailable is returned.
 	// Default: 10.
@@ -429,6 +453,14 @@ func (opt *MultiDBOptions) init() error {
 	case InitialDBStateAllAvailable, InitialDBStateMajorityAvailable, InitialDBStateOneAvailable:
 	default:
 		return fmt.Errorf("redis: multidb: invalid InitialDBState %q", opt.InitialDBState)
+	}
+	if opt.MaintenanceMode == "" {
+		opt.MaintenanceMode = MultiDBMaintenanceIgnoreTimeouts
+	}
+	switch opt.MaintenanceMode {
+	case MultiDBMaintenanceIgnoreTimeouts, MultiDBMaintenanceUnhealthy:
+	default:
+		return fmt.Errorf("redis: multidb: invalid MaintenanceMode %q", opt.MaintenanceMode)
 	}
 	if opt.MaxFailoverAttempts <= 0 {
 		opt.MaxFailoverAttempts = defaultMultiDBMaxFailoverAttempts

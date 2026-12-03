@@ -43,6 +43,12 @@ type multidbDatabase struct {
 	checks []MultiDBHealthCheck
 	policy MultiDBHealthCheckPolicy
 
+	// maintCapable is set when the member client runs maintenance
+	// notifications, so InMaintenance can be true; maintMode is the core's
+	// MaintenanceMode. See multidb_maint.go.
+	maintCapable bool
+	maintMode    MultiDBMaintenanceMode
+
 	// removed is set (under core.failoverMu) when the database leaves the
 	// membership; a stale probe snapshot must stop recording outcomes and
 	// firing callbacks for it.
@@ -216,6 +222,11 @@ func (db *multidbDatabase) runPolicy(ctx context.Context, checks []MultiDBHealth
 // failover, the invariant failbackOnlyHealthCheck exists to prevent. A canceled
 // parent or an exceeded probe deadline both report unhealthy (don't act).
 func (db *multidbDatabase) checkHealthyNoRecord(parent context.Context, timeout time.Duration, checks []MultiDBHealthCheck) bool {
+	if db.maintUnhealthy() {
+		// Unhealthy mode: a member in maintenance fails without running the
+		// checks (startup, AddDatabase and fallback probes included).
+		return false
+	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	healthy := db.runPolicy(ctx, checks)
@@ -236,7 +247,7 @@ func (db *multidbDatabase) probeWith(parent context.Context, timeout time.Durati
 	// this is their analogue of AllowReserve's generation stamp.
 	gen := db.cb.ResetGeneration()
 	start := time.Now()
-	healthy := db.runPolicy(ctx, checks)
+	healthy, neutral := db.runPass(ctx, parent, checks)
 
 	if parent.Err() != nil {
 		// The caller's own context was canceled or expired mid-probe: every
@@ -249,10 +260,11 @@ func (db *multidbDatabase) probeWith(parent context.Context, timeout time.Durati
 		// The probe's own deadline (HealthCheckTimeout) expired while a check
 		// ignored it and returned late: a late verdict must not be trusted as a
 		// success — exceeding the probe timeout is itself an availability
-		// signal, so record it as a failure (below), not a pass.
+		// signal, so record it as a failure (below), not a pass. Inside a
+		// maintenance window it can be neutral (runPass).
 		healthy = false
 	}
-	db.applyProbeVerdict(ctx, gen, healthy, time.Since(start))
+	db.applyProbeVerdict(ctx, gen, healthy, !healthy && neutral, time.Since(start))
 	return healthy
 }
 
@@ -260,12 +272,20 @@ func (db *multidbDatabase) probeWith(parent context.Context, timeout time.Durati
 // generation sampled before the checks ran) and the OTel recorder. Extracted so
 // the background pass can run the checks without recording, revalidate the
 // active member, and then apply the verdict — see runHealthChecksOnce. gen must
-// be the value ResetGeneration() returned before the checks ran.
-func (db *multidbDatabase) applyProbeVerdict(ctx context.Context, gen uint64, healthy bool, took time.Duration) {
+// be the value ResetGeneration() returned before the checks ran. neutral marks
+// an unhealthy verdict caused only by timeouts inside the member's maintenance
+// window: it records nothing.
+func (db *multidbDatabase) applyProbeVerdict(ctx context.Context, gen uint64, healthy, neutral bool, took time.Duration) {
 	if db.removed.Load() {
 		// The database left the membership while the probe was in flight
 		// (background snapshot racing RemoveDatabase): its client is closed, so
 		// record nothing and fire no callbacks.
+		return
+	}
+	if !healthy && neutral {
+		// Probe timed out during maintenance: neither success nor failure.
+		// TODO(multidb-sch): record a suppressed health-check metric instead
+		// of skipping it.
 		return
 	}
 	if healthy {
@@ -516,6 +536,8 @@ func (c *multidbCore) buildDatabase(cfg *MultiDBClientConfig) (*multidbDatabase,
 
 	db.checks = c.memberChecks(cfg)
 	db.policy = c.memberPolicy(cfg)
+	db.maintMode = c.opts.MaintenanceMode
+	db.maintCapable = memberMaintCapable(db)
 
 	stateCallback := c.opts.OnCircuitStateChanged
 	dbRef := db
@@ -1463,6 +1485,10 @@ func (c *multidbCore) tryFailover(ctx context.Context, from int) error {
 	for {
 		best := c.selectCandidate(cands)
 		if best < 0 {
+			// TODO(multidb-sch): second sweep. When no member is healthy, pick
+			// one that is InMaintenance and remember it, so its breaker does
+			// not reopen during the window.
+			//
 			// No alternate candidate: decide what to do with the CURRENT active
 			// (live index, not the caller's snapshot — `from` can be stale after
 			// a concurrent switch, and the verdict must be about the database
@@ -2299,7 +2325,7 @@ func (c *multidbCore) runHealthChecksOnce(ctx context.Context) {
 			defer passives.Done()
 			gen := db.cb.ResetGeneration()
 			start := time.Now()
-			healthy := db.checkHealthyNoRecord(ctx, c.opts.HealthCheckTimeout, db.checks)
+			healthy, neutral := db.checkHealthNoRecordNeutral(ctx, c.opts.HealthCheckTimeout, db.checks)
 			if ctx.Err() != nil {
 				// The pass was canceled (Close stops the loop this way): the
 				// probe was cut short, not failed. Record nothing, as probeWith
@@ -2310,7 +2336,7 @@ func (c *multidbCore) runHealthChecksOnce(ctx context.Context) {
 				db.probeAsActive(ctx, c.opts.HealthCheckTimeout)
 				return
 			}
-			db.applyProbeVerdict(ctx, gen, healthy, time.Since(start))
+			db.applyProbeVerdict(ctx, gen, healthy, neutral, time.Since(start))
 		}(db)
 	}
 }

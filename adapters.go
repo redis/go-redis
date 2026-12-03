@@ -83,6 +83,13 @@ func (oa *optionsAdapter) GetPoolSize() int {
 	return oa.options.PoolSize
 }
 
+// GetConnMaxIdleTime returns the normalized ConnMaxIdleTime (<= 0 means
+// idle connections are never dropped for idleness). The maintnotifications
+// manager reads it through an optional interface.
+func (oa *optionsAdapter) GetConnMaxIdleTime() time.Duration {
+	return oa.options.ConnMaxIdleTime
+}
+
 // NewDialer returns a new dialer function for the connection.
 func (oa *optionsAdapter) NewDialer() func(context.Context) (net.Conn, error) {
 	baseDialer := oa.options.NewDialer()

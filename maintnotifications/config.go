@@ -109,6 +109,19 @@ type Config struct {
 	// Default: 2 * RelaxedTimeout
 	PostHandoffRelaxedDuration time.Duration
 
+	// MaintenanceWindowGrace keeps the client-level maintenance window
+	// (Manager.InMaintenance) open after a done notification (MIGRATED,
+	// FAILED_OVER, SMIGRATED) or a MOVING deadline, while the node settles.
+	// It also bridges gaps between maintenance steps.
+	// Default: PostHandoffRelaxedDuration
+	MaintenanceWindowGrace time.Duration
+
+	// MaintenanceWindowMax caps a maintenance window opened by a start
+	// notification (MIGRATING, FAILING_OVER, SMIGRATING) when no done
+	// notification arrives.
+	// Default: 60 seconds
+	MaintenanceWindowMax time.Duration
+
 	// Circuit breaker configuration for endpoint failure handling
 	// CircuitBreakerFailureThreshold is the number of failures before opening the circuit.
 	// Default: 5
@@ -142,6 +155,8 @@ func DefaultConfig() *Config {
 		MaxWorkers:                 0, // Auto-calculated based on pool size
 		HandoffQueueSize:           0, // Auto-calculated based on max workers
 		PostHandoffRelaxedDuration: 0, // Auto-calculated based on relaxed timeout
+		MaintenanceWindowGrace:     0, // Auto-calculated: PostHandoffRelaxedDuration
+		MaintenanceWindowMax:       defaultMaintenanceWindowMax,
 
 		// Circuit breaker configuration
 		CircuitBreakerFailureThreshold: 5,
@@ -172,6 +187,12 @@ func (c *Config) Validate() error {
 	}
 	if c.PostHandoffRelaxedDuration < 0 {
 		return ErrInvalidPostHandoffRelaxedDuration
+	}
+	if c.MaintenanceWindowGrace < 0 {
+		return ErrInvalidMaintenanceWindowGrace
+	}
+	if c.MaintenanceWindowMax < 0 {
+		return ErrInvalidMaintenanceWindowMax
 	}
 
 	// Circuit breaker validation
@@ -288,6 +309,16 @@ func (c *Config) ApplyDefaultsWithPoolConfig(poolSize int, maxActiveConns int) *
 		result.PostHandoffRelaxedDuration = c.PostHandoffRelaxedDuration
 	}
 
+	result.MaintenanceWindowGrace = result.PostHandoffRelaxedDuration
+	if c.MaintenanceWindowGrace > 0 {
+		result.MaintenanceWindowGrace = c.MaintenanceWindowGrace
+	}
+
+	result.MaintenanceWindowMax = defaults.MaintenanceWindowMax
+	if c.MaintenanceWindowMax > 0 {
+		result.MaintenanceWindowMax = c.MaintenanceWindowMax
+	}
+
 	// Apply defaults for configuration fields
 	result.MaxHandoffRetries = defaults.MaxHandoffRetries
 	if c.MaxHandoffRetries > 0 {
@@ -331,6 +362,8 @@ func (c *Config) Clone() *Config {
 		MaxWorkers:                 c.MaxWorkers,
 		HandoffQueueSize:           c.HandoffQueueSize,
 		PostHandoffRelaxedDuration: c.PostHandoffRelaxedDuration,
+		MaintenanceWindowGrace:     c.MaintenanceWindowGrace,
+		MaintenanceWindowMax:       c.MaintenanceWindowMax,
 
 		// Circuit breaker configuration
 		CircuitBreakerFailureThreshold: c.CircuitBreakerFailureThreshold,

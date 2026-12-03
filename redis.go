@@ -3473,6 +3473,14 @@ func (c *Client) GetMaintNotificationsManager() *maintnotifications.Manager {
 	return c.maintNotificationsManager
 }
 
+// InMaintenance reports whether the client is in a server maintenance window,
+// as announced by maintenance notifications (see
+// maintnotifications.Manager.InMaintenance). Always false when maintenance
+// notifications are disabled.
+func (c *Client) InMaintenance() bool {
+	return c.GetMaintNotificationsManager().InMaintenance()
+}
+
 // initializePushProcessor initializes the push notification processor for any client type.
 // This is a shared helper to avoid duplication across NewClient, NewFailoverClient, and NewSentinelClient.
 func initializePushProcessor(opt *Options) push.NotificationProcessor {

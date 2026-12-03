@@ -59,6 +59,13 @@ func (snh *NotificationHandler) HandlePushNotification(ctx context.Context, hand
 		err = nil
 	}
 
+	// Update the client-level maintenance window. Done regardless of err:
+	// the server announced the maintenance even if this connection could
+	// not act on it.
+	if snh.manager.window != nil {
+		snh.manager.window.observe(notificationType, modifiedNotification)
+	}
+
 	// Record maintenance notification metric
 	if conn, ok := handlerCtx.Conn.(*pool.Conn); ok {
 		if maintenanceCallback := pool.MetricsOf(conn).MaintenanceNotification; maintenanceCallback != nil {
