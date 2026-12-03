@@ -1,8 +1,14 @@
 package redis
 
 import (
+	"context"
+	"errors"
+	"net"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/redis/go-redis/v9/internal/pool"
 )
 
 // SetAddrs snapshots c.shards under c.mu before calling newRingShards, but
@@ -52,4 +58,56 @@ func TestRingShardingOnNewNodeConcurrent(t *testing.T) {
 	}()
 
 	wg.Wait()
+}
+
+func TestRingShardingGetByNameAfterClose(t *testing.T) {
+	opt := &RingOptions{Addrs: map[string]string{"shard0": ":6390"}}
+	opt.init()
+
+	c := newRingSharding(opt)
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	shard, err := c.GetByName("shard0")
+	if shard != nil {
+		t.Fatalf("GetByName after Close returned shard %v, want nil", shard)
+	}
+	if !errors.Is(err, pool.ErrClosed) {
+		t.Fatalf("GetByName after Close error = %v, want %v", err, pool.ErrClosed)
+	}
+}
+
+func TestRingPipelineConcurrentCloseNoPanic(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		ring := NewRing(&RingOptions{
+			Addrs: map[string]string{
+				"shard0": "127.0.0.1:1",
+				"shard1": "127.0.0.1:2",
+			},
+			MaxRetries:         -1,
+			HeartbeatFrequency: time.Hour,
+			Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return nil, errors.New("dial disabled")
+			},
+		})
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				pipe := ring.Pipeline()
+				pipe.Get(context.Background(), "a")
+				pipe.Get(context.Background(), "b")
+				_, _ = pipe.Exec(context.Background())
+			}()
+		}
+
+		close(start)
+		_ = ring.Close()
+		wg.Wait()
+	}
 }
