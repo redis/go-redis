@@ -471,28 +471,26 @@ func (c cmdable) JSONArrPop(ctx context.Context, key, path string, index int) *S
 	return cmd
 }
 
-// JSONArrTrim trims an array to contain only the specified inclusive range of elements.
+// JSONArrTrim keeps the whole array (start 0, stop -1) and returns its length.
+// Use JSONArrTrimWithArgs to trim to a range.
 // For more information, see https://redis.io/commands/json.arrtrim
 func (c cmdable) JSONArrTrim(ctx context.Context, key, path string) *IntSliceCmd {
-	args := []interface{}{"JSON.ARRTRIM", key, path}
-	cmd := NewIntSliceCmd(ctx, args...)
-	_ = c(ctx, cmd)
-	return cmd
+	return c.JSONArrTrimWithArgs(ctx, key, path, nil)
 }
 
 // JSONArrTrimWithArgs trims an array to contain only the specified inclusive range of elements.
+// Start defaults to 0 and Stop to -1 (the last element).
 // For more information, see https://redis.io/commands/json.arrtrim
 func (c cmdable) JSONArrTrimWithArgs(ctx context.Context, key, path string, options *JSONArrTrimArgs) *IntSliceCmd {
-	args := []interface{}{"JSON.ARRTRIM", key, path}
-
+	// The server requires both start and stop.
+	start, stop := 0, -1
 	if options != nil {
-		args = append(args, options.Start)
-
+		start = options.Start
 		if options.Stop != nil {
-			args = append(args, *options.Stop)
+			stop = *options.Stop
 		}
 	}
-	cmd := NewIntSliceCmd(ctx, args...)
+	cmd := NewIntSliceCmd(ctx, "JSON.ARRTRIM", key, path, start, stop)
 	_ = c(ctx, cmd)
 	return cmd
 }
@@ -506,10 +504,18 @@ func (c cmdable) JSONClear(ctx context.Context, key, path string) *IntCmd {
 	return cmd
 }
 
-// JSONDebugMemory reports a value's memory usage in bytes (unimplemented)
+// JSONDebugMemory reports a value's memory usage in bytes.
+// Pass a legacy path or an empty path for the root. Use Do for JSONPath array replies.
 // For more information, see https://redis.io/commands/json.debug-memory
 func (c cmdable) JSONDebugMemory(ctx context.Context, key, path string) *IntCmd {
-	panic("not implemented")
+	args := []interface{}{"JSON.DEBUG", "MEMORY", key}
+	if path != "" {
+		args = append(args, path)
+	}
+	cmd := NewIntCmd(ctx, args...)
+	cmd.SetFirstKeyPos(2)
+	_ = c(ctx, cmd)
+	return cmd
 }
 
 // JSONDel deletes a value.
