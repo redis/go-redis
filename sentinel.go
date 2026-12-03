@@ -137,6 +137,7 @@ type FailoverOptions struct {
 	MaxRetries      int
 	MinRetryBackoff time.Duration
 	MaxRetryBackoff time.Duration
+	RetryBudget     *RetryBudgetConfig
 
 	DialTimeout time.Duration
 
@@ -276,6 +277,7 @@ func (opt *FailoverOptions) clientOptions() *Options {
 		MaxRetries:      opt.MaxRetries,
 		MinRetryBackoff: opt.MinRetryBackoff,
 		MaxRetryBackoff: opt.MaxRetryBackoff,
+		RetryBudget:     opt.RetryBudget.clone(),
 
 		ReadBufferSize:  opt.ReadBufferSize,
 		WriteBufferSize: opt.WriteBufferSize,
@@ -415,6 +417,7 @@ func (opt *FailoverOptions) clusterOptions() *ClusterOptions {
 
 		MinRetryBackoff: opt.MinRetryBackoff,
 		MaxRetryBackoff: opt.MaxRetryBackoff,
+		RetryBudget:     opt.RetryBudget.clone(),
 
 		ReadBufferSize:  opt.ReadBufferSize,
 		WriteBufferSize: opt.WriteBufferSize,
@@ -688,11 +691,12 @@ func NewFailoverClient(failoverOpt *FailoverOptions) *Client {
 
 	rdb := &Client{
 		baseClient: &baseClient{
-			cscPolicy: opt.cachePolicy(),
-			apClosed:  &atomic.Bool{},
-			opt:       opt,
-			onClose:   &onCloseHooks{},
-			himport:   newHImportRegistry(),
+			cscPolicy:   opt.cachePolicy(),
+			apClosed:    &atomic.Bool{},
+			opt:         opt,
+			retryBudget: newRetryBudget(opt.RetryBudget),
+			onClose:     &onCloseHooks{},
+			himport:     newHImportRegistry(),
 		},
 	}
 	rdb.rec, rdb.poolMetrics = clientRecorder(opt.OTelRecorder)
@@ -857,6 +861,7 @@ func NewSentinelClient(opt *Options) *SentinelClient {
 		baseClient: &baseClient{
 			apClosed:          &atomic.Bool{},
 			opt:               opt,
+			retryBudget:       newRetryBudget(opt.RetryBudget),
 			fixedDialEndpoint: fixedDialEndpoint,
 			onClose:           &onCloseHooks{},
 		},

@@ -387,7 +387,7 @@ func (c *ClusterClient) executeMultiSlotCommand(
 		}
 
 		if dialExhausted != nil && dialExhausted.Load() {
-			if ctx.Err() != nil || cmd.NoRetry() || attempt == c.opt.MaxRedirects {
+			if ctx.Err() != nil || cmd.NoRetry() || attempt == c.opt.MaxRedirects || !c.retryBudget.AllowRetry() {
 				return lastErr
 			}
 			moved, ask, redirected = false, false, false
@@ -408,6 +408,9 @@ func (c *ClusterClient) executeMultiSlotCommand(
 			continue
 		}
 		if c.opt.ReadOnly && isLoadingError(lastErr) {
+			if attempt < c.opt.MaxRedirects && !c.retryBudget.AllowRetry() {
+				return lastErr
+			}
 			node.MarkAsFailing()
 			node = nil
 			continue
@@ -428,6 +431,9 @@ func (c *ClusterClient) executeMultiSlotCommand(
 		}
 
 		if shouldRetry(lastErr, cmd.readTimeout() == nil) && !cmd.NoRetry() {
+			if attempt < c.opt.MaxRedirects && !c.retryBudget.AllowRetry() {
+				return lastErr
+			}
 			if attempt > 0 {
 				node.MarkAsFailing()
 				node = nil
@@ -674,7 +680,8 @@ func (c *ClusterClient) executeParallelTarget(
 			c.recordClusterRedirectMetric(ctx, ask)
 			return lastErr
 		}
-		if !shouldRetry(lastErr, cmd.readTimeout() == nil) || cmd.NoRetry() {
+		if !shouldRetry(lastErr, cmd.readTimeout() == nil) || cmd.NoRetry() ||
+			(attempt < c.opt.MaxRedirects && !c.retryBudget.AllowRetry()) {
 			return lastErr
 		}
 	}

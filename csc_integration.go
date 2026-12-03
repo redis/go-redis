@@ -1801,7 +1801,7 @@ func (c *baseClient) processCached(
 				// processWithRetry returns when its own loop runs out — and emit the error
 				// metric the skipped re-run would have (settleErr leaves that to the
 				// re-run so a re-run that succeeds is not flagged).
-				if startAttempt > c.opt.MaxRetries {
+				if startAttempt > c.opt.MaxRetries || !c.retryBudget.AllowRetry() {
 					cause := err
 					if sessErr.err != nil {
 						cause = sessErr.err
@@ -1845,6 +1845,9 @@ func (c *baseClient) processCached(
 			if state != nil && served != nil {
 				state.attempts++
 				state.lastConn = served
+			}
+			if served != nil && (err == nil || err == Nil) {
+				c.retryBudget.RecordSuccess()
 			}
 			return err
 		}

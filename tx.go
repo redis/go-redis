@@ -47,6 +47,7 @@ func (c *Client) newTx() *Tx {
 			fixedDialEndpoint:  c.fixedDialEndpoint,
 			dialExhaustionPool: dialPool,
 			opt:                c.cloneOpt(), // Clone options under optLock to avoid race with initConn
+			retryBudget:        c.retryBudget,
 			rec:                c.rec,
 			connPool:           c.baseClient.newStickyConnPool(),
 			hooksMixin:         c.hooksMixin.clone(),

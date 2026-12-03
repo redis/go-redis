@@ -155,6 +155,13 @@ type ClusterOptions struct {
 	MinRetryBackoff time.Duration
 	MaxRetryBackoff time.Duration
 
+	// RetryBudget optionally limits the fraction of requests that may be
+	// retried, preventing retry storms when Redis is overloaded.
+	// Internal protocol retries (MOVED/ASK redirects, READONLY/closed-pool
+	// topology reloads) are exempt and do not consume the budget.
+	// Nil (default) disables retry throttling.
+	RetryBudget *RetryBudgetConfig
+
 	DialTimeout time.Duration
 
 	// DialerRetries is the maximum number of retry attempts when dialing fails.
@@ -2021,6 +2028,7 @@ func (c *clusterStateHolder) ReloadOrGet(ctx context.Context) (*clusterState, er
 // multiple goroutines.
 type ClusterClient struct {
 	opt             *ClusterOptions
+	retryBudget     *retryBudget
 	rec             otel.Recorder // cluster-level metrics (redirects, pipelines); see clientRecorder
 	nodes           *clusterNodes
 	state           *clusterStateHolder
@@ -2076,6 +2084,7 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 		cfg := *opt.ClientSideCacheConfig
 		optCopy.ClientSideCacheConfig = &cfg
 	}
+	optCopy.RetryBudget = opt.RetryBudget.clone()
 	opt = &optCopy
 	if opt.ClientSideCacheTrackingMode > TrackingModeOptOut {
 		internal.Logger.Printf(context.Background(), "redis: invalid CSC tracking mode %s; caching is disabled", opt.ClientSideCacheTrackingMode)
@@ -2087,6 +2096,7 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 
 	c := &ClusterClient{
 		opt:             opt,
+		retryBudget:     newRetryBudget(opt.RetryBudget),
 		rec:             scopedRecorder(opt.OTelRecorder),
 		nodes:           newClusterNodes(opt),
 		himport:         newHImportRegistry(),
@@ -2098,8 +2108,10 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 	// included: a promoted replica's connections carry no prepared flags, so
 	// the first HIMPORT SET routed to it replays the PREPARE lazily.
 	registry := c.himport
+	budget := c.retryBudget
 	c.nodes.OnNewNode(func(nodeClient *Client) {
 		nodeClient.himport = registry
+		nodeClient.retryBudget = budget
 	})
 
 	c.state = newClusterStateHolder(c.loadState, opt.ClusterStateReloadInterval)
@@ -2352,7 +2364,7 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 				specialErr.node.MarkAsFailing()
 				c.state.LazyReload()
 			}
-			if specialErr.canReselect && specialErr.node != nil && !cmd.NoRetry() && ctx.Err() == nil && attempt < c.opt.MaxRedirects {
+			if specialErr.canReselect && specialErr.node != nil && !cmd.NoRetry() && ctx.Err() == nil && attempt < c.opt.MaxRedirects && c.retryBudget.AllowRetry() {
 				if exhaustedEndpoints == nil {
 					exhaustedEndpoints = make(map[string]error)
 				}
@@ -2381,7 +2393,7 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 			return specialErr.err
 		}
 		if dialExhausted != nil && dialExhausted.Load() {
-			if ctx.Err() != nil || cmd.NoRetry() || attempt == c.opt.MaxRedirects {
+			if ctx.Err() != nil || cmd.NoRetry() || attempt == c.opt.MaxRedirects || !c.retryBudget.AllowRetry() {
 				return lastErr
 			}
 			// A dial failure after MOVED/ASK needs normal retry backoff.
@@ -2411,6 +2423,9 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 
 		// If slave is loading - pick another node.
 		if c.opt.ReadOnly && isLoadingError(lastErr) {
+			if attempt < c.opt.MaxRedirects && !c.retryBudget.AllowRetry() {
+				return lastErr
+			}
 			if node != nil {
 				node.MarkAsFailing()
 			}
@@ -2435,6 +2450,9 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 		}
 
 		if shouldRetry(lastErr, cmd.readTimeout() == nil) && !cmd.NoRetry() {
+			if attempt < c.opt.MaxRedirects && !c.retryBudget.AllowRetry() {
+				return lastErr
+			}
 			// First retry the same node.
 			if attempt == 0 {
 				continue
@@ -3382,7 +3400,7 @@ func (c *ClusterClient) processPipelineNode(
 					remapped := newCmdsMap()
 					if c.mapCmdsByNodeInView(ctx, remapped, cmds, route) == nil {
 						for next, batch := range remapped.m {
-							if next.Client.opt.Addr != node.Client.opt.Addr {
+							if next.Client.opt.Addr != node.Client.opt.Addr && c.retryBudget.AllowRetryN(len(batch)) {
 								failedCmds.Add(next, batch...)
 							}
 						}
@@ -3392,7 +3410,9 @@ func (c *ClusterClient) processPipelineNode(
 				if !isContextError(err) {
 					node.MarkAsFailing()
 				}
-				_ = c.mapCmdsByNodeInView(ctx, failedCmds, cmds, route)
+				if err == pool.ErrClosed || c.retryBudget.AllowRetryN(len(cmds)) {
+					_ = c.mapCmdsByNodeInView(ctx, failedCmds, cmds, route)
+				}
 			}
 			setCmdsErr(cmds, err)
 		}
@@ -3453,7 +3473,7 @@ func (c *ClusterClient) processPipelineNodeConn(
 		if isBadConn(err, false, node.Client.getAddr()) {
 			node.MarkAsFailing()
 		}
-		if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) {
+		if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) && c.retryBudget.AllowRetryN(len(cmds)) {
 			_ = c.mapCmdsByNodeInView(ctx, failedCmds, cmds, route)
 		}
 		setCmdsErr(cmds, err)
@@ -3468,7 +3488,7 @@ func (c *ClusterClient) processPipelineNodeConn(
 			if isBadConn(err, false, node.Client.getAddr()) {
 				node.MarkAsFailing()
 			}
-			if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) {
+			if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) && c.retryBudget.AllowRetryN(len(cmds)) {
 				_ = c.mapCmdsByNodeInView(ctx, failedCmds, cmds, route)
 			}
 			setCmdsErr(cmds, err)
@@ -3520,6 +3540,7 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 	// instead, so it neither sends them twice nor reorders the batch.
 	// Track them by index: a Cmder value is not always comparable.
 	var redirects []pipelineRedirect
+	redirectCount := 0
 	defer func() {
 		for _, r := range redirects {
 			if r.node != nil {
@@ -3560,10 +3581,14 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 		cmd.SetErr(err)
 
 		if err == nil {
+			c.retryBudget.RecordSuccess()
 			if samples {
 				node.Client.recordCommandSamplesGuarded(ctx, cmd, cn)
 			}
 			continue
+		}
+		if err == Nil {
+			c.retryBudget.RecordSuccess()
 		}
 
 		// Resolve hostless redirects from the held connection's logical
@@ -3573,6 +3598,7 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 				redirects = make([]pipelineRedirect, len(cmds))
 			}
 			redirects[i] = r
+			redirectCount++
 			continue
 		}
 
@@ -3581,7 +3607,7 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 		}
 
 		if !isRedisError(err) {
-			if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) {
+			if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) && c.retryBudget.AllowRetryN(len(cmds)-redirectCount) {
 				retryCmds()
 			}
 			setCmdsErr(cmds[i+1:], err)
@@ -3590,7 +3616,7 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 	}
 
 	// rawErr: execution path; never await an async command's batch here.
-	if err := cmds[0].rawErr(); err != nil && shouldRetry(err, true) && !cmdsContainNoRetry(cmds) {
+	if err := cmds[0].rawErr(); err != nil && shouldRetry(err, true) && !cmdsContainNoRetry(cmds) && c.retryBudget.AllowRetryN(len(cmds)-redirectCount) {
 		retryCmds()
 		return err
 	}
@@ -3825,6 +3851,9 @@ func (c *ClusterClient) processTxPipeline(ctx context.Context, cmds []Cmder) (re
 		redirected = false
 		switch outcome.kind {
 		case txSuccess:
+			if c.retryBudget != nil {
+				c.retryBudget.RecordSuccessN(countPipelineSuccesses(cmds))
+			}
 			return cmdsFirstErr(cmds)
 		case txRetryMoved:
 			// Route directly to the authoritative addr from the MOVED; the
@@ -3851,6 +3880,12 @@ func (c *ClusterClient) processTxPipeline(ctx context.Context, cmds []Cmder) (re
 			// slot is still importing). ASKING is harmless if the migration
 			// has since completed, since the flag is only consulted for
 			// importing slots.
+			if attempt < c.opt.MaxRedirects && !c.retryBudget.AllowRetryN(len(cmds)) {
+				if lastErr != nil {
+					setCmdsErr(cmds, lastErr)
+				}
+				return lastErr
+			}
 		case txFatal:
 			// Mark every queued-but-never-executed command with the abort
 			// error; the command that triggered EXECABORT already has its
@@ -4325,7 +4360,7 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...s
 			continue
 		}
 
-		if shouldRetry(err, true) {
+		if shouldRetry(err, true) && attempt < c.opt.MaxRedirects && c.retryBudget.AllowRetry() {
 			continue
 		}
 
