@@ -2070,7 +2070,7 @@ func (c *baseClient) processWithRetry(
 		// the failure was a pre-write desync (forced): the command never reached the
 		// wire, so replaying it is its first execution, which NoRetry does not forbid
 		// (NoRetry guards against a SECOND execution of a possibly-written command).
-		if err == nil || !retry || (cmd.NoRetry() && !forced) {
+		if err == nil || !retry || (cmd.NoRetry() && !forced) || c.pinnedConnLost() {
 			if err != nil {
 				c.recordCommandError(ctx, err, lastConn, totalAttempts-1)
 			}
@@ -2417,6 +2417,20 @@ func (c *baseClient) retryBackoff(attempt int) time.Duration {
 	return internal.RetryBackoff(attempt, c.opt.MinRetryBackoff, c.opt.MaxRetryBackoff)
 }
 
+// pinnedConnLost reports whether c runs on a pool pinned to one connection
+// (the SingleConnPool of initConn and re-auth, the StickyConnPool of Conn and
+// Tx) and that connection failed. Every Get then fails with the same error,
+// so a retry would only sleep through the backoff.
+func (c *baseClient) pinnedConnLost() bool {
+	switch p := c.connPool.(type) {
+	case *pool.SingleConnPool:
+		return p.Removed()
+	case *pool.StickyConnPool:
+		return p.Bad()
+	}
+	return false
+}
+
 func (c *baseClient) cmdTimeout(cmd Cmder) time.Duration {
 	if timeout := cmd.readTimeout(); timeout != nil {
 		t := *timeout
@@ -2706,6 +2720,9 @@ func (c *baseClient) generalProcessPipelineFrom(
 		// Earlier failed spill attempts must not suppress that reply retry.
 		if connAcquired && dialExhausted != nil {
 			dialExhausted.Store(false)
+		}
+		if c.pinnedConnLost() {
+			canRetry = false
 		}
 		// Don't retry if any command in the pipeline explicitly disables retries
 		// (e.g., RawWriteToCmd which writes directly to an io.Writer and cannot

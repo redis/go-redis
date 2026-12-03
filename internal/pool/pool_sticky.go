@@ -246,6 +246,12 @@ func (p *StickyConnPool) badConnError() error {
 	return nil
 }
 
+// Bad reports whether the connection was marked bad. Every Get then fails
+// with the same BadConnError until Reset.
+func (p *StickyConnPool) Bad() bool {
+	return p.badConnError() != nil
+}
+
 func (p *StickyConnPool) Len() int {
 	switch p.state.Load() {
 	case stateDefault:
