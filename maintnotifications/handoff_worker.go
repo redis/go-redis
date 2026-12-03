@@ -439,17 +439,19 @@ func (hwm *handoffWorkerManager) performHandoffInternal(
 		return true, err
 	}
 
-	// Get the old connection
+	// Get the old connection and its transport generation before replacement.
 	oldConn := conn.GetNetConn()
+	oldGen := conn.NetConnGen()
 
 	// Close whichever transport conn is not left holding when handoff exits:
 	// oldConn once SetNetConn replaces it (whether initConn succeeds, fails,
 	// or panics), or newNetConn if SetNetConnAndInitConn fails before
-	// installing it.
+	// installing it. Compare generations rather than net.Conn interface values
+	// so non-comparable custom net.Conn implementations cannot panic.
 	var handoffDone bool
 	defer func() {
-		if handoffDone || conn.GetNetConn() == newNetConn {
-			if oldConn != nil && oldConn != newNetConn {
+		if handoffDone || conn.NetConnGen() != oldGen {
+			if oldConn != nil {
 				_ = oldConn.Close()
 			}
 			return

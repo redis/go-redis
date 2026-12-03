@@ -1230,6 +1230,13 @@ func (c *closeTrackingNetConn) Close() error {
 	return nil
 }
 
+// uncomparableNetConn is a value-type net.Conn containing a slice field so
+// comparing two interface values of this type panics at runtime.
+type uncomparableNetConn struct {
+	*closeTrackingNetConn
+	tags []string
+}
+
 func TestHandoffClosesTransportOnFailureAndSuccess(t *testing.T) {
 	t.Run("closes old conn when initConn fails after socket replacement", func(t *testing.T) {
 		manager := createTestManager("127.0.0.1:6379")
@@ -1372,6 +1379,65 @@ func TestHandoffClosesTransportOnFailureAndSuccess(t *testing.T) {
 		}
 		if got := newNetConn.closes.Load(); got != 0 {
 			t.Fatalf("new net.Conn Close calls: got %d, want 0 while conn is active", got)
+		}
+	})
+
+	t.Run("handles non-comparable custom net.Conn without panicking", func(t *testing.T) {
+		for _, initErr := range []error{nil, errors.New("auth failed")} {
+			manager := createTestManager("127.0.0.1:6379")
+			oldTrack := &closeTrackingNetConn{mockNetConn: mockNetConn{addr: "old-endpoint:6379"}}
+			newTrack := &closeTrackingNetConn{mockNetConn: mockNetConn{addr: "new-endpoint:6379"}}
+
+			processor := NewPoolHook(func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return uncomparableNetConn{closeTrackingNetConn: newTrack, tags: []string{"new"}}, nil
+			}, "tcp", &Config{
+				Mode:              ModeAuto,
+				EndpointType:      EndpointTypeAuto,
+				MaxWorkers:        1,
+				HandoffQueueSize:  10,
+				MaxHandoffRetries: 3,
+			}, manager)
+
+			conn := pool.NewConn(uncomparableNetConn{closeTrackingNetConn: oldTrack, tags: []string{"old"}})
+			conn.SetUsable(true)
+			conn.SetUsed(true)
+			conn.SetInitConnFunc(func(ctx context.Context, cn *pool.Conn) error {
+				if initErr != nil {
+					cn.GetStateMachine().Transition(pool.StateClosed)
+					return initErr
+				}
+				cn.GetStateMachine().Transition(pool.StateIdle)
+				return nil
+			})
+
+			handler := &NotificationHandler{manager: manager, operationsManager: manager}
+			if err := handler.markConnForHandoff(conn, "new-endpoint:6379", 4, time.Now().Add(time.Minute)); err != nil {
+				t.Fatalf("markConnForHandoff: %v", err)
+			}
+			if _, _, err := processor.OnPut(context.Background(), conn); err != nil {
+				t.Fatalf("OnPut: %v", err)
+			}
+
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if !processor.IsHandoffPending(conn) && manager.GetActiveOperationCount() == 0 &&
+					(initErr == nil || newTrack.closes.Load() > 0) {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			_ = processor.Shutdown(context.Background())
+
+			if got := oldTrack.closes.Load(); got != 1 {
+				t.Fatalf("initErr=%v: old net.Conn Close calls: got %d, want 1", initErr, got)
+			}
+			wantNewCloses := int32(0)
+			if initErr != nil {
+				wantNewCloses = 1
+			}
+			if got := newTrack.closes.Load(); got != wantNewCloses {
+				t.Fatalf("initErr=%v: new net.Conn Close calls: got %d, want %d", initErr, got, wantNewCloses)
+			}
 		}
 	})
 }
