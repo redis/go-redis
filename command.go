@@ -399,7 +399,7 @@ func cmdFirstKeyPosWithInfo(cmd Cmder, info *CommandInfo) int {
 		return 0
 	case "memory":
 		// https://github.com/redis/redis/issues/7493
-		if cmd.stringArg(1) == "usage" {
+		if strings.EqualFold(cmd.stringArg(1), "usage") {
 			return 2
 		}
 	case "msetex":
