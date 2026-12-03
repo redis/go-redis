@@ -2,7 +2,6 @@ package redis
 
 import (
 	"context"
-	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,7 +43,7 @@ type cacheEntry struct {
 	// readSinceSweep records that a READ has touched this entry since the last
 	// eviction sweep. It is the second-chance bit for eviction: a victim is
 	// chosen from the entries with the bit CLEAR, and the sweep clears the bits
-	// when every candidate has been read.
+	// when every candidate has been read (see validVictimLocked).
 	//
 	// It exists because writing lastAccessNs on every hit was the dominant cost
 	// of a cache hit under concurrency. ~40k resident entries at a few hundred
@@ -89,6 +88,119 @@ type cacheEntry struct {
 	// none). Default CLIENT TRACKING sends a key's invalidation only to that
 	// conn, so the entry must be evicted when it goes away (see EvictByConn).
 	ownerConnID uint64
+
+	// lru is the shard eviction list holding the entry (see cacheShard.valid),
+	// nil when unlinked; lruPrev/lruNext are its links. Guarded by the shard
+	// write lock; the read path never touches them.
+	lru              *cacheLRU
+	lruPrev, lruNext *cacheEntry
+}
+
+// cacheLRU is an intrusive doubly linked list of entries, oldest first. An
+// entry joins at the tail when it is inserted, published or re-reserved.
+type cacheLRU struct {
+	head, tail *cacheEntry
+	n          int
+}
+
+func (l *cacheLRU) pushBack(e *cacheEntry) {
+	e.lru = l
+	e.lruPrev, e.lruNext = l.tail, nil
+	if l.tail != nil {
+		l.tail.lruNext = e
+	} else {
+		l.head = e
+	}
+	l.tail = e
+	l.n++
+}
+
+func (l *cacheLRU) remove(e *cacheEntry) {
+	if e.lruPrev != nil {
+		e.lruPrev.lruNext = e.lruNext
+	} else {
+		l.head = e.lruNext
+	}
+	if e.lruNext != nil {
+		e.lruNext.lruPrev = e.lruPrev
+	} else {
+		l.tail = e.lruPrev
+	}
+	e.lru, e.lruPrev, e.lruNext = nil, nil, nil
+	l.n--
+}
+
+// cacheKeySet is the set of cache keys indexed under one Redis key. Most
+// Redis keys index a single entry: it is held inline and the map exists only
+// from the second one on.
+type cacheKeySet struct {
+	one  string
+	more map[string]struct{}
+}
+
+func (k *cacheKeySet) len() int {
+	n := len(k.more)
+	if k.one != "" {
+		n++
+	}
+	return n
+}
+
+// add inserts ck and reports whether the value changed (the caller stores
+// it back into the map).
+func (k *cacheKeySet) add(ck string) bool {
+	if k.one == ck {
+		return false
+	}
+	if _, ok := k.more[ck]; ok {
+		return false
+	}
+	if k.one == "" {
+		k.one = ck
+		return true
+	}
+	if k.more == nil {
+		k.more = make(map[string]struct{}, 1)
+		k.more[ck] = struct{}{}
+		return true
+	}
+	k.more[ck] = struct{}{}
+	return false
+}
+
+// remove deletes ck: changed when the caller must store the value back,
+// empty when no key is left.
+func (k *cacheKeySet) remove(ck string) (changed, empty bool) {
+	switch {
+	case k.one == ck:
+		k.one = ""
+		for m := range k.more { // promote one map member
+			k.one = m
+			delete(k.more, m)
+			break
+		}
+		if len(k.more) == 0 {
+			k.more = nil
+		}
+		changed = true
+	case k.more != nil:
+		delete(k.more, ck)
+		if len(k.more) == 0 {
+			k.more = nil
+			changed = true
+		}
+	}
+	return changed, k.one == "" && len(k.more) == 0
+}
+
+func (k *cacheKeySet) appendTo(dst []string) []string {
+	if k.one != "" {
+		dst = append(dst, k.one)
+	}
+	for ck := range k.more {
+		dst = append(dst, ck)
+	}
+	return dst
 }
 
 // lruSequence is the global monotonic counter feeding lastAccessNs. It totally
@@ -189,6 +301,23 @@ const (
 	defaultStaleTimeout    = 5 * time.Second
 	defaultCacheShardCount = 16
 
+	// Entry-capped caches with at least largeCacheShardThreshold entries use
+	// largeCacheShardCount shards: shorter lock queues under many concurrent
+	// readers. Memory-capped caches keep 16 (their per-shard byte cap bounds
+	// the largest admitted entry).
+	largeCacheShardCount     = 128
+	largeCacheShardThreshold = 128 * largeCacheShardCount
+
+	// An entry-capped cache holds at most MaxEntries/8 IN_PROGRESS
+	// placeholders, at least min(pendingLimitMin, MaxEntries) and at most
+	// pendingLimitMax. So stored + pending <= 1.125 x MaxEntries for
+	// MaxEntries >= 512, MaxEntries + 64 for 64..511, 2 x MaxEntries below.
+	// Misses in flight are bounded by the callers and the pipe window (2,048
+	// at 128 callers x 16), below MaxEntries/8 for the caches CSC targets.
+	pendingLimitDiv = 8
+	pendingLimitMin = 64
+	pendingLimitMax = 1 << 16
+
 	// defaultCacheMaxEntries bounds the cache when the config leaves both
 	// MaxEntries and MaxMemoryBytes unlimited (matches the 10k-entry default
 	// other Redis clients use, e.g. redis-py).
@@ -207,6 +336,12 @@ const (
 //
 // Experimental: this API may change in a minor release.
 func NewLocalCache(cfg CacheConfig) *LocalCache {
+	return newLocalCache(cfg, 0)
+}
+
+// newLocalCache is NewLocalCache with a fixed shard count (a power of two;
+// 0 = chosen from the caps). Tests compare eviction across shard counts.
+func newLocalCache(cfg CacheConfig, shards int) *LocalCache {
 	sizer := cfg.Sizer
 	if sizer == nil {
 		sizer = defaultCacheSizer
@@ -226,11 +361,17 @@ func NewLocalCache(cfg CacheConfig) *LocalCache {
 	}
 
 	shardCount := defaultCacheShardCount
+	if maxMemoryBytes <= 0 && maxEntries >= largeCacheShardThreshold {
+		shardCount = largeCacheShardCount
+	}
 	if maxEntries > 0 && maxEntries < shardingThresholdEntries {
 		shardCount = 1
 	}
 	if maxMemoryBytes > 0 && maxMemoryBytes < int64(shardingThresholdBytes) {
 		shardCount = 1
+	}
+	if shards > 0 {
+		shardCount = shards
 	}
 
 	c := &LocalCache{
@@ -240,10 +381,14 @@ func NewLocalCache(cfg CacheConfig) *LocalCache {
 		sizer:      sizer,
 	}
 	c.barrier.init(maxEntries)
+	maxPending := 0
+	if maxEntries > 0 {
+		maxPending = min(max(maxEntries/pendingLimitDiv, min(pendingLimitMin, maxEntries)), pendingLimitMax)
+	}
 	for i := range c.shards {
 		s := &c.shards[i]
 		s.entries = make(map[string]*cacheEntry)
-		s.byRedisKey = make(map[string]map[string]struct{})
+		s.byRedisKey = make(map[string]cacheKeySet)
 		s.byConnID = make(map[uint64]map[string]struct{})
 		// Distribute capacity so the per-shard caps sum to exactly the
 		// configured limits; a ceil-per-shard split would let total residency
@@ -253,6 +398,12 @@ func NewLocalCache(cfg CacheConfig) *LocalCache {
 			if i < maxEntries%shardCount {
 				s.maxEntries++
 			}
+			// Same exact split for the pending limit, at least 1 per shard.
+			s.maxPending = maxPending / shardCount
+			if i < maxPending%shardCount {
+				s.maxPending++
+			}
+			s.maxPending = max(s.maxPending, 1)
 		}
 		if maxMemoryBytes > 0 {
 			s.maxMemoryBytes = maxMemoryBytes / int64(shardCount)
@@ -289,8 +440,6 @@ type LocalCache struct {
 	sizer      CacheSizer
 
 	nextToken atomic.Uint64
-	hits      atomic.Uint64
-	misses    atomic.Uint64
 
 	// Invalidation accounting for refresh-on-invalidate (see CSCRefreshStats).
 	// invalidations counts keys named in INCOMING pushes, tallied once at the
@@ -313,14 +462,28 @@ var _ Cache = (*LocalCache)(nil)
 type cacheShard struct {
 	mu         sync.RWMutex
 	entries    map[string]*cacheEntry
-	byRedisKey map[string]map[string]struct{}
+	byRedisKey map[string]cacheKeySet
 	// byConnID is the owning-conn reverse index (twin of byRedisKey): conn id ->
 	// its cache keys. Populated by FulfillOwned, cleaned in removeEntryLocked,
 	// consumed by EvictByConn.
 	byConnID  map[uint64]map[string]struct{}
 	usedBytes int64
 
+	// Eviction lists, oldest first: valid holds Valid entries not yet found
+	// read since the last sweep, validRead those the eviction walk found read,
+	// pending the IN_PROGRESS placeholders (see validVictimLocked). evictSteps counts
+	// entries eviction inspected; tests assert it stays O(1) per eviction.
+	valid, validRead, pending cacheLRU
+	evictSteps                uint64
+
+	// hits and misses are per shard (summed in Stats): one global counter
+	// was a shared cache line written on every hit.
+	hits, misses atomic.Uint64
+	// pendingRefused counts reservations refused at maxPending.
+	pendingRefused atomic.Uint64
+
 	maxEntries     int
+	maxPending     int // IN_PROGRESS placeholder cap; 0 = none (memory cap only)
 	maxMemoryBytes int64
 	maxStaleness   time.Duration
 	sizer          CacheSizer
@@ -359,10 +522,7 @@ func (s *cacheShard) collectHotAndDeleteBatch(keys []string, sinceTokens []int64
 			continue
 		}
 		sinceToken, fetchSnap := sinceTokens[i], fetchSnaps[i]
-		toRemove := make([]string, 0, len(cacheKeys))
-		for cacheKey := range cacheKeys {
-			toRemove = append(toRemove, cacheKey)
-		}
+		toRemove := cacheKeys.appendTo(make([]string, 0, cacheKeys.len()))
 		for _, cacheKey := range toRemove {
 			entry, exists := s.entries[cacheKey]
 			if exists && entry.fetchSeq > fetchSnap {
@@ -487,11 +647,12 @@ func (c *LocalCache) get(ctx context.Context, cacheKey string, clone bool) ([]by
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	value, ok := c.shardFor(cacheKey).get(ctx, cacheKey, clone)
+	s := c.shardFor(cacheKey)
+	value, ok := s.get(ctx, cacheKey, clone)
 	if ok {
-		c.hits.Add(1)
+		s.hits.Add(1)
 	} else {
-		c.misses.Add(1)
+		s.misses.Add(1)
 	}
 	return value, ok
 }
@@ -528,8 +689,18 @@ func (s *cacheShard) lookup(ctx context.Context, cacheKey string, clone, wait bo
 			remaining := s.staleTimeout - time.Since(entry.reservedAt)
 			s.mu.RUnlock()
 			if waitCh == nil {
-				// Defensive: treat a missing waitCh as a miss to avoid busy-looping.
-				return nil, cachePeekMiss
+				// The wait channel is created by the first waiter.
+				s.mu.Lock()
+				if cur, ok := s.entries[cacheKey]; ok && cur == entry && entry.state == cacheEntryInProgress && !entry.waitClosed {
+					if entry.waitCh == nil {
+						entry.waitCh = make(chan struct{})
+					}
+					waitCh = entry.waitCh
+				}
+				s.mu.Unlock()
+				if waitCh == nil {
+					continue // the placeholder changed: look again
+				}
 			}
 			if remaining <= 0 {
 				// Placeholder already stale; miss so the caller refetches.
@@ -621,32 +792,57 @@ var _ cachePeeker = (*LocalCache)(nil)
 // that run no later Get.
 func (c *LocalCache) peek(cacheKey []byte, countMiss bool) ([]byte, cachePeekResult) {
 	k := util.BytesToString(cacheKey)
-	value, r := c.shardFor(k).lookup(context.Background(), k, false, false)
+	s := c.shardFor(k)
+	value, r := s.lookup(context.Background(), k, false, false)
 	if r == cachePeekHit {
-		c.hits.Add(1)
+		s.hits.Add(1)
 	} else if countMiss {
-		c.misses.Add(1)
+		s.misses.Add(1)
 	}
 	return value, r
 }
 
+// pendingRefused sums the per-shard pending-limit refusals.
+func (c *LocalCache) pendingRefused() (n uint64) {
+	for i := range c.shards {
+		n += c.shards[i].pendingRefused.Load()
+	}
+	return n
+}
+
+// hitsMisses sums the per-shard counters.
+func (c *LocalCache) hitsMisses() (hits, misses uint64) {
+	for i := range c.shards {
+		hits += c.shards[i].hits.Load()
+		misses += c.shards[i].misses.Load()
+	}
+	return hits, misses
+}
+
 // Stats returns cumulative activity and current residency.
 func (c *LocalCache) Stats() CSCStats {
+	hits, misses := c.hitsMisses()
 	return CSCStats{
-		Hits:             c.hits.Load(),
-		Misses:           c.misses.Load(),
+		Hits:             hits,
+		Misses:           misses,
 		Entries:          c.Len(),
 		MemoryUsageBytes: c.MemoryUsage(),
 
 		WriteBarrierBypasses: c.barrier.bypasses.Load(),
 		WriteBarrierFlushes:  c.barrier.flushes.Load(),
+		PendingLimitBypasses: c.pendingRefused(),
 	}
 }
 
 // Reserve claims a missing cache key for fetching.
 func (c *LocalCache) Reserve(cacheKey string, redisKeys []string) (token uint64, shouldFetch bool) {
-	keysCopy := cloneStrings(redisKeys)
-	waitCh := make(chan struct{})
+	return c.reserve(cacheKey, cloneStrings(redisKeys))
+}
+
+// reserve is Reserve taking ownership of redisKeys. The wait channel is
+// created by the first waiter.
+func (c *LocalCache) reserve(cacheKey string, redisKeys []string) (token uint64, shouldFetch bool) {
+	keysCopy := redisKeys
 	reservedAt := time.Now()
 	sizeBytes := c.sizer(cacheKey, keysCopy, nil)
 	if sizeBytes < 0 {
@@ -667,6 +863,8 @@ func (c *LocalCache) Reserve(cacheKey string, redisKeys []string) (token uint64,
 			// hot path, so stamping the token here costs nothing.
 			entry.lastAccessNs.Store(nextLRUToken())
 			entry.readSinceSweep.Store(true)
+			entry.lru.remove(entry)
+			s.valid.pushBack(entry)
 			return 0, false
 		case cacheEntryInProgress:
 			if time.Since(entry.reservedAt) < s.staleTimeout {
@@ -688,7 +886,6 @@ func (c *LocalCache) Reserve(cacheKey string, redisKeys []string) (token uint64,
 		state:      cacheEntryInProgress,
 		token:      newToken,
 		reservedAt: reservedAt,
-		waitCh:     waitCh,
 		sizeBytes:  sizeBytes,
 		// Stamp fetch-ISSUE order now so a later invalidation can tell a value
 		// refetched after it (keep) from one that predates it (evict). Carried
@@ -708,13 +905,24 @@ func (c *LocalCache) Reserve(cacheKey string, redisKeys []string) (token uint64,
 		c.barrier.bypasses.Add(1)
 		return 0, true
 	}
-	// Evict only Valid victims. If still over capacity the shard holds only
-	// in-flight placeholders: rather than abort a peer's fetch, drop this
-	// reservation (the caller fetches uncached). The hard cap holds either way.
-	s.evictValidLocked()
-	if s.overCapacityLocked() {
+	// No eviction here: a placeholder holds no value, and the entry cap
+	// counts Valid entries only (overCapacityLocked). The value is admitted,
+	// and a victim evicted, in fulfill. Placeholders are bounded on their
+	// own: at most maxPending per shard, beyond that the read is fetched
+	// uncached (never aborting a peer's fetch). A memory-capped shard still
+	// evicts Valid victims here, since a placeholder's estimated size is
+	// charged to its byte budget: stored + pending bytes stay within it.
+	if s.maxPending > 0 && s.pending.n > s.maxPending {
 		s.removeEntryLocked(cacheKey)
+		s.pendingRefused.Add(1)
 		return 0, true
+	}
+	if s.maxMemoryBytes > 0 {
+		s.evictValidLocked()
+		if s.overCapacityLocked() {
+			s.removeEntryLocked(cacheKey)
+			return 0, true
+		}
 	}
 	if s.entries[cacheKey] != entry {
 		return 0, true
@@ -751,6 +959,9 @@ func (c *LocalCache) fulfill(cacheKey string, token, ownerConnID uint64, value [
 	}
 
 	s.usedBytes += valueSize - entry.sizeBytes
+	// Unlinked until the eviction pass below has run: the entry just
+	// published is never its own victim.
+	s.pending.remove(entry)
 	entry.value = valueCopy
 	entry.sizeBytes = valueSize
 	entry.state = cacheEntryValid
@@ -774,12 +985,16 @@ func (c *LocalCache) fulfill(cacheKey string, token, ownerConnID uint64, value [
 
 	// The entry just fulfilled is not a candidate in its own eviction pass. It
 	// is born with its second-chance bit clear, so in a warm shard (every
-	// resident entry read) it would be the only clear-bit candidate and be
-	// evicted right here: a memory-capped shard, where the value only goes
-	// over the cap now, could then admit nothing, and since a clear candidate
-	// always existed the sweep that resets the others never ran. Excluding it
-	// lets that sweep run and take the oldest entry instead.
-	s.evictIfNeededLocked(entry)
+	// resident entry read) it would be the first clear-bit candidate the hand
+	// reaches and be evicted right here: a memory-capped shard, where the
+	// value only goes over the cap now, could then admit nothing. Keeping it
+	// unlinked lets the hand clear the others and take the oldest instead.
+	//
+	// It then joins the tail of s.valid, also for a refresh republish that
+	// restored an older lastAccessNs: eviction treats it as published now,
+	// while lastAccessNs keeps the refresh horizon.
+	s.evictIfNeededLocked()
+	s.valid.pushBack(entry)
 	current, stillExists := s.entries[cacheKey]
 	return stillExists && current == entry && entry.state == cacheEntryValid
 }
@@ -896,10 +1111,7 @@ func (s *cacheShard) deleteByRedisKey(redisKey string) int {
 	// different stream than the in-flight reply (the background drainer), so the
 	// fetch may predate the write. Removing makes the racing Fulfill fail and
 	// waiters refetch, so a raced-invalidation value is never published.
-	toRemove := make([]string, 0, len(cacheKeys))
-	for cacheKey := range cacheKeys {
-		toRemove = append(toRemove, cacheKey)
-	}
+	toRemove := cacheKeys.appendTo(make([]string, 0, cacheKeys.len()))
 
 	removed := 0
 	for _, cacheKey := range toRemove {
@@ -974,15 +1186,22 @@ func (s *cacheShard) setEntryLocked(entry *cacheEntry) {
 
 	s.entries[entry.cacheKey] = entry
 	s.usedBytes += entry.sizeBytes
+	if entry.state == cacheEntryValid {
+		s.valid.pushBack(entry)
+	} else {
+		s.pending.pushBack(entry)
+	}
 
 	for _, redisKey := range entry.redisKeys {
-		cacheKeys := s.byRedisKey[redisKey]
-		if cacheKeys == nil {
-			cacheKeys = make(map[string]struct{})
-			s.byRedisKey[redisKey] = cacheKeys
+		cacheKeys, ok := s.byRedisKey[redisKey]
+		if !ok {
+			s.byRedisKey[redisKey] = cacheKeySet{one: entry.cacheKey}
 			s.barrier.presentAdd(redisKey, 1)
+			continue
 		}
-		cacheKeys[entry.cacheKey] = struct{}{}
+		if cacheKeys.add(entry.cacheKey) {
+			s.byRedisKey[redisKey] = cacheKeys
+		}
 	}
 }
 
@@ -993,20 +1212,26 @@ func (s *cacheShard) removeEntryLocked(cacheKey string) bool {
 	}
 
 	delete(s.entries, cacheKey)
+	if entry.lru != nil {
+		entry.lru.remove(entry)
+	}
 	s.usedBytes -= entry.sizeBytes
 	if s.usedBytes < 0 {
 		s.usedBytes = 0
 	}
 
 	for _, redisKey := range entry.redisKeys {
-		cacheKeys := s.byRedisKey[redisKey]
-		if cacheKeys == nil {
+		cacheKeys, ok := s.byRedisKey[redisKey]
+		if !ok {
 			continue
 		}
-		delete(cacheKeys, cacheKey)
-		if len(cacheKeys) == 0 {
+		changed, empty := cacheKeys.remove(cacheKey)
+		switch {
+		case empty:
 			delete(s.byRedisKey, redisKey)
 			s.barrier.presentAdd(redisKey, -1)
+		case changed:
+			s.byRedisKey[redisKey] = cacheKeys
 		}
 	}
 
@@ -1056,8 +1281,13 @@ func (s *cacheShard) nearCapacityLocked() bool {
 	return false
 }
 
+// overCapacityLocked reports whether the shard is over its caps: Valid
+// entries against maxEntries (IN_PROGRESS placeholders are bounded
+// separately by maxPending, see reserve), all bytes against
+// maxMemoryBytes. So a shard holds at most maxEntries Valid entries after
+// every fulfill, plus at most maxPending placeholders.
 func (s *cacheShard) overCapacityLocked() bool {
-	if s.maxEntries > 0 && len(s.entries) > s.maxEntries {
+	if s.maxEntries > 0 && len(s.entries)-s.pending.n > s.maxEntries {
 		return true
 	}
 	if s.maxMemoryBytes > 0 && s.usedBytes > s.maxMemoryBytes {
@@ -1066,18 +1296,16 @@ func (s *cacheShard) overCapacityLocked() bool {
 	return false
 }
 
-// evictIfNeededLocked evicts by approximate LRU (O(N) scan; rare in
-// well-sized caches) until under capacity. Used by Set/Fulfill: it prefers a
-// Valid victim but falls back to the oldest IN_PROGRESS placeholder to keep the
-// hard cap (that placeholder's Fulfill then fails and its waiters refetch).
-//
-// keep, when non-nil, is never chosen: it is the entry the caller just
-// published and must not evict in the same pass.
-func (s *cacheShard) evictIfNeededLocked(keep *cacheEntry) {
+// evictIfNeededLocked evicts until under capacity. Used by fulfill: it
+// prefers a Valid victim but falls back to the oldest IN_PROGRESS placeholder
+// to keep the hard cap (that placeholder's Fulfill then fails and its waiters
+// refetch). The caller keeps the entry it just published unlinked, so it is
+// never chosen.
+func (s *cacheShard) evictIfNeededLocked() {
 	for s.overCapacityLocked() {
-		victim := s.oldestLocked(cacheEntryValid, keep)
+		victim := s.validVictimLocked()
 		if victim == nil {
-			victim = s.oldestLocked(cacheEntryInProgress, keep)
+			victim = s.pending.head // placeholders are never read: FIFO
 		}
 		if victim == nil {
 			return
@@ -1091,7 +1319,7 @@ func (s *cacheShard) evictIfNeededLocked(keep *cacheEntry) {
 // peer's in-flight fetch.
 func (s *cacheShard) evictValidLocked() {
 	for s.overCapacityLocked() {
-		victim := s.oldestLocked(cacheEntryValid, nil)
+		victim := s.validVictimLocked()
 		if victim == nil {
 			return
 		}
@@ -1099,58 +1327,49 @@ func (s *cacheShard) evictValidLocked() {
 	}
 }
 
-// oldestLocked returns the eviction victim in the given state, or nil when no
-// entry is in that state. keep, when non-nil, is skipped entirely: it is
-// neither a victim nor part of the sweep.
+// validVictimLocked returns the Valid eviction victim, or nil when there is
+// none.
 //
-// Second chance. A read no longer stamps a recency token (that store was the
-// dominant cost of a cache hit; see cacheEntry.readSinceSweep), so recency is
-// carried by the readSinceSweep bit and ordering by lastAccessNs, which is the
-// token assigned when the entry was created, reserved or fulfilled.
+// Second chance. A read does not stamp a recency token (that store was the
+// dominant cost of a cache hit; see cacheEntry.readSinceSweep), it sets the
+// readSinceSweep bit. The victim is the oldest entry whose bit is CLEAR. When
+// every entry has been read, that is the sweep: clear all bits and take the
+// oldest. So a read protects an entry until the next sweep.
 //
-// The victim is the oldest entry whose bit is CLEAR — never read since the last
-// sweep. When every candidate has been read, that is the sweep: clear all their
-// bits, give them a fresh chance, and fall back to the oldest by token. So a
-// read protects an entry from exactly one eviction pass, which is what
-// approximate LRU asks for.
+// Age is list order, oldest first. An entry joins the tail of s.valid when it
+// is published or re-reserved, which is when it gets a new lastAccessNs, so
+// s.valid is in lastAccessNs order. Reads set bits under the read lock and
+// cannot move entries; the walk below moves an entry whose bit it finds set
+// from the head of s.valid to the tail of s.validRead. The head is always
+// the oldest entry of s.valid, so s.validRead stays oldest first too, and
+// holds only entries older than every entry of s.valid. Only the walk adds to
+// s.validRead.
 //
-// Ordering by lastAccessNs rather than by map order is what keeps the choice
-// DETERMINISTIC. Go randomises map iteration, so picking "any entry with a
-// clear bit" would evict a different key run to run, which callers (and the
-// LRU tests) reasonably do not expect.
-func (s *cacheShard) oldestLocked(state cacheEntryState, keep *cacheEntry) *cacheEntry {
-	var victim, fallback *cacheEntry
-	var oldestNs, oldestAny int64 = math.MaxInt64, math.MaxInt64
-	swept := false
-	for _, e := range s.entries {
-		if e.state != state || e == keep {
-			continue
+// Cost: each step returns the victim, moves an entry whose bit a read set, or
+// clears such a bit in a sweep, so an eviction is amortized O(1) whatever the
+// shard size. The write lock is held: no bit is set during the walk. No map
+// iteration, so the choice is deterministic.
+func (s *cacheShard) validVictimLocked() *cacheEntry {
+	for e := s.valid.head; e != nil; e = s.valid.head {
+		s.evictSteps++
+		if !e.readSinceSweep.Load() {
+			return e
 		}
-		ns := e.lastAccessNs.Load()
-		if ns < oldestAny {
-			oldestAny, fallback = ns, e
-		}
-		if e.readSinceSweep.Load() {
-			swept = true
-			continue
-		}
-		if ns < oldestNs {
-			oldestNs, victim = ns, e
-		}
+		s.valid.remove(e)
+		s.validRead.pushBack(e)
 	}
-	if victim != nil {
-		return victim
+	if s.validRead.head == nil {
+		return nil
 	}
-	if swept {
-		// Every candidate had been read: consume their second chances so the
-		// next pass can distinguish them again.
-		for _, e := range s.entries {
-			if e.state == state && e != keep {
-				e.readSinceSweep.Store(false)
-			}
-		}
+	// Sweep: every Valid entry has been read. Clear the bits and make the
+	// read list the unread list, still oldest first.
+	for e := s.validRead.head; e != nil; e = e.lruNext {
+		s.evictSteps++
+		e.readSinceSweep.Store(false)
+		e.lru = &s.valid
 	}
-	return fallback
+	s.valid, s.validRead = s.validRead, cacheLRU{}
+	return s.valid.head
 }
 
 func cloneBytes(src []byte) []byte {

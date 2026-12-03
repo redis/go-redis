@@ -18,6 +18,10 @@ type CSCStats struct {
 	// writes whose keys cannot be listed: EVAL, EVALSHA, FCALL, FLUSHDB,
 	// FLUSHALL, SWAPDB and transactions containing them.
 	WriteBarrierFlushes uint64
+	// PendingLimitBypasses counts cache misses fetched without storing the
+	// reply, because the cache already held its limit of in-flight
+	// reservations (MaxEntries/8, at least min(64, MaxEntries), at most 65,536).
+	PendingLimitBypasses uint64
 }
 
 // cacheStatsReporter is an optional interface a Cache implementation may
