@@ -973,6 +973,24 @@ func (c *clusterNodes) All() ([]*clusterNode, error) {
 	return cp, nil
 }
 
+// anyNode reports whether fn returns true for any known node. It walks the
+// nodes under the read lock without copying them (unlike All) and stops at
+// the first true. fn must not call back into clusterNodes.
+func (c *clusterNodes) anyNode(fn func(*clusterNode) bool) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if c.closed {
+		return false
+	}
+	for _, node := range c.nodes {
+		if fn(node) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *clusterNodes) Random() (*clusterNode, error) {
 	addrs, err := c.Addrs()
 	if err != nil {
@@ -2459,18 +2477,11 @@ func (c *ClusterClient) OnNewNode(fn func(rdb *Client)) {
 
 // InMaintenance reports whether any known node client is in a server
 // maintenance window (see Client.InMaintenance). Always false when
-// maintenance notifications are disabled.
+// maintenance notifications are disabled. It does not allocate.
 func (c *ClusterClient) InMaintenance() bool {
-	nodes, err := c.nodes.All()
-	if err != nil {
-		return false
-	}
-	for _, node := range nodes {
-		if node.Client.InMaintenance() {
-			return true
-		}
-	}
-	return false
+	return c.nodes.anyNode(func(node *clusterNode) bool {
+		return node.Client.InMaintenance()
+	})
 }
 
 // ForEachMaster concurrently calls the fn on each master node in the cluster.

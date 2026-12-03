@@ -77,9 +77,20 @@ func TestClusterClientInMaintenance(t *testing.T) {
 	if cc.InMaintenance() {
 		t.Fatal("cluster in maintenance before any notification")
 	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = cc.InMaintenance() }); allocs != 0 {
+		t.Fatalf("InMaintenance allocated %v times per call, want 0", allocs)
+	}
 	pushMaint(t, nodes[1].Client, "SMIGRATING", int64(1), "1000")
 	if !cc.InMaintenance() {
 		t.Fatal("SMIGRATING on one node did not put the cluster in maintenance")
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = cc.InMaintenance() }); allocs != 0 {
+		t.Fatalf("InMaintenance allocated %v times per call in maintenance, want 0", allocs)
+	}
+
+	cc.Close()
+	if cc.InMaintenance() {
+		t.Fatal("closed cluster reported maintenance")
 	}
 
 	off := NewClusterClient(&ClusterOptions{Addrs: []string{"127.0.0.1:1"}})
