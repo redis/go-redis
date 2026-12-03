@@ -257,27 +257,33 @@ func (r *ReAuthPoolHook) OnPut(_ context.Context, conn *pool.Conn) (bool, bool, 
 		return true, false, nil
 	}
 	connID := conn.GetID()
-	// Check if reauth is needed and get the function with proper locking
+	// Fast-path check under read lock before taking write locks.
 	r.shouldReAuthLock.RLock()
-	reAuthFn, ok := r.shouldReAuth[connID]
+	_, ok := r.shouldReAuth[connID]
 	r.shouldReAuthLock.RUnlock()
 
 	if ok {
-		// Acquire both locks to atomically move from shouldReAuth to scheduledReAuth
-		// This prevents race conditions where OnGet might miss the transition
+		// Acquire both locks to re-verify and atomically move from shouldReAuth
+		// to scheduledReAuth. Re-checking under the write lock prevents TOCTOU
+		// races with OnRemove, concurrent OnPut calls, or a newer credential
+		// rotation arriving after the read lock was released.
 		r.shouldReAuthLock.Lock()
 		r.scheduledLock.Lock()
+		reAuthFn, ok := r.shouldReAuth[connID]
+		if !ok || conn.IsClosed() || r.scheduledReAuth[connID] {
+			if conn.IsClosed() {
+				delete(r.shouldReAuth, connID)
+			}
+			r.scheduledLock.Unlock()
+			r.shouldReAuthLock.Unlock()
+			return true, false, nil
+		}
 		r.scheduledReAuth[connID] = true
 		delete(r.shouldReAuth, connID)
 		r.scheduledLock.Unlock()
 		r.shouldReAuthLock.Unlock()
 		go func() {
 			r.workers.AcquireBlocking()
-			// safety first
-			if conn == nil || (conn != nil && conn.IsClosed()) {
-				r.workers.Release()
-				return
-			}
 			defer func() {
 				if rec := recover(); rec != nil {
 					// once again - safety first
@@ -288,6 +294,9 @@ func (r *ReAuthPoolHook) OnPut(_ context.Context, conn *pool.Conn) (bool, bool, 
 				r.scheduledLock.Unlock()
 				r.workers.Release()
 			}()
+			if conn.IsClosed() {
+				return
+			}
 
 			// Create timeout context for connection acquisition
 			// This prevents indefinite waiting if the connection is stuck
