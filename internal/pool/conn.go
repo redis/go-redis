@@ -108,7 +108,8 @@ type Conn struct {
 
 	// Lock-free netConn access using atomic.Value
 	// Contains *atomicNetConn wrapper, accessed atomically for better performance
-	netConnAtomic atomic.Value // stores *atomicNetConn
+	netConnAtomic atomic.Value  // stores *atomicNetConn
+	netConnGen    atomic.Uint64 // incremented on each SetNetConn replacement
 
 	rd             *proto.Reader
 	deadlineReader deadlineReader
@@ -481,6 +482,7 @@ func (cn *Conn) getNetConn() net.Conn {
 // This is used for the fast path of connection replacement.
 func (cn *Conn) setNetConn(netConn net.Conn) {
 	cn.netConnAtomic.Store(&atomicNetConn{conn: netConn})
+	cn.netConnGen.Add(1)
 }
 
 // Handoff state management - atomic access to handoff metadata
@@ -988,6 +990,11 @@ func (cn *Conn) ClearPreparedFieldsets(epoch uint64) {
 // This method is used by the pool for health checks and provides better performance.
 func (cn *Conn) GetNetConn() net.Conn {
 	return cn.getNetConn()
+}
+
+// NetConnGen returns the monotonic transport replacement generation counter.
+func (cn *Conn) NetConnGen() uint64 {
+	return cn.netConnGen.Load()
 }
 
 // SetNetConnAndInitConn replaces the underlying connection and executes the initialization.
