@@ -520,6 +520,10 @@ func (c *ringSharding) GetByName(shardName string) (*ringShard, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
+	if c.closed {
+		return nil, pool.ErrClosed
+	}
+
 	shard, ok := c.shards.m[shardName]
 	if !ok {
 		return nil, errors.New("redis: the shard is not in the ring")
