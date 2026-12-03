@@ -2,6 +2,7 @@ package streaming
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -149,4 +150,100 @@ func TestManager_MarkForReAuth_IgnoresClosedConn(t *testing.T) {
 	if manager.IsTracking(conn.GetID()) {
 		t.Fatal("MarkForReAuth added re-auth state for a closed connection")
 	}
+}
+
+// Provider errors reported via OnError say nothing about the connection's
+// current credentials or health and must not trigger the re-auth error callback.
+func TestManager_Listener_ProviderErrorDoesNotCallOnErr(t *testing.T) {
+	manager := NewManager(&mockPooler{}, time.Second)
+	conn := pool.NewConn(nil)
+
+	var onErrCalled bool
+	listener, err := manager.Listener(
+		conn,
+		func(*pool.Conn, auth.Credentials) error { return nil },
+		func(*pool.Conn, error) { onErrCalled = true },
+	)
+	if err != nil {
+		t.Fatalf("Listener: %v", err)
+	}
+
+	listener.OnError(errors.New("token endpoint unavailable"))
+	listener.OnError(nil)
+
+	if onErrCalled {
+		t.Fatal("provider error unexpectedly triggered onErr callback")
+	}
+}
+
+// Re-authentication failures (AUTH error or connection acquisition timeout)
+// must still invoke onErr so bad or rejected connections are retired.
+func TestManager_Listener_ReAuthErrorStillCallsOnErr(t *testing.T) {
+	t.Run("reauth command error", func(t *testing.T) {
+		manager := NewManager(&mockPooler{}, time.Second)
+		conn := pool.NewConn(nil)
+		conn.GetStateMachine().Transition(pool.StateInitializing)
+		conn.GetStateMachine().Transition(pool.StateIdle)
+
+		reAuthErr := errors.New("WRONGPASS invalid username-password pair")
+		gotErr := make(chan error, 1)
+		listener, err := manager.Listener(
+			conn,
+			func(*pool.Conn, auth.Credentials) error { return reAuthErr },
+			func(_ *pool.Conn, err error) { gotErr <- err },
+		)
+		if err != nil {
+			t.Fatalf("Listener: %v", err)
+		}
+
+		listener.OnNext(auth.NewBasicCredentials("user", "rotated"))
+		if _, _, err := manager.PoolHook().OnPut(context.Background(), conn); err != nil {
+			t.Fatalf("OnPut: %v", err)
+		}
+
+		select {
+		case err := <-gotErr:
+			if !errors.Is(err, reAuthErr) {
+				t.Fatalf("onErr got %v, want %v", err, reAuthErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for onErr after re-auth failure")
+		}
+	})
+
+	t.Run("connection acquisition timeout", func(t *testing.T) {
+		manager := NewManager(&mockPooler{}, 50*time.Millisecond)
+		conn := pool.NewConn(nil)
+		conn.GetStateMachine().Transition(pool.StateInitializing)
+		conn.GetStateMachine().Transition(pool.StateIdle)
+		// Hold the connection IN_USE so the background re-auth worker times out
+		// waiting for IDLE.
+		if !conn.TryAcquire() {
+			t.Fatal("failed to acquire conn")
+		}
+
+		gotErr := make(chan error, 1)
+		listener, err := manager.Listener(
+			conn,
+			func(*pool.Conn, auth.Credentials) error { return nil },
+			func(_ *pool.Conn, err error) { gotErr <- err },
+		)
+		if err != nil {
+			t.Fatalf("Listener: %v", err)
+		}
+
+		listener.OnNext(auth.NewBasicCredentials("user", "rotated"))
+		if _, _, err := manager.PoolHook().OnPut(context.Background(), conn); err != nil {
+			t.Fatalf("OnPut: %v", err)
+		}
+
+		select {
+		case err := <-gotErr:
+			if err == nil {
+				t.Fatal("expected non-nil acquisition timeout error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for onErr after acquisition timeout")
+		}
+	})
 }

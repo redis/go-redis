@@ -1012,7 +1012,7 @@ func TestCommandMetadataSilentNodeRespectsTimeoutAndCancellation(t *testing.T) {
 	}
 }
 
-func TestCommandMetadataFetchRejectsAndAdoptsDifferentServer(t *testing.T) {
+func TestCommandMetadataFetchInvalidatesDifferentServer(t *testing.T) {
 	for _, tc := range []struct {
 		name, server, version, previous string
 	}{
@@ -1061,6 +1061,12 @@ func TestCommandMetadataFetchRejectsAndAdoptsDifferentServer(t *testing.T) {
 				&CommandMetadataConfig{Mode: CommandMetadataPreferLive}, nil,
 			)
 			store.onServerHello(tc.previous)
+			prevFp, prevEpoch := store.serverIdentity()
+			liveView := buildCommandMetadataView(nil, nil)
+			liveView.live = true
+			if !store.publishLiveView(prevFp, prevEpoch, prevFp, liveView) {
+				t.Fatal("failed to seed live view")
+			}
 			client.baseClient.cmdMeta = store
 			t.Cleanup(func() {
 				store.stopAndJoin()
@@ -1073,13 +1079,20 @@ func TestCommandMetadataFetchRejectsAndAdoptsDifferentServer(t *testing.T) {
 			if _, err := client.baseClient.fetchCommandMetadata(ctx); err == nil {
 				t.Fatal("metadata fetched from a different server identity was accepted")
 			}
-			if got := store.serverFingerprint(); got != fingerprint {
-				t.Fatalf("metadata fetch did not record the newly observed identity: %q", got)
+			gotFp, gotEpoch := store.serverIdentity()
+			if gotFp != "" {
+				t.Fatalf("metadata fetch adopted identity %q instead of invalidating", gotFp)
+			}
+			if gotEpoch <= prevEpoch {
+				t.Fatalf("metadata fetch did not advance epoch: %d <= %d", gotEpoch, prevEpoch)
+			}
+			if store.view().live {
+				t.Fatal("metadata fetch left live view active after identity mismatch")
 			}
 
 			metadata, err := client.baseClient.fetchCommandMetadata(ctx)
 			if err != nil {
-				t.Fatalf("metadata fetch from the target server failed: %v", err)
+				t.Fatalf("metadata fetch retry after invalidation failed: %v", err)
 			}
 			if len(metadata.records) != 0 {
 				t.Fatalf("metadata fetch returned %d records, want 0", len(metadata.records))
@@ -1091,6 +1104,188 @@ func TestCommandMetadataFetchRejectsAndAdoptsDifferentServer(t *testing.T) {
 				t.Fatalf("metadata server fingerprint = %q, want %q", metadata.serverFingerprint, fingerprint)
 			}
 		})
+	}
+}
+
+func TestCommandMetadataMismatchInvalidatesAndRetries(t *testing.T) {
+	oldMin, oldMax := cmdMetaBackoffMin, cmdMetaBackoffMax
+	cmdMetaBackoffMin, cmdMetaBackoffMax = 10*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { cmdMetaBackoffMin, cmdMetaBackoffMax = oldMin, oldMax })
+
+	var phase atomic.Int32
+	client := NewClient(&Options{
+		Protocol: 3, DisableIdentity: true, MaxRetries: -1, PoolSize: 1,
+		Dialer: func(context.Context, string, string) (net.Conn, error) {
+			c, s := net.Pipe()
+			go serveTestRESPConn(s, func(command string) string {
+				ver := "8.10.0-A"
+				cmdName := "srva.get"
+				if phase.Load() == 1 {
+					ver = "8.10.0-B"
+					cmdName = "srvb.get"
+				}
+				switch command {
+				case "hello":
+					return commandInfoTestMap(
+						commandInfoTestBulk("server"), commandInfoTestBulk("redis"),
+						commandInfoTestBulk("version"), commandInfoTestBulk(ver),
+					)
+				case "command":
+					return commandInfoTestArray(commandInfoTestEntry10(
+						cmdName,
+						commandInfoTestArray(commandInfoTestBulk("readonly")),
+						commandInfoTestArray(),
+						commandInfoTestArray(commandInfoTestRangeKeySpec(
+							commandInfoTestArray(commandInfoTestBulk("RO")),
+							commandInfoTestBulk("index"),
+							commandInfoTestInt(1),
+						)),
+						commandInfoTestArray(),
+					))
+				default:
+					return "+OK\r\n"
+				}
+			})
+			return c, nil
+		},
+	})
+
+	mismatchChecked := make(chan string, 1)
+	var store *commandMetadataStore
+	store = newCommandMetadataStore(
+		&CommandMetadataConfig{Mode: CommandMetadataPreferLive},
+		func(ctx context.Context) (commandMetadataFetchResult, error) {
+			res, err := client.baseClient.fetchCommandMetadata(ctx)
+			if err != nil && phase.Load() == 1 {
+				select {
+				case mismatchChecked <- fmt.Sprintf("fp=%q live=%v", store.serverFingerprint(), store.view().live):
+				default:
+				}
+			}
+			return res, err
+		},
+	)
+	client.baseClient.cmdMeta = store
+	t.Cleanup(func() {
+		store.stopAndJoin()
+		_ = client.Close()
+	})
+
+	ctx := context.Background()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !waitForCondition(t, 2*time.Second, func() bool {
+		v := store.view()
+		return v.live && store.serverFingerprint() == "redis:8.10.0-A" &&
+			isCacheableInView(v, makeCmd("srva.get", "k"))
+	}) {
+		t.Fatal("initial live metadata for server A was not published")
+	}
+
+	phase.Store(1)
+	store.requestVerification()
+
+	select {
+	case state := <-mismatchChecked:
+		if state != `fp="" live=false` {
+			t.Fatalf("after mismatch expected invalidated state fp=\"\" live=false, got %s", state)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for mismatch probe")
+	}
+
+	if !waitForCondition(t, 2*time.Second, func() bool {
+		v := store.view()
+		return v.live && store.serverFingerprint() == "redis:8.10.0-B" &&
+			isCacheableInView(v, makeCmd("srvb.get", "k")) &&
+			!isCacheableInView(v, makeCmd("srva.get", "k"))
+	}) {
+		t.Fatalf("retry did not publish server B metadata: live=%v fp=%q", store.view().live, store.serverFingerprint())
+	}
+}
+
+func TestCommandMetadataMismatchDoesNotOverwriteNewerIdentity(t *testing.T) {
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	var hellos atomic.Int32
+	client := NewClient(&Options{
+		Protocol: 3, DisableIdentity: true, MaxRetries: -1, PoolSize: 1,
+		Dialer: func(context.Context, string, string) (net.Conn, error) {
+			c, s := net.Pipe()
+			go serveTestRESPConn(s, func(command string) string {
+				switch command {
+				case "hello":
+					if hellos.Add(1) == 1 {
+						return commandInfoTestMap(
+							commandInfoTestBulk("server"), commandInfoTestBulk("redis"),
+							commandInfoTestBulk("version"), commandInfoTestBulk("8.10.0-A"),
+						)
+					}
+					close(inFlight)
+					<-release
+					return commandInfoTestMap(
+						commandInfoTestBulk("server"), commandInfoTestBulk("redis"),
+						commandInfoTestBulk("version"), commandInfoTestBulk("8.10.0-B"),
+					)
+				case "command":
+					return "*0\r\n"
+				default:
+					return "+OK\r\n"
+				}
+			})
+			return c, nil
+		},
+	})
+	store := newCommandMetadataStore(
+		&CommandMetadataConfig{Mode: CommandMetadataPreferLive}, nil,
+	)
+	client.baseClient.cmdMeta = store
+	t.Cleanup(func() {
+		store.stopAndJoin()
+		_ = client.Close()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.serverFingerprint(); got != "redis:8.10.0-A" {
+		t.Fatalf("initial fingerprint = %q, want %q", got, "redis:8.10.0-A")
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := client.baseClient.fetchCommandMetadata(ctx)
+		errCh <- err
+	}()
+
+	select {
+	case <-inFlight:
+	case <-ctx.Done():
+		t.Fatal("metadata fetch never reached server")
+	}
+
+	store.onServerHello("redis:8.10.0-C")
+	wantFp, wantEpoch := store.serverIdentity()
+	close(release)
+
+	if err := <-errCh; err == nil {
+		t.Fatal("mismatched fetch unexpectedly succeeded")
+	}
+	gotFp, gotEpoch := store.serverIdentity()
+	if gotFp != wantFp || gotEpoch != wantEpoch {
+		t.Fatalf("stale mismatch overwrote newer identity: got (%q, %d), want (%q, %d)",
+			gotFp, gotEpoch, wantFp, wantEpoch)
 	}
 }
 

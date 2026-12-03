@@ -185,11 +185,6 @@ func skipIfClientTrackingUnavailable(ctx context.Context, client *redis.Client) 
 }
 
 var _ = BeforeSuite(func() {
-	addr := os.Getenv("REDIS_PORT")
-	if addr != "" {
-		redisPort = addr
-		redisAddr = ":" + redisPort
-	}
 	var err error
 	RECluster, _ = strconv.ParseBool(os.Getenv("RE_CLUSTER"))
 	RCEDocker, _ = strconv.ParseBool(os.Getenv("RCE_DOCKER"))
@@ -218,6 +213,10 @@ var _ = BeforeSuite(func() {
 
 	redisPort = redisStackPort
 	redisAddr = redisStackAddr
+	if addr := os.Getenv("REDIS_PORT"); addr != "" {
+		redisPort = addr
+		redisAddr = ":" + redisPort
+	}
 	if RECluster && os.Getenv("REDIS_ENDPOINTS_CONFIG_PATH") != "" {
 		reConn, err = loadREConnection()
 		Expect(err).NotTo(HaveOccurred())

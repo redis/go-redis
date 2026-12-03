@@ -172,6 +172,8 @@ const (
 	CmdTypeBackupStatus
 	CmdTypeACLUser
 	CmdTypeClusterSlotStats
+	CmdTypeRole
+	CmdTypeLatencyHistory
 )
 
 type (
@@ -2019,6 +2021,163 @@ func (cmd *TimeCmd) Clone() Cmder {
 	return &TimeCmd{
 		baseCmd: cmd.cloneBaseCmd(),
 		val:     cmd.val,
+	}
+}
+
+//------------------------------------------------------------------------------
+
+// RoleReplica is a replica connected to a master, as reported by ROLE.
+type RoleReplica struct {
+	IP   string
+	Port int64
+	// The last replication offset the replica acknowledged.
+	Offset int64
+}
+
+// Role is the reply of ROLE. Role is "master", "slave" or "sentinel" and
+// decides which of the other fields are set.
+type Role struct {
+	Role string
+
+	// The replication offset of a master, or the offset a replica received
+	// from its master.
+	ReplOffset int64
+	// The replicas connected to a master.
+	Replicas []RoleReplica
+
+	// The master of a replica and the state of the link to it: "connect",
+	// "connecting", "sync", "connected", "handshake", "none" or "unknown".
+	MasterHost string
+	MasterPort int64
+	State      string
+
+	// The names of the masters a sentinel monitors.
+	Masters []string
+}
+
+type RoleCmd struct {
+	baseCmd
+
+	val *Role
+}
+
+var _ Cmder = (*RoleCmd)(nil)
+
+func NewRoleCmd(ctx context.Context, args ...interface{}) *RoleCmd {
+	return &RoleCmd{
+		baseCmd: baseCmd{
+			ctx:     ctx,
+			args:    args,
+			cmdType: CmdTypeRole,
+		},
+	}
+}
+
+func (cmd *RoleCmd) SetVal(val *Role) {
+	cmd.val = val
+}
+
+func (cmd *RoleCmd) Val() *Role {
+	cmd.await()
+	return cmd.val
+}
+
+func (cmd *RoleCmd) Result() (*Role, error) {
+	cmd.await()
+	return cmd.val, cmd.err
+}
+
+func (cmd *RoleCmd) String() string {
+	cmd.await()
+	return cmdString(cmd, cmd.val)
+}
+
+func (cmd *RoleCmd) readReply(rd *proto.Reader) error {
+	n, err := rd.ReadArrayLen()
+	if err != nil {
+		return err
+	}
+	if n < 1 {
+		return fmt.Errorf("redis: got %d elements in ROLE reply, expected at least 1", n)
+	}
+
+	role := &Role{}
+	if role.Role, err = rd.ReadString(); err != nil {
+		return err
+	}
+
+	want, ok := map[string]int{"master": 3, "slave": 5, "sentinel": 2}[role.Role]
+	if ok && n != want {
+		return fmt.Errorf("redis: got %d elements in ROLE reply of a %s, expected %d", n, role.Role, want)
+	}
+
+	switch role.Role {
+	case "master":
+		if role.ReplOffset, err = rd.ReadInt(); err != nil {
+			return err
+		}
+		m, err := rd.ReadArrayLen()
+		if err != nil {
+			return err
+		}
+		role.Replicas = make([]RoleReplica, m)
+		for i := range role.Replicas {
+			replica := &role.Replicas[i]
+			if err := rd.ReadFixedArrayLen(3); err != nil {
+				return err
+			}
+			if replica.IP, err = rd.ReadString(); err != nil {
+				return err
+			}
+			// The port and the offset are bulk strings here.
+			if replica.Port, err = rd.ReadInt(); err != nil {
+				return err
+			}
+			if replica.Offset, err = rd.ReadInt(); err != nil {
+				return err
+			}
+		}
+	case "slave":
+		if role.MasterHost, err = rd.ReadString(); err != nil {
+			return err
+		}
+		if role.MasterPort, err = rd.ReadInt(); err != nil {
+			return err
+		}
+		if role.State, err = rd.ReadString(); err != nil {
+			return err
+		}
+		if role.ReplOffset, err = rd.ReadInt(); err != nil {
+			return err
+		}
+	case "sentinel":
+		if role.Masters, err = readStringSlice(rd); err != nil {
+			return err
+		}
+	default:
+		// skip the state of an unknown role
+		for i := 1; i < n; i++ {
+			if err := rd.DiscardNext(); err != nil {
+				return err
+			}
+		}
+	}
+
+	cmd.val = role
+	return nil
+}
+
+func (cmd *RoleCmd) Clone() Cmder {
+	var val *Role
+	if cmd.val != nil {
+		r := *cmd.val
+		r.Replicas = slices.Clone(r.Replicas)
+		r.Masters = slices.Clone(r.Masters)
+		val = &r
+	}
+	return &RoleCmd{
+		baseCmd: cmd.cloneBaseCmd(),
+		val:     val,
 	}
 }
 
@@ -4296,7 +4455,7 @@ type XInfoStreamGroupPending struct {
 type XInfoStreamConsumer struct {
 	Name       string
 	SeenTime   time.Time
-	ActiveTime time.Time
+	ActiveTime time.Time // zero if the consumer was never active
 	PelCount   int64
 	Pending    []XInfoStreamConsumerPending
 }
@@ -4596,7 +4755,10 @@ func readXInfoStreamConsumers(rd *proto.Reader) ([]XInfoStreamConsumer, error) {
 				if err != nil {
 					return nil, err
 				}
-				c.ActiveTime = time.UnixMilli(active)
+				// -1 means the consumer was never active.
+				if active != -1 {
+					c.ActiveTime = time.UnixMilli(active)
+				}
 			case "pel-count":
 				c.PelCount, err = rd.ReadInt()
 			case "pending":
@@ -5384,7 +5546,8 @@ func geoSearchArgs(q *GeoSearchQuery, args []interface{}) []interface{} {
 		args = append(args, "fromlonlat", q.Longitude, q.Latitude)
 	}
 
-	if q.Radius > 0 {
+	if q.Radius > 0 ||
+		(q.RadiusUnit != "" && q.BoxWidth == 0 && q.BoxHeight == 0 && q.BoxUnit == "") {
 		unit := q.RadiusUnit
 		if unit == "" {
 			unit = "km"
@@ -6905,6 +7068,87 @@ func (cmd *LatencyCmd) Clone() Cmder {
 	return &LatencyCmd{
 		baseCmd: cmd.cloneBaseCmd(),
 		val:     val,
+	}
+}
+
+//-----------------------------------------------------------------------
+
+// LatencySample is one latency spike of an event, as reported by
+// LATENCY HISTORY.
+type LatencySample struct {
+	Time    time.Time
+	Latency time.Duration
+}
+
+type LatencyHistoryCmd struct {
+	baseCmd
+
+	val []LatencySample
+}
+
+var _ Cmder = (*LatencyHistoryCmd)(nil)
+
+func NewLatencyHistoryCmd(ctx context.Context, args ...interface{}) *LatencyHistoryCmd {
+	return &LatencyHistoryCmd{
+		baseCmd: baseCmd{
+			ctx:     ctx,
+			args:    args,
+			cmdType: CmdTypeLatencyHistory,
+		},
+	}
+}
+
+func (cmd *LatencyHistoryCmd) SetVal(val []LatencySample) {
+	cmd.val = val
+}
+
+func (cmd *LatencyHistoryCmd) Val() []LatencySample {
+	cmd.await()
+	return cmd.val
+}
+
+func (cmd *LatencyHistoryCmd) Result() ([]LatencySample, error) {
+	cmd.await()
+	return cmd.val, cmd.err
+}
+
+func (cmd *LatencyHistoryCmd) String() string {
+	cmd.await()
+	return cmdString(cmd, cmd.val)
+}
+
+func (cmd *LatencyHistoryCmd) readReply(rd *proto.Reader) error {
+	n, err := rd.ReadArrayLen()
+	if err != nil {
+		return err
+	}
+	cmd.val = make([]LatencySample, n)
+
+	for i := range cmd.val {
+		if err := rd.ReadFixedArrayLen(2); err != nil {
+			return err
+		}
+		sec, err := rd.ReadInt()
+		if err != nil {
+			return err
+		}
+		ms, err := rd.ReadInt()
+		if err != nil {
+			return err
+		}
+		cmd.val[i] = LatencySample{
+			Time:    time.Unix(sec, 0),
+			Latency: time.Duration(ms) * time.Millisecond,
+		}
+	}
+
+	return nil
+}
+
+func (cmd *LatencyHistoryCmd) Clone() Cmder {
+	return &LatencyHistoryCmd{
+		baseCmd: cmd.cloneBaseCmd(),
+		val:     slices.Clone(cmd.val),
 	}
 }
 
@@ -10531,6 +10775,20 @@ func ExtractCommandValue(cmd interface{}) (interface{}, error) {
 				Err() error
 			}); ok {
 				return clusterSlotStatsCmd.Val(), clusterSlotStatsCmd.Err()
+			}
+		case CmdTypeRole:
+			if roleCmd, ok := cmd.(interface {
+				Val() *Role
+				Err() error
+			}); ok {
+				return roleCmd.Val(), roleCmd.Err()
+			}
+		case CmdTypeLatencyHistory:
+			if latencyHistoryCmd, ok := cmd.(interface {
+				Val() []LatencySample
+				Err() error
+			}); ok {
+				return latencyHistoryCmd.Val(), latencyHistoryCmd.Err()
 			}
 		case CmdTypeClusterShards:
 			if clusterShardsCmd, ok := cmd.(interface {

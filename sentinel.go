@@ -78,6 +78,18 @@ type FailoverOptions struct {
 	// independent, like the sentinel and data-node credentials.
 	SentinelAuthEmptyPassword bool
 
+	// SentinelDialer dials sentinel connections. When nil, Dialer is used for
+	// both sentinels and data nodes. It is called with the address of the
+	// sentinel being dialed, both for the configured seed addresses and for the
+	// sentinels discovered from them.
+	SentinelDialer func(ctx context.Context, network, addr string) (net.Conn, error)
+
+	// SentinelTLSConfig is used for sentinel connections. When nil, TLSConfig
+	// is used for both sentinels and data nodes. It has no effect when the
+	// dialer in use is a custom one (SentinelDialer, or Dialer when
+	// SentinelDialer is nil): such a dialer must handle TLS itself.
+	SentinelTLSConfig *tls.Config
+
 	// Push notifications are always enabled for RESP3 connections
 	// CredentialsProvider allows the username and password to be updated
 	// before reconnecting. It should return the current username and password.
@@ -330,11 +342,20 @@ func (opt *FailoverOptions) clientOptions() *Options {
 }
 
 func (opt *FailoverOptions) sentinelOptions(addr string) *Options {
+	dialer := opt.Dialer
+	if opt.SentinelDialer != nil {
+		dialer = opt.SentinelDialer
+	}
+	tlsConfig := opt.TLSConfig
+	if opt.SentinelTLSConfig != nil {
+		tlsConfig = opt.SentinelTLSConfig
+	}
+
 	return &Options{
 		Addr:       addr,
 		ClientName: opt.ClientName,
 
-		Dialer:    opt.Dialer,
+		Dialer:    dialer,
 		OnConnect: opt.OnConnect,
 
 		DB:                0,
@@ -373,7 +394,7 @@ func (opt *FailoverOptions) sentinelOptions(addr string) *Options {
 		ConnMaxLifetimeJitter:       opt.ConnMaxLifetimeJitter,
 		ConnMaxLifetimeReapInterval: opt.ConnMaxLifetimeReapInterval,
 
-		TLSConfig: opt.TLSConfig,
+		TLSConfig: tlsConfig,
 
 		DisableIdentity:  opt.DisableIdentity,
 		DisableIndentity: opt.DisableIndentity,

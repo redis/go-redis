@@ -14,7 +14,7 @@ import (
 // example bodies call this inside REMOVE_START/REMOVE_END markers, so it
 // never appears in the documentation snippets.
 func waitForIndexedDocs(ctx context.Context, rdb *redis.Client, index string, n int) {
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		info, err := rdb.FTInfo(ctx, index).Result()
 		if err == nil && info.NumDocs == n && info.Indexing == 0 {
 			return

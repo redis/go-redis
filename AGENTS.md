@@ -78,7 +78,7 @@ Env knobs (passed through the Makefile):
 - `RE_CLUSTER=true` — run against a Redis Enterprise cluster instead of the
   docker-compose stack (the suite then skips ring/sentinel/TLS-cluster setup).
 - `RCE_DOCKER=true` — Redis CE in docker (default for `make test`).
-- `REDIS_PORT` — override the default standalone port (`6380`).
+- `REDIS_PORT` — override the default standalone port (`6379`).
 
 CI also runs the custom vet tool:
 `go vet -vettool ./internal/customvet/customvet ./...`. The `setval` analyzer

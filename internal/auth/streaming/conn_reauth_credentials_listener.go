@@ -1,7 +1,10 @@
 package streaming
 
 import (
+	"context"
+
 	"github.com/redis/go-redis/v9/auth"
+	"github.com/redis/go-redis/v9/internal"
 	"github.com/redis/go-redis/v9/internal/pool"
 )
 
@@ -64,31 +67,43 @@ func (c *ConnReAuthCredentialsListener) OnNext(credentials auth.Credentials) {
 	c.manager.MarkForReAuth(c.conn, func(err error) {
 		// err is from connection acquisition (timeout, etc.)
 		if err != nil {
-			// Log the error
-			c.OnError(err)
+			c.onReAuthErr(err)
 			return
 		}
 		// err is from reauth command execution
 		err = c.reAuth(c.conn, credentials)
 		if err != nil {
-			// Log the error
-			c.OnError(err)
+			c.onReAuthErr(err)
 			return
 		}
 	})
 }
 
-// OnError is called when an error occurs during credential streaming or re-authentication.
+// OnError is called by the StreamingCredentialsProvider when an error occurs
+// while acquiring or refreshing credentials (for example, a transient token
+// endpoint outage).
 //
-// This method can be called from:
-//   - The StreamingCredentialsProvider when there's an error in the credentials stream
-//   - The re-auth process when connection acquisition times out
-//   - The re-auth process when the AUTH command fails
+// A provider error says nothing about the health or current authentication
+// state of the Redis connection: Redis has not rejected any command or
+// credential. Log the error and keep the connection open so in-flight and
+// subsequent commands can continue using its valid credentials.
+//
+// Thread-safe: Called by the credentials provider's notification goroutine.
+func (c *ConnReAuthCredentialsListener) OnError(err error) {
+	if err == nil {
+		return
+	}
+
+	internal.Logger.Printf(context.Background(), "redis: credentials provider error: %v", err)
+}
+
+// onReAuthErr is called when the re-auth process fails, either because
+// connection acquisition timed out or because the AUTH command failed.
 //
 // The error is delegated to the onErr callback provided during listener creation.
 //
-// Thread-safe: Can be called from multiple goroutines (provider, re-auth worker).
-func (c *ConnReAuthCredentialsListener) OnError(err error) {
+// Thread-safe: Called by the re-auth worker.
+func (c *ConnReAuthCredentialsListener) onReAuthErr(err error) {
 	if c.onErr == nil {
 		return
 	}

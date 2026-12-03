@@ -524,6 +524,10 @@ func (c *ringSharding) GetByName(shardName string) (*ringShard, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
+	if c.closed {
+		return nil, pool.ErrClosed
+	}
+
 	shard, ok := c.shards.m[shardName]
 	if !ok {
 		return nil, errors.New("redis: the shard is not in the ring")
@@ -1024,10 +1028,9 @@ func (c *Ring) generalProcessPipeline(
 			}
 			continue
 		}
-		hash := cmd.stringArg(pos)
-		if hash != "" {
-			hash = c.sharding.Hash(hash)
-		}
+		// The empty string is a valid key: hash it as cmdShard does, or the
+		// empty shard name sends the command to a random shard.
+		hash := c.sharding.Hash(cmd.stringArg(pos))
 		cmdsMap[hash] = append(cmdsMap[hash], cmd)
 	}
 
