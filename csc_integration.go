@@ -401,7 +401,7 @@ func (h *invalidateHandler) setRefreshQueue(q *cscRefreshQueue) *cscInvalBatcher
 // HandlePushNotification decodes ["invalidate", <keys>] notifications. A nil
 // <keys> payload is emitted on FLUSHDB/FLUSHALL and triggers a full cache flush.
 func (h *invalidateHandler) HandlePushNotification(
-	_ context.Context, _ push.NotificationHandlerContext, notification []interface{},
+	ctx context.Context, _ push.NotificationHandlerContext, notification []interface{},
 ) error {
 	h.mu.RLock()
 	cache, keyPrefix, refresh := h.cache, h.keyPrefix, h.refresh
@@ -481,6 +481,7 @@ func (h *invalidateHandler) HandlePushNotification(
 		// / cancel its in-progress reservation (mirrors cscInvalItem.fetchSnap, taken at
 		// enqueue; see cacheEntry.fetchSeq).
 		fetchSnap := cscFetchSeq.Load()
+		pipe := cscPushPipe(ctx)
 		for _, k := range payload {
 			var name string
 			switch v := k.(type) {
@@ -499,7 +500,7 @@ func (h *invalidateHandler) HandlePushNotification(
 					// would delete/cancel a miss reserved AFTER this push was observed
 					// (fetchSeq > fetchSnap) and wake coalesced waiters as duplicate misses.
 					// cscInvalNoHorizon = no refresh horizon; discard collected targets.
-					_ = lc.deleteByRedisKeyCollectingHot(nsKey, cscInvalNoHorizon, fetchSnap, nil)
+					_ = lc.deleteByRedisKeyCollectingHotPipe(nsKey, cscInvalNoHorizon, fetchSnap, pipe, nil)
 				} else {
 					// Non-*LocalCache: no per-entry fetch sequence to compare; plain delete.
 					cache.DeleteByRedisKey(nsKey)
@@ -509,7 +510,7 @@ func (h *invalidateHandler) HandlePushNotification(
 			// Inline (window==0) path: observe and delete synchronously. An entry with a
 			// fetchSeq greater than the observe-time snapshot was reserved by a refetch
 			// issued after this push and is correctly kept (see cacheEntry.fetchSeq).
-			hot = lc.deleteByRedisKeyCollectingHot(nsKey, refresh.sinceToken.Load(), fetchSnap, hot[:0])
+			hot = lc.deleteByRedisKeyCollectingHotPipe(nsKey, refresh.sinceToken.Load(), fetchSnap, pipe, hot[:0])
 			for i := range hot {
 				refresh.offer(hot[i])
 			}

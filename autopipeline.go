@@ -1032,6 +1032,8 @@ type AutoPipeliner struct {
 	// cscWrites registers own writes with the cache's write barrier. Set only
 	// for a standalone *Client with the built-in cache (no cluster, no MultiDB).
 	cscWrites *cscWriteRegistrar
+	// cscFD enables the full-duplex cache read path (see cscFDInScope).
+	cscFD bool
 	// blocking selects how the typed command surface (Set, Get, ...) behaves:
 	// when true the command call itself blocks until the command has executed
 	// (drop-in, synchronous shape); when false the call returns immediately and
@@ -1619,6 +1621,13 @@ func newAutoPipeliner(pipeliner cmdableClient, config *AutoPipelineOptions, bloc
 		}
 	}
 
+	// Before the engines start: they read cscFD (newFDEngine).
+	if !clusterFDOn && !mdbFDOn {
+		if c, ok := pipeliner.(*Client); ok {
+			ap.cscWrites = newCSCWriteRegistrar(c)
+		}
+	}
+	ap.cscFD = fdOn && ap.cscFDInScope()
 	if fdOn {
 		// FullDuplexPipes>1 runs N engines (pipes) on THIS client, each leasing
 		// its own connection from the pipeline pool. fds[0] is fd, so nothing
@@ -1638,11 +1647,6 @@ func newAutoPipeliner(pipeliner cmdableClient, config *AutoPipelineOptions, bloc
 	}
 	if mdbFDOn {
 		ap.mdbFD = newMultiDBFDRouter(ap, mdbFDClient, config, blocking)
-	}
-	if ap.clusterFD == nil && ap.mdbFD == nil {
-		if c, ok := pipeliner.(*Client); ok {
-			ap.cscWrites = newCSCWriteRegistrar(c)
-		}
 	}
 
 	return ap, nil
@@ -2194,6 +2198,7 @@ func blockingArgString(arg interface{}) string {
 // It runs once at every final completion, so it also settles the command's
 // write-barrier ticket.
 func resetAutoPipelineCommand(cmd Cmder) {
+	cancelCSCMiss(cmd)
 	settleCSCTicket(cmd)
 	cmd.setClusterRoutingDecision(nil)
 	resetCSCCommand(cmd)
@@ -2247,7 +2252,16 @@ func (ap *AutoPipeliner) submitToken(ctx context.Context, cmd Cmder, token fdOut
 			return finish(AutoFuture{cmd: cmd, batch: completedBatch})
 		}
 	}
-	if cmd.cacheState().mark() != cacheUnmarked {
+	// Full-duplex cache read path (standalone, built-in cache): a read that
+	// rides the pipe is served at submit on a hit or reserved on a miss. A
+	// read that diverts anyway keeps the mark-only handling below.
+	pipeRead := ap.cscReadPath() && !diverted && cmd.readTimeout() == nil &&
+		!runsOutsidePipeline(cmd.Name()) && !isBlockingCmd(cmd) && !isHImportCmd(cmd)
+	if pipeRead {
+		if v, raw := ap.cscAdmit(ctx, cmd); v == apCSCHit {
+			return ap.cscServeHit(ctx, cmd, raw)
+		}
+	} else if cmd.cacheState().mark() != cacheUnmarked {
 		cacheDivert := ap.cscAdmitMarked(cmd)
 		diverted = diverted || cacheDivert
 	}
