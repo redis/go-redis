@@ -229,9 +229,9 @@ func (hwm *handoffWorkerManager) processHandoffRequest(request HandoffRequest) {
 				}
 				internal.Logger.Printf(context.Background(), "%s", logs.HandoffFailed(request.ConnID, request.Endpoint, currentRetries, maxRetries, err))
 			}
-			// Schedule retry - keep connection in pending map until retry is queued
+			// Schedule retry - keep connection in pending map across backoff and retry.
 			time.AfterFunc(afterTime, func() {
-				if err := hwm.queueHandoff(request.Conn); err != nil {
+				if err := hwm.requeueHandoff(request.Conn); err != nil {
 					if internal.LogLevel.WarnOrAbove() {
 						internal.Logger.Printf(context.Background(), "%s", logs.CannotQueueHandoffForRetry(err))
 					}
@@ -242,9 +242,6 @@ func (hwm *handoffWorkerManager) processHandoffRequest(request HandoffRequest) {
 					if hwm.poolHook.operationsManager != nil {
 						hwm.poolHook.operationsManager.UntrackOperationWithConnID(request.SeqID, request.ConnID)
 					}
-				} else {
-					// Successfully queued retry - remove from pending (will be re-added by queueHandoff)
-					hwm.pending.Delete(request.Conn.GetID())
 				}
 			})
 			return
@@ -269,6 +266,14 @@ func (hwm *handoffWorkerManager) processHandoffRequest(request HandoffRequest) {
 // queueHandoff queues a handoff request for processing
 // if err is returned, connection will be removed from pool
 func (hwm *handoffWorkerManager) queueHandoff(conn *pool.Conn) error {
+	return hwm.enqueueHandoff(conn, false)
+}
+
+func (hwm *handoffWorkerManager) requeueHandoff(conn *pool.Conn) error {
+	return hwm.enqueueHandoff(conn, true)
+}
+
+func (hwm *handoffWorkerManager) enqueueHandoff(conn *pool.Conn, isRetry bool) error {
 	// Get handoff info atomically to prevent race conditions
 	shouldHandoff, endpoint, seqID := conn.GetHandoffInfo()
 
@@ -281,6 +286,12 @@ func (hwm *handoffWorkerManager) queueHandoff(conn *pool.Conn) error {
 		return errors.New(logs.ConnectionNotMarkedForHandoffError(conn.GetID()))
 	}
 
+	select {
+	case <-hwm.shutdown:
+		return ErrShutdown
+	default:
+	}
+
 	// Create handoff request with atomically retrieved data
 	request := HandoffRequest{
 		Conn:     conn,
@@ -289,6 +300,23 @@ func (hwm *handoffWorkerManager) queueHandoff(conn *pool.Conn) error {
 		SeqID:    seqID,
 		Pool:     hwm.poolHook.pool, // Include pool for connection removal on failure
 	}
+
+	// Store in pending BEFORE sending to handoffQueue so a worker that receives
+	// and completes the request cannot Delete before Store runs (which would
+	// strand ConnID in pending forever). LoadOrStore on fresh enqueues also
+	// prevents concurrent callers from double-queuing the same connection.
+	if isRetry {
+		hwm.pending.Store(request.ConnID, request.SeqID)
+	} else if _, loaded := hwm.pending.LoadOrStore(request.ConnID, request.SeqID); loaded {
+		return nil
+	}
+
+	queued := false
+	defer func() {
+		if !queued {
+			hwm.pending.Delete(request.ConnID)
+		}
+	}()
 
 	select {
 	// priority to shutdown
@@ -299,8 +327,7 @@ func (hwm *handoffWorkerManager) queueHandoff(conn *pool.Conn) error {
 		case <-hwm.shutdown:
 			return ErrShutdown
 		case hwm.handoffQueue <- request:
-			// Store in pending map
-			hwm.pending.Store(request.ConnID, request.SeqID)
+			queued = true
 			// Ensure we have a worker to process this request
 			hwm.ensureWorkerAvailable()
 			return nil
@@ -309,8 +336,7 @@ func (hwm *handoffWorkerManager) queueHandoff(conn *pool.Conn) error {
 			case <-hwm.shutdown:
 				return ErrShutdown
 			case hwm.handoffQueue <- request:
-				// Store in pending map
-				hwm.pending.Store(request.ConnID, request.SeqID)
+				queued = true
 				// Ensure we have a worker to process this request
 				hwm.ensureWorkerAvailable()
 				return nil
