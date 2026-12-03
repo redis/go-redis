@@ -1868,8 +1868,8 @@ func (p *ConnPool) putConn(ctx context.Context, cn *Conn, freeTurn bool) {
 		if removedFromPool {
 			if cb := p.metrics().ConnectionClosed; cb != nil {
 				reason := "conn_pool_close"
-				if r := cn.closeReason.Load(); r != "" {
-					reason = r
+				if p := cn.closeReason.Load(); p != nil {
+					reason = *p
 				}
 				cb(ctx, cn, reason, nil)
 			}
@@ -2196,7 +2196,7 @@ func (p *ConnPool) Filter(fn func(*Conn) bool) error {
 				// Used connection - set closeReason and close the connection.
 				// The connection remains in p.conns. When putConn() is called later,
 				// it will close the connection instead of pooling it.
-				cn.closeReason.Store(CloseReasonFailover)
+				cn.closeReason.Store(new(CloseReasonFailover))
 				if err := cn.Close(); err != nil && firstErr == nil {
 					firstErr = err
 				}

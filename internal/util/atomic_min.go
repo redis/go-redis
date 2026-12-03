@@ -10,8 +10,7 @@ Adapted from the modified atomic_max, but with inverted logic
 
 import (
 	"math"
-
-	"go.uber.org/atomic"
+	"sync/atomic"
 )
 
 // AtomicMin is a thread-safe Min container
@@ -21,8 +20,8 @@ import (
 //   - wait-free CompareAndSwap mechanic
 type AtomicMin struct {
 
-	// value is current Min
-	value atomic.Float64
+	// value is current Min, stored as float64 bits so it can be swapped atomically
+	value atomic.Uint64
 	// whether [AtomicMin.Value] has been invoked
 	// with value equal or greater to threshold
 	hasValue atomic.Bool
@@ -32,7 +31,7 @@ type AtomicMin struct {
 //   - if threshold is not used, AtomicMin is initialization-free
 func NewAtomicMin() (atomicMin *AtomicMin) {
 	m := AtomicMin{}
-	m.value.Store(math.MaxFloat64)
+	m.value.Store(math.Float64bits(math.MaxFloat64))
 	return &m
 }
 
@@ -55,7 +54,7 @@ func (m *AtomicMin) Value(value float64) (isNewMin bool) {
 	}
 
 	// check against present value
-	var current = m.value.Load()
+	var current = math.Float64frombits(m.value.Load())
 	if isNewMin = value < current; !isNewMin {
 		return // not a new Min return: isNewMin false
 	}
@@ -64,7 +63,7 @@ func (m *AtomicMin) Value(value float64) (isNewMin bool) {
 	for {
 
 		// try to write value to *Min
-		if isNewMin = m.value.CompareAndSwap(current, value); isNewMin {
+		if isNewMin = m.value.CompareAndSwap(math.Float64bits(current), math.Float64bits(value)); isNewMin {
 			if !hasValue0 {
 				// may be rarely written multiple times
 				// still faster than CompareAndSwap
@@ -72,7 +71,7 @@ func (m *AtomicMin) Value(value float64) (isNewMin bool) {
 			}
 			return // new Min written return: isNewMin true
 		}
-		if current = m.value.Load(); current <= value {
+		if current = math.Float64frombits(m.value.Load()); current <= value {
 			return // no longer a need to write return: isNewMin false
 		}
 	}
@@ -86,11 +85,11 @@ func (m *AtomicMin) Min() (value float64, hasValue bool) {
 	if hasValue = m.hasValue.Load(); !hasValue {
 		return
 	}
-	value = m.value.Load()
+	value = math.Float64frombits(m.value.Load())
 	return
 }
 
 // Min1 returns current Minimum whether zero-value or set by Value
 //   - threshold is ignored
 //   - Thread-safe
-func (m *AtomicMin) Min1() (value float64) { return m.value.Load() }
+func (m *AtomicMin) Min1() (value float64) { return math.Float64frombits(m.value.Load()) }

@@ -11,8 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	uberatomic "go.uber.org/atomic"
-
 	"github.com/redis/go-redis/v9/internal"
 	"github.com/redis/go-redis/v9/internal/maintnotifications/logs"
 	"github.com/redis/go-redis/v9/internal/proto"
@@ -167,12 +165,12 @@ type Conn struct {
 	// When a goroutine closes a connection, it usually knows the reason, so closeReason is not needed.
 	// closeReason is only used when an in-use connection is closed by another goroutine,
 	// to inform the goroutine using the connection why the connection was closed.
-	closeReason uberatomic.String
+	closeReason atomic.Pointer[string]
 
 	// closeOnPutReason marks an in-use connection for removal when it is returned
 	// to the pool. The socket is left open for the in-flight command and closed
 	// by ConnPool.Put.
-	closeOnPutReason uberatomic.String
+	closeOnPutReason atomic.Pointer[string]
 
 	// relaxed holds the relaxed-timeout window for maintenance notifications
 	// (migrations and failovers). One atomic pointer publishes the whole window: the
@@ -572,13 +570,16 @@ func (cn *Conn) IsPooled() bool {
 
 // MarkCloseOnPut marks the connection for removal when it is returned to the pool.
 func (cn *Conn) MarkCloseOnPut(reason string) {
-	cn.closeOnPutReason.Store(reason)
+	cn.closeOnPutReason.Store(new(reason))
 }
 
 // CloseOnPutReason returns a non-empty reason when the connection should be
 // removed instead of pooled on Put.
 func (cn *Conn) CloseOnPutReason() string {
-	return cn.closeOnPutReason.Load()
+	if p := cn.closeOnPutReason.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 // IsPubSub returns true if the connection is used for PubSub.
