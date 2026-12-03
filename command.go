@@ -4454,7 +4454,7 @@ type XInfoStreamGroupPending struct {
 type XInfoStreamConsumer struct {
 	Name       string
 	SeenTime   time.Time
-	ActiveTime time.Time
+	ActiveTime time.Time // zero if the consumer was never active
 	PelCount   int64
 	Pending    []XInfoStreamConsumerPending
 }
@@ -4754,7 +4754,10 @@ func readXInfoStreamConsumers(rd *proto.Reader) ([]XInfoStreamConsumer, error) {
 				if err != nil {
 					return nil, err
 				}
-				c.ActiveTime = time.UnixMilli(active)
+				// -1 means the consumer was never active.
+				if active != -1 {
+					c.ActiveTime = time.UnixMilli(active)
+				}
 			case "pel-count":
 				c.PelCount, err = rd.ReadInt()
 			case "pending":
