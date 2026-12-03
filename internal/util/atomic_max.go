@@ -10,8 +10,7 @@ package util
 
 import (
 	"math"
-
-	"go.uber.org/atomic"
+	"sync/atomic"
 )
 
 // AtomicMax is a thread-safe max container
@@ -22,8 +21,8 @@ import (
 //   - wait-free CompareAndSwap mechanic
 type AtomicMax struct {
 
-	// value is current max
-	value atomic.Float64
+	// value is current max, stored as float64 bits so it can be swapped atomically
+	value atomic.Uint64
 	// whether [AtomicMax.Value] has been invoked
 	// with value equal or greater to threshold
 	hasValue atomic.Bool
@@ -33,7 +32,7 @@ type AtomicMax struct {
 //   - if threshold is not used, AtomicMax is initialization-free
 func NewAtomicMax() (atomicMax *AtomicMax) {
 	m := AtomicMax{}
-	m.value.Store((-math.MaxFloat64))
+	m.value.Store(math.Float64bits(-math.MaxFloat64))
 	return &m
 }
 
@@ -56,7 +55,7 @@ func (m *AtomicMax) Value(value float64) (isNewMax bool) {
 	}
 
 	// check against present value
-	var current = m.value.Load()
+	var current = math.Float64frombits(m.value.Load())
 	if isNewMax = value > current; !isNewMax {
 		return // not a new max return: isNewMax false
 	}
@@ -65,7 +64,7 @@ func (m *AtomicMax) Value(value float64) (isNewMax bool) {
 	for {
 
 		// try to write value to *max
-		if isNewMax = m.value.CompareAndSwap(current, value); isNewMax {
+		if isNewMax = m.value.CompareAndSwap(math.Float64bits(current), math.Float64bits(value)); isNewMax {
 			if !hasValue0 {
 				// may be rarely written multiple times
 				// still faster than CompareAndSwap
@@ -73,7 +72,7 @@ func (m *AtomicMax) Value(value float64) (isNewMax bool) {
 			}
 			return // new max written return: isNewMax true
 		}
-		if current = m.value.Load(); current >= value {
+		if current = math.Float64frombits(m.value.Load()); current >= value {
 			return // no longer a need to write return: isNewMax false
 		}
 	}
@@ -87,11 +86,11 @@ func (m *AtomicMax) Max() (value float64, hasValue bool) {
 	if hasValue = m.hasValue.Load(); !hasValue {
 		return
 	}
-	value = m.value.Load()
+	value = math.Float64frombits(m.value.Load())
 	return
 }
 
 // Max1 returns current maximum whether zero-value or set by Value
 //   - threshold is ignored
 //   - Thread-safe
-func (m *AtomicMax) Max1() (value float64) { return m.value.Load() }
+func (m *AtomicMax) Max1() (value float64) { return math.Float64frombits(m.value.Load()) }
