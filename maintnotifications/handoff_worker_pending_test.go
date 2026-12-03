@@ -191,3 +191,89 @@ func TestQueueHandoffClearsPendingOnQueueFullAndShutdown(t *testing.T) {
 		t.Fatal("pending map leaked entry after ErrShutdown")
 	}
 }
+
+// TestQueueHandoffDistinguishesHandoffSequences verifies that a new handoff
+// sequence arriving after a previous worker cleared handoff state (but before
+// it deleted its pending entry) is still enqueued rather than deduplicated,
+// and that the old worker's cleanup does not delete the newer sequence's entry.
+func TestQueueHandoffDistinguishesHandoffSequences(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MaxWorkers = 0
+	cfg.HandoffQueueSize = 4
+
+	ph := NewPoolHook(nil, "tcp", cfg, nil)
+	hwm := ph.workerManager
+
+	c1, c2 := net.Pipe()
+	t.Cleanup(func() {
+		_ = c1.Close()
+		_ = c2.Close()
+	})
+	cn := pool.NewConn(c1)
+	cn.GetStateMachine().Transition(pool.StateInitializing)
+	cn.GetStateMachine().Transition(pool.StateIdle)
+
+	// Simulate an older handoff (seqID=1) that already called ClearHandoffState()
+	// on cn but has not yet removed its pending map entry.
+	hwm.pending.Store(cn.GetID(), int64(1))
+
+	// A new MOVING notification (seqID=2) marks and claims the idle connection.
+	if err := cn.MarkForHandoff("127.0.0.1:6381", 2); err != nil {
+		t.Fatalf("MarkForHandoff(seq=2): %v", err)
+	}
+	claimed, ok := cn.ClaimIdleForHandoff()
+	if !ok {
+		t.Fatal("ClaimIdleForHandoff() = false, want true")
+	}
+	if err := hwm.queueHandoff(cn); err != nil {
+		t.Fatalf("queueHandoff(seq=2): %v", err)
+	}
+	cn.MarkHandoffQueued(claimed)
+
+	// The new sequence must have been enqueued into handoffQueue.
+	select {
+	case req := <-hwm.handoffQueue:
+		if req.SeqID != 2 || req.Endpoint != "127.0.0.1:6381" {
+			t.Fatalf("queued request = (seq=%d, endpoint=%q), want (2, 127.0.0.1:6381)", req.SeqID, req.Endpoint)
+		}
+	default:
+		t.Fatal("seq=2 handoff was dropped as duplicate of stale seq=1 pending entry")
+	}
+
+	// Duplicate enqueue of the same sequence (seq=2) must still be deduplicated.
+	if err := cn.MarkForHandoff("127.0.0.1:6381", 2); err != nil {
+		t.Fatalf("re-MarkForHandoff(seq=2): %v", err)
+	}
+	if err := hwm.queueHandoff(cn); err != nil {
+		t.Fatalf("duplicate queueHandoff(seq=2): %v", err)
+	}
+	if got := len(hwm.handoffQueue); got != 0 {
+		t.Fatalf("duplicate seq=2 enqueued %d extra request(s), want 0", got)
+	}
+
+	// Old worker's cleanup for seq=1 must not delete seq=2's pending entry.
+	hwm.pending.CompareAndDelete(cn.GetID(), int64(1))
+	if val, ok := hwm.pending.Load(cn.GetID()); !ok || val != int64(2) {
+		t.Fatalf("pending[%d] after stale seq=1 cleanup = (%v, %v), want (2, true)", cn.GetID(), val, ok)
+	}
+
+	// OnPut must also distinguish sequences: a newer seq=3 should be queued even
+	// while seq=2 is still recorded in pending.
+	cn.ClearHandoffState()
+	cn.GetStateMachine().Transition(pool.StateInUse)
+	if err := cn.MarkForHandoff("127.0.0.1:6382", 3); err != nil {
+		t.Fatalf("MarkForHandoff(seq=3): %v", err)
+	}
+	shouldPool, shouldRemove, err := ph.OnPut(context.Background(), cn)
+	if err != nil || !shouldPool || shouldRemove {
+		t.Fatalf("OnPut(seq=3) = (%v, %v, %v), want (true, false, nil)", shouldPool, shouldRemove, err)
+	}
+	select {
+	case req := <-hwm.handoffQueue:
+		if req.SeqID != 3 || req.Endpoint != "127.0.0.1:6382" {
+			t.Fatalf("OnPut queued request = (seq=%d, endpoint=%q), want (3, 127.0.0.1:6382)", req.SeqID, req.Endpoint)
+		}
+	default:
+		t.Fatal("OnPut skipped seq=3 because stale seq=2 was still in pending")
+	}
+}
