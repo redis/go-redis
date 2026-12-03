@@ -514,6 +514,7 @@ func (p *ConnPool) refreshStaleSpare(ctx context.Context, nowNs int64) {
 	removed := p.removeConn(oldest)
 	p.connsMu.Unlock()
 
+	oldest.GetStateMachine().Transition(StateClosed)
 	if hookManager := p.hookManager.Load(); hookManager != nil {
 		hookManager.ProcessOnRemove(ctx, oldest, errors.New(CloseReasonStale))
 	}
@@ -1852,6 +1853,7 @@ func (p *ConnPool) putConn(ctx context.Context, cn *Conn, freeTurn bool) {
 		}
 	} else {
 		shouldCloseConn = true
+		cn.GetStateMachine().Transition(StateClosed)
 		if hookManager != nil {
 			hookManager.ProcessOnRemove(ctx, cn, errConnEvictedIdle)
 		}
@@ -1894,6 +1896,10 @@ func (p *ConnPool) RemoveWithoutTurn(ctx context.Context, cn *Conn, reason error
 
 // removeConnInternal is the internal implementation of Remove that optionally frees a turn.
 func (p *ConnPool) removeConnInternal(ctx context.Context, cn *Conn, reason error, freeTurn bool) {
+	// Mark closed before OnRemove runs so hooks that guard on IsClosed (e.g.
+	// re-auth markers) cannot resurrect per-conn state after OnRemove clears it.
+	cn.GetStateMachine().Transition(StateClosed)
+
 	// Lock-free atomic read - no mutex overhead!
 	hookManager := p.hookManager.Load()
 
@@ -1932,6 +1938,8 @@ func (p *ConnPool) removeConnInternal(ctx context.Context, cn *Conn, reason erro
 //   - reason: why the connection is being closed (use CloseReason* constants)
 //   - fromState: unused; db.client.connection.count is read from Stats at collection time
 func (p *ConnPool) CloseConn(ctx context.Context, cn *Conn, reason string, fromState string) error {
+	cn.GetStateMachine().Transition(StateClosed)
+
 	if hookManager := p.hookManager.Load(); hookManager != nil {
 		hookManager.ProcessOnRemove(ctx, cn, errors.New(reason))
 	}
@@ -2162,6 +2170,9 @@ func (p *ConnPool) RetireConns(ctx context.Context, conns []*Conn, reason string
 	}
 	p.connsMu.Unlock()
 
+	for _, cn := range toClose {
+		cn.GetStateMachine().Transition(StateClosed)
+	}
 	if hookManager := p.hookManager.Load(); hookManager != nil {
 		for _, cn := range toClose {
 			hookManager.ProcessOnRemove(ctx, cn, errors.New(reason))
@@ -2205,6 +2216,9 @@ func (p *ConnPool) Filter(fn func(*Conn) bool) error {
 	}
 	p.connsMu.Unlock()
 
+	for _, cn := range toClose {
+		cn.GetStateMachine().Transition(StateClosed)
+	}
 	// Run OnRemove so hooks drop per-connection state (e.g. streaming
 	// credentials listeners) for the idle conns removed here.
 	if hookManager := p.hookManager.Load(); hookManager != nil {
@@ -2371,7 +2385,9 @@ func (p *ConnPool) Close() error {
 		idleSet[cn.GetID()] = struct{}{}
 	}
 	ctx := context.Background()
+	closedConns := make([]*Conn, 0, len(p.conns))
 	for _, cn := range p.conns {
+		closedConns = append(closedConns, cn)
 		// Check health before closing, since closeConn invalidates the
 		// underlying fd and would make connCheck (inside isHealthyConn)
 		// always fail with EBADF.
@@ -2402,6 +2418,12 @@ func (p *ConnPool) Close() error {
 	p.idleConns = nil
 	p.idleConnsLen.Store(0)
 	p.connsMu.Unlock()
+
+	if hookManager := p.hookManager.Load(); hookManager != nil {
+		for _, cn := range closedConns {
+			hookManager.ProcessOnRemove(ctx, cn, ErrClosed)
+		}
+	}
 
 	return firstErr
 }
