@@ -2039,7 +2039,15 @@ type ClusterClient struct {
 	autopipeliner       *AutoPipeliner // blocking face (ClusterClient.AutoPipeline)
 	asyncAutopipeliner  *AutoPipeliner // deferred face (ClusterClient.AsyncAutoPipeline)
 	autopipelinerClosed bool           // set by Close: refuse to resurrect a pipeliner on a closed client
-	onClose             *onCloseHooks
+	// builtAutopipeliners holds every instance built for this client whose drain
+	// has not yet been observed complete, including instances evicted from the
+	// cache slot while still draining. Guarded by autopipelinerMu.
+	builtAutopipeliners []*AutoPipeliner
+	// closeOnce serializes concurrent Close calls so a second caller cannot race
+	// ahead to nodes.Close() while the first is still draining autopipeliners.
+	closeOnce sync.Once
+	closeErr  error
+	onClose   *onCloseHooks
 }
 
 // NewClusterClient returns a Redis Cluster client as described in
@@ -2191,31 +2199,40 @@ func (c *ClusterClient) ReloadState(ctx context.Context) {
 // It is rare to Close a ClusterClient, as the ClusterClient is meant
 // to be long-lived and shared between many goroutines.
 func (c *ClusterClient) Close() error {
-	// Stop both cached autopipeliners (blocking and async faces) before
-	// closing nodes, so its background flusher goroutines don't outlive the
-	// client. AutoPipeliner.Close is idempotent and nil-safe here.
-	c.autopipelinerMu.Lock()
-	ap, async := c.autopipeliner, c.asyncAutopipeliner
-	c.autopipeliner, c.asyncAutopipeliner = nil, nil
-	c.autopipelinerClosed = true // getters refuse to resurrect on a closed client
-	c.autopipelinerMu.Unlock()
-	var firstErr error
-	for _, p := range []*AutoPipeliner{ap, async} {
-		if p != nil {
-			if err := p.Close(); err != nil && firstErr == nil {
+	c.closeOnce.Do(func() {
+		// Stop every autopipeliner built for this client (including any already
+		// evicted from the cache slot while still draining) and wait for each
+		// drain to finish before tearing down node pools.
+		c.autopipelinerMu.Lock()
+		aps := c.builtAutopipeliners
+		c.builtAutopipeliners = nil
+		c.autopipeliner, c.asyncAutopipeliner = nil, nil
+		c.autopipelinerClosed = true // getters refuse to resurrect on a closed client
+		c.autopipelinerMu.Unlock()
+		var firstErr error
+		for _, p := range aps {
+			if p == nil {
+				continue
+			}
+			// Close returns nil immediately if another caller already claimed the
+			// shutdown CAS; WaitClosed blocks until that winning drain finishes so
+			// nodes.Close() below never tears down node pools mid-flush.
+			_ = p.Close()
+			if err := p.WaitClosed(); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
-	}
-	// Stop metadata before closing the pools it uses.
-	c.cmdMeta.stopAndJoin()
-	if err := c.nodes.Close(); err != nil && firstErr == nil {
-		firstErr = err
-	}
-	if err := c.onClose.run(); err != nil && firstErr == nil {
-		firstErr = err
-	}
-	return firstErr
+		// Stop metadata before closing the pools it uses.
+		c.cmdMeta.stopAndJoin()
+		if err := c.nodes.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if err := c.onClose.run(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		c.closeErr = firstErr
+	})
+	return c.closeErr
 }
 
 func (c *ClusterClient) Process(ctx context.Context, cmd Cmder) error {
@@ -2813,7 +2830,7 @@ func (c *ClusterClient) AutoPipelineWithOptions(config *AutoPipelineOptions) (*A
 				return nil, err
 			}
 			c.installAutoPipelineSharding(ap)
-			return ap, nil
+			return c.trackAutopipelinerLocked(ap, nil)
 		})
 }
 
@@ -2925,8 +2942,26 @@ func (c *ClusterClient) AsyncAutoPipelineWithOptions(config *AutoPipelineOptions
 				return nil, err
 			}
 			c.installAutoPipelineSharding(ap)
-			return ap, nil
+			return c.trackAutopipelinerLocked(ap, nil)
 		})
+}
+
+// trackAutopipelinerLocked records a freshly built autopipeliner so Close can
+// wait for its drain even after it leaves the cache, and prunes already-drained
+// entries. autopipelinerMu MUST be held (the build funcs run under it).
+func (c *ClusterClient) trackAutopipelinerLocked(ap *AutoPipeliner, err error) (*AutoPipeliner, error) {
+	if err != nil {
+		return nil, err
+	}
+	kept := c.builtAutopipeliners[:0]
+	for _, p := range c.builtAutopipeliners {
+		if p != nil && !p.drained() {
+			kept = append(kept, p)
+		}
+	}
+	clear(c.builtAutopipeliners[len(kept):])
+	c.builtAutopipeliners = append(kept, ap)
+	return ap, nil
 }
 
 func (c *ClusterClient) Pipelined(ctx context.Context, fn func(Pipeliner) error) ([]Cmder, error) {
