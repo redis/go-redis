@@ -403,6 +403,13 @@ func cmdFirstKeyPosWithInfo(cmd Cmder, info *CommandInfo) int {
 		if strings.EqualFold(cmd.stringArg(1), "usage") {
 			return 2
 		}
+	case "json.debug":
+		// JSON.DEBUG MEMORY key [path]. JSONDebugMemory already sets this via
+		// SetFirstKeyPos; this fallback covers raw Do calls, which its doc
+		// suggests for JSONPath array replies.
+		if strings.EqualFold(cmd.stringArg(1), "memory") {
+			return 2
+		}
 	case "msetex":
 		// MSetEX's constructor already sets this via SetFirstKeyPos; this
 		// fallback only covers raw Do("msetex", ...) calls, which aren't
