@@ -1,6 +1,7 @@
 package redis_test
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -109,6 +110,28 @@ func TestMapStringStringCmdScanBadFieldsSameError(t *testing.T) {
 		}
 		if h.A != "1" {
 			t.Fatalf("got A=%q, want 1", h.A)
+		}
+	}
+}
+
+// The command name is case-insensitive on the wire, so a hand-built HMGET in
+// any case must skip the key when pairing fields with values.
+func TestSliceCmdScanHMGetAnyCase(t *testing.T) {
+	type hash struct {
+		A string `redis:"a"`
+		B string `redis:"b"`
+	}
+
+	for _, name := range []string{"hmget", "HMGET", "HMGet"} {
+		cmd := redis.NewSliceCmd(context.Background(), name, "key", "a", "b")
+		cmd.SetVal([]interface{}{"1", "2"})
+
+		var h hash
+		if err := cmd.Scan(&h); err != nil {
+			t.Fatalf("%s: got %v, want no error", name, err)
+		}
+		if h.A != "1" || h.B != "2" {
+			t.Fatalf("%s: got %+v, want {A:1 B:2}", name, h)
 		}
 	}
 }
