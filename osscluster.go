@@ -2457,6 +2457,7 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 		}
 
 		if shouldRetry(lastErr, cmd.readTimeout() == nil) && !cmd.NoRetry() {
+			c.reloadOnTransportError(lastErr)
 			// First retry the same node.
 			if attempt == 0 {
 				continue
@@ -2473,6 +2474,27 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 		return lastErr
 	}
 	return lastErr
+}
+
+// reloadOnTransportError schedules a topology reload after a network error
+// (timeout, EOF, reset). A failed-over primary behind a proxy or load balancer
+// can keep accepting connections without answering, so it never sends MOVED;
+// only a reload finds the new primary. Other errors (Redis, context, pool
+// timeout, hook errors) do not trigger a reload.
+func (c *ClusterClient) reloadOnTransportError(err error) {
+	if isTransportError(err) {
+		c.state.LazyReload()
+	}
+}
+
+// isTransportError reports whether err came from the connection itself:
+// EOF or a net.Error (timeout, reset, refused) not caused by the context.
+func isTransportError(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && !isContextError(err)
 }
 
 func (c *ClusterClient) OnNewNode(fn func(rdb *Client)) {
@@ -3432,6 +3454,7 @@ func (c *ClusterClient) processPipelineNode(
 				if !isContextError(err) {
 					node.MarkAsFailing()
 				}
+				c.reloadOnTransportError(err)
 				_ = c.mapCmdsByNodeInView(ctx, failedCmds, cmds, route)
 			}
 			setCmdsErr(cmds, err)
@@ -3493,6 +3516,7 @@ func (c *ClusterClient) processPipelineNodeConn(
 		if isBadConn(err, false, node.Client.getAddr()) {
 			node.MarkAsFailing()
 		}
+		c.reloadOnTransportError(err)
 		if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) {
 			_ = c.mapCmdsByNodeInView(ctx, failedCmds, cmds, route)
 		}
@@ -3508,6 +3532,7 @@ func (c *ClusterClient) processPipelineNodeConn(
 			if isBadConn(err, false, node.Client.getAddr()) {
 				node.MarkAsFailing()
 			}
+			c.reloadOnTransportError(err)
 			if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) {
 				_ = c.mapCmdsByNodeInView(ctx, failedCmds, cmds, route)
 			}
@@ -3619,6 +3644,7 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 		if c.opt.ReadOnly && isBadConn(err, false, node.Client.getAddr()) {
 			node.MarkAsFailing()
 		}
+		c.reloadOnTransportError(err)
 
 		if !isRedisError(err) {
 			if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) {
@@ -4072,6 +4098,7 @@ func (c *ClusterClient) processTxPipelineNode(
 	if outcome == nil {
 		outcome = &txOutcome{kind: txFatal, err: fmt.Errorf("redis: tx pipeline produced no outcome")}
 	}
+	c.reloadOnTransportError(outcome.err)
 	return outcome
 }
 
