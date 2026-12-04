@@ -986,13 +986,19 @@ func TestClusterDefaultReadonlyRoutingCompatibility(t *testing.T) {
 				{"keys", "*"},
 				{"dbsize"},
 				{"randomkey"},
+				// Keyless Search commands: read-only policies were
+				// replica-eligible in 9.23.0, write policies never were.
+				{"ft.search", "idx", "*"},
+				{"ft.aggregate", "idx", "*"},
+				{"ft.create", "idx", "schema", "t", "text"},
 			} {
 				cmd := NewCmd(ctx, args...)
 				d := c.commandRoutingDecision(ctx, cmd)
 				if d.policyErr != nil {
 					t.Fatalf("%v: %v", args, d.policyErr)
 				}
-				wantReadOnly := mode == "metadata" || cmd.Name() != "memory" && cmd.Name() != "object"
+				wantReadOnly := cmd.Name() != "ft.create" &&
+					(mode == "metadata" || cmd.Name() != "memory" && cmd.Name() != "object")
 				if d.readOnly != wantReadOnly {
 					t.Fatalf("%v: readonly=%v, want %v", args, d.readOnly, wantReadOnly)
 				}
@@ -1008,8 +1014,11 @@ func TestClusterDefaultReadonlyRoutingCompatibility(t *testing.T) {
 				} else {
 					node, err = c.cmdNodeWithShardPickerAndDecision(ctx, d.naturalSlot, c.opt.ShardPicker, &d)
 				}
+				// Keyed reads (get) use the replica in every mode; keyless reads only
+				// where the mode or a read-only default-request policy allows it.
 				want := master
-				if mode == "metadata" || cmd.Name() == "get" || mode == "disabled" && wantReadOnly {
+				if cmd.Name() == "get" || wantReadOnly && (mode != "default" ||
+					cmd.Name() == "ft.search" || cmd.Name() == "ft.aggregate") {
 					want = replica
 				}
 				if err != nil || node != want {

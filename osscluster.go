@@ -4931,9 +4931,11 @@ func (c *ClusterClient) cmdNodeWithShardPickerAndDecision(
 	// For keyless commands (slot == -1), use ShardPicker to select a shard
 	// This respects the user's configured ShardPicker policy
 	if slot == -1 {
-		// Direct keyless commands retain the default master's selection.
-		// Metadata policies explicitly opt in to replica eligibility.
-		includeReplicas := c.opt.ReadOnly && d.readOnly && d.policyFromMetadata
+		// Direct keyless commands go to masters. A policy opts in to replicas:
+		// a metadata policy, or a resolver policy that declares the command
+		// read-only with a default request, as in 9.23.0 (FT.SEARCH).
+		includeReplicas := c.opt.ReadOnly && d.readOnly &&
+			(d.policyFromMetadata || d.policy != nil && d.policy.Request == routing.ReqDefault)
 		node, err := state.pickNode(shardPicker, includeReplicas)
 		return node, c.noteTopologySelectionError(err)
 	}
