@@ -139,13 +139,14 @@ func (ph *PoolHook) OnGet(_ context.Context, conn *pool.Conn, _ bool) (accept bo
 // OnPut is called when a connection is returned to the pool
 func (ph *PoolHook) OnPut(ctx context.Context, conn *pool.Conn) (shouldPool bool, shouldRemove bool, err error) {
 	// first check if we should handoff for faster rejection
-	if !conn.ShouldHandoff() {
+	shouldHandoff, _, seqID := conn.GetHandoffInfo()
+	if !shouldHandoff {
 		// Default behavior (no handoff): pool the connection
 		return true, false, nil
 	}
 
-	// check pending handoff to not queue the same connection twice
-	if ph.workerManager.isHandoffPending(conn) {
+	// check pending handoff to not queue the same handoff sequence twice
+	if ph.workerManager.isHandoffSeqPending(conn.GetID(), seqID) {
 		// Default behavior (pending handoff): pool the connection
 		return true, false, nil
 	}
