@@ -54,7 +54,7 @@ func (c cmdable) BLPop(ctx context.Context, timeout time.Duration, keys ...strin
 func (c cmdable) BLMPop(ctx context.Context, timeout time.Duration, direction string, count int64, keys ...string) *KeyValuesCmd {
 	args := make([]interface{}, 3+len(keys), 6+len(keys))
 	args[0] = "blmpop"
-	args[1] = formatSec(ctx, timeout)
+	args[1] = timeout.Seconds()
 	args[2] = len(keys)
 	for i, key := range keys {
 		args[3+i] = key
