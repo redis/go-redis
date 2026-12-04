@@ -54,6 +54,22 @@ var _ = Describe("BitCountBite", func() {
 			Expect(cmd.Val()).To(Equal(e.Expected))
 		}
 	})
+
+	It("bit count with a lowercase unit", func() {
+		for _, unit := range []string{"bit", "Bit"} {
+			cmd := client.BitCount(ctx, key, &redis.BitCount{Start: 0, End: 9, Unit: unit})
+			Expect(cmd.Err()).NotTo(HaveOccurred())
+			Expect(cmd.Val()).To(Equal(int64(5)))
+		}
+		cmd := client.BitCount(ctx, key, &redis.BitCount{Start: 0, End: 1, Unit: "byte"})
+		Expect(cmd.Err()).NotTo(HaveOccurred())
+		Expect(cmd.Val()).To(Equal(int64(5)))
+	})
+
+	It("bit count with an invalid unit", func() {
+		cmd := client.BitCount(ctx, key, &redis.BitCount{Start: 0, End: 1, Unit: "word"})
+		Expect(cmd.Err()).To(MatchError("redis: invalid bitcount index"))
+	})
 })
 
 var _ = Describe("BitCountByte", func() {
