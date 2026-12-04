@@ -110,8 +110,10 @@ func failureEffects() []failureEffect {
 			// the member's proxy container.
 			name: "connection_dropped/network_failure",
 			inject: func(t *testing.T) func() {
-				id := triggerNetworkFailure(t, 0, 10*time.Second)
-				return func() { waitForActionDone(t, id, 60*time.Second) }
+				// 30s covers the blocking workload's in-flight wait and the
+				// failFast call that follows it; a 10s outage could lift between.
+				id := triggerNetworkFailure(t, 0, 30*time.Second)
+				return func() { waitForActionDone(t, id, 90*time.Second) }
 			},
 		},
 		{
@@ -133,8 +135,10 @@ func failureEffects() []failureEffect {
 			name:     "connection_timeout/network_failure",
 			realOnly: "the mock stops a container, which refuses; it has no blackhole",
 			inject: func(t *testing.T) func() {
-				id := triggerNetworkFailure(t, 0, 10*time.Second)
-				return func() { waitForActionDone(t, id, 60*time.Second) }
+				// 30s covers the blocking workload's in-flight wait and the
+				// failFast call that follows it; a 10s outage could lift between.
+				id := triggerNetworkFailure(t, 0, 30*time.Second)
+				return func() { waitForActionDone(t, id, 90*time.Second) }
 			},
 			wantErr: isTimeout,
 		},
@@ -426,17 +430,36 @@ func runBlockingWorkload(t *testing.T, e failureEffect, c *redis.Client, fault, 
 
 	// In flight: the fault lands while a BLPOP is blocked server-side. It
 	// must come back with an error on the client's timeouts, not hang.
-	inflight := make(chan error, 1)
+	// The 5s command timeout stays: a timeout-class fault surfaces as an
+	// error well inside the wait below. fault() is asynchronous, though: it
+	// returns only once the client itself can see the fault, which can take
+	// up to 20s, so the BLPOP may hit its own server-side timeout and return
+	// redis.Nil before the fault becomes visible. That Nil is the command
+	// timing out, not a client failure; only one that arrives after fault()
+	// returned is unexpected. A Nil before it is logged and left to the
+	// failFast assertion below, which checks the client, not this command.
+	type inflightResult struct {
+		err error
+		at  time.Time
+	}
+	inflight := make(chan inflightResult, 1)
 	go func() {
 		_, err := c.BLPop(ctx, 5*time.Second, key).Result()
-		inflight <- err
+		inflight <- inflightResult{err: err, at: time.Now()}
 	}()
 	time.Sleep(300 * time.Millisecond)
 	fault()
+	faultVisible := time.Now()
 	select {
-	case err := <-inflight:
-		if err == nil {
-			t.Fatal("in-flight BLPOP succeeded while member 0 is down")
+	case res := <-inflight:
+		switch {
+		case res.err == nil:
+			t.Fatalf("in-flight BLPOP was not broken by the fault: %v", res.err)
+		case errors.Is(res.err, redis.Nil) && !res.at.Before(faultVisible):
+			t.Fatalf("in-flight BLPOP timed out (redis.Nil) after the fault was visible: %v", res.err)
+		case errors.Is(res.err, redis.Nil):
+			t.Logf("in-flight BLPOP timed out (redis.Nil) %.1fs before the fault became visible; the failFast assertion below covers the client: %v",
+				faultVisible.Sub(res.at).Seconds(), res.err)
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("in-flight BLPOP hung through the fault")
@@ -518,20 +541,26 @@ func runMixedWorkload(t *testing.T, e failureEffect, c *redis.Client, fault, rec
 			time.Sleep(20 * time.Millisecond)
 		}
 	}()
+	// Stop the load on every exit path: a Fatal below must not leave the loop
+	// issuing commands against a closed client for the rest of the suite.
+	stopLoad := func() {
+		stop.Store(true)
+		done := make(chan struct{})
+		go func() { load.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Errorf("background mixed load never stopped: a command is stuck")
+		}
+	}
+	t.Cleanup(stopLoad)
 
 	fault()
 	failFast(t, "mixed step during fault", e, step)
 	recovered()
 	requireRecovered(t, "mixed workload", step)
 
-	stop.Store(true)
-	done := make(chan struct{})
-	go func() { load.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(30 * time.Second):
-		t.Fatal("background mixed load never stopped: a command is stuck")
-	}
+	stopLoad()
 	if failures.Load() == 0 {
 		t.Fatalf("background load saw no failures across %d iterations: the fault never reached it", loops.Load())
 	}
@@ -549,6 +578,8 @@ func TestMultiDBBlockingAcrossFailover(t *testing.T) {
 	side := sideClient(t)
 	_ = side.Del(ctx, key).Err()
 
+	// The 5s command timeout keeps its read deadline (about 15s) below the
+	// wait below, so the connection error surfaces inside it.
 	inflight := make(chan error, 1)
 	go func() {
 		_, err := mdb.BLPop(ctx, 5*time.Second, key).Result()
@@ -559,6 +590,9 @@ func TestMultiDBBlockingAcrossFailover(t *testing.T) {
 
 	select {
 	case err := <-inflight:
+		// MultiDB can complete a blocking command on the new active member
+		// after the failover, so redis.Nil is a real reply rather than proof
+		// either way; only an immediate success contradicts the outage.
 		if err == nil {
 			t.Fatal("in-flight BLPOP succeeded while the active member is down")
 		}

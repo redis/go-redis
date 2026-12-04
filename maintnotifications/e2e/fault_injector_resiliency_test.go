@@ -141,6 +141,53 @@ func TestResiliencyNetworkLatencyRequest(t *testing.T) {
 		p["delay_ms"] != float64(3000) || p["duration"] != float64(45) {
 		t.Errorf("request = %+v", got)
 	}
+
+	// A positive sub-second duration is rounded up: truncating it to 0 would
+	// make the latency permanent.
+	if _, err := c.TriggerBDBNetworkLatency(ctx, 7, 0, 3*time.Second, 500*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(f.last(t).Body), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Parameters["duration"] != float64(1) {
+		t.Errorf("sub-second duration must round up to 1, parameters = %v", got.Parameters)
+	}
+
+	// The same goes for a positive delay below the wire's millisecond
+	// resolution: 0 ms would send no latency at all.
+	if _, err := c.TriggerBDBNetworkLatency(ctx, 7, 0, 500*time.Microsecond, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(f.last(t).Body), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Parameters["delay_ms"] != float64(1) {
+		t.Errorf("sub-millisecond delay must round up to 1, parameters = %v", got.Parameters)
+	}
+}
+
+func TestWholeUnits(t *testing.T) {
+	for _, tc := range []struct {
+		d    time.Duration
+		unit time.Duration
+		want int
+	}{
+		{0, time.Millisecond, 0},
+		{-time.Millisecond, time.Millisecond, 0},
+		{time.Nanosecond, time.Millisecond, 1},
+		{500 * time.Microsecond, time.Millisecond, 1},
+		{time.Millisecond, time.Millisecond, 1},
+		{1500 * time.Microsecond, time.Millisecond, 2},
+		{3 * time.Second, time.Millisecond, 3000},
+		{500 * time.Millisecond, time.Second, 1},
+		// Whole values callers pass today stay exactly as they are.
+		{30 * time.Second, time.Second, 30},
+	} {
+		if got := wholeUnits(tc.d, tc.unit); got != tc.want {
+			t.Errorf("wholeUnits(%v, %v) = %d, want %d", tc.d, tc.unit, got, tc.want)
+		}
+	}
 }
 
 func TestResiliencyStandaloneTopologyRoutes(t *testing.T) {
