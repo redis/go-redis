@@ -1474,11 +1474,21 @@ func (cmd *SliceCmd) Scan(dst interface{}) error {
 	}
 
 	// Pass the list of keys and values.
-	// Skip the first two args for: HMGET key
 	var args []interface{}
-	if cmd.Name() == "hmget" {
+	switch cmd.Name() {
+	case "hmget":
+		// Skip the first two args for: HMGET key
 		args = cmd.args[2:]
-	} else {
+	case "hgetdel", "hgetex":
+		// HGETDEL key FIELDS numfields field ...
+		// HGETEX key [EX seconds | ... | PERSIST] FIELDS numfields field ...
+		for i := 2; i < len(cmd.args); i++ {
+			if cmd.args[i] == "FIELDS" {
+				args = cmd.args[i+2:]
+				break
+			}
+		}
+	default:
 		// Otherwise, it's: MGET field field ...
 		args = cmd.args[1:]
 	}
