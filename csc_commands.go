@@ -57,6 +57,9 @@ type cscCommandMeta struct {
 	bits    cscCmdBits
 	extract cscKeyExtract
 	guard   cscInvocationGuard
+	// write mirrors the COMMAND write flag. It drives the write barrier, not
+	// eligibility, so it is not part of the eligibility fingerprint.
+	write bool
 
 	firstKey  int16
 	lastKey   int16
@@ -208,6 +211,8 @@ func cscDeriveMeta(info *CommandInfo) cscCommandMeta {
 			moduleCmd = true
 		case "movablekeys":
 			movableKeys = true
+		case "write":
+			meta.write = true
 		}
 	}
 	for _, t := range info.Tips {
@@ -459,20 +464,23 @@ var cacheKeyScratchPool = sync.Pool{
 // suffix after the namespace is still exactly the wire encoding, which the
 // refresher relies on when it slices the namespace off to re-issue the command.
 func buildCacheKeyNS(cmd Cmder, namespace ...string) (string, bool) {
-	args := cmd.Args()
-	if len(args) == 0 || !commandArgsRepeatable(cmd) {
+	s, ok := renderCacheKeyNS(cmd, namespace...)
+	if !ok {
 		return "", false
 	}
+	key := s.buf.String()
+	s.put()
+	return key, true
+}
+
+// renderCacheKeyNS encodes the cache key of cmd into a pooled scratch buffer
+// (s.buf). The caller must call s.put when done with the bytes.
+func renderCacheKeyNS(cmd Cmder, namespace ...string) (*cacheKeyScratch, bool) {
+	args := cmd.Args()
+	if len(args) == 0 || !commandArgsRepeatable(cmd) {
+		return nil, false
+	}
 	s := cacheKeyScratchPool.Get().(*cacheKeyScratch)
-	defer func() {
-		// Drop an oversized buffer instead of pooling it, so one huge command
-		// does not pin that capacity for the process lifetime.
-		if s.buf.Cap() > cacheKeyScratchMaxCap {
-			return
-		}
-		s.buf.Reset()
-		cacheKeyScratchPool.Put(s)
-	}()
 	s.buf.Reset()
 	for _, part := range namespace {
 		s.buf.WriteString(part)
@@ -483,9 +491,20 @@ func buildCacheKeyNS(cmd Cmder, namespace ...string) (string, bool) {
 		s.wr = proto.NewWriter(&s.buf)
 	}
 	if err := s.wr.WriteArgs(args); err != nil {
-		return "", false
+		s.put()
+		return nil, false
 	}
-	return s.buf.String(), true
+	return s, true
+}
+
+// put returns the scratch to its pool. An oversized buffer is dropped instead,
+// so one huge command does not pin that capacity for the process lifetime.
+func (s *cacheKeyScratch) put() {
+	if s.buf.Cap() > cacheKeyScratchMaxCap {
+		return
+	}
+	s.buf.Reset()
+	cacheKeyScratchPool.Put(s)
 }
 
 // cacheKeyScratchMaxCap bounds the buffer capacity kept in the pool.
