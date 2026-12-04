@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -479,6 +480,152 @@ func comprareOptions(t *testing.T, actual, expected *Options) {
 	}
 	if actual.MaxConcurrentDials != expected.MaxConcurrentDials {
 		t.Errorf("MaxConcurrentDials: got %v, expected %v", actual.MaxConcurrentDials, expected.MaxConcurrentDials)
+	}
+}
+
+var parseURLFuncs = map[string]func(string) error{
+	"ParseURL":         func(u string) error { _, err := ParseURL(u); return err },
+	"ParseClusterURL":  func(u string) error { _, err := ParseClusterURL(u); return err },
+	"ParseFailoverURL": func(u string) error { _, err := ParseFailoverURL(u); return err },
+}
+
+// Every query option name the three parsers read. A new option that quotes its
+// value in an error without hiding it is caught by
+// TestParseURLQueryOptionErrorsHidePassword.
+var parseURLQueryOptions = []string{
+	"addr",
+	"auth_empty_password",
+	"client_name",
+	"conn_max_idle_time",
+	"conn_max_lifetime",
+	"conn_max_lifetime_jitter",
+	"conn_max_lifetime_reap_interval",
+	"context_timeout_enabled",
+	"db",
+	"dial_timeout",
+	"dialer_retries",
+	"dialer_retry_timeout",
+	"disable_identity",
+	"disableIdentity",
+	"failing_timeout_seconds",
+	"identity_suffix",
+	"identitySuffix",
+	"idle_timeout",
+	"master_name",
+	"max_active_conns",
+	"max_concurrent_dials",
+	"max_conn_age",
+	"max_idle_conns",
+	"max_redirects",
+	"max_retries",
+	"max_retry_backoff",
+	"min_idle_conns",
+	"min_retry_backoff",
+	"password",
+	"pipeline_min_idle_conns",
+	"pipeline_pool_size",
+	"pipeline_read_buffer_size",
+	"pipeline_write_buffer_size",
+	"pool_fifo",
+	"pool_size",
+	"pool_timeout",
+	"protocol",
+	"read_buffer_size",
+	"read_only",
+	"read_timeout",
+	"replica_only",
+	"route_by_latency",
+	"route_by_latency_tolerance",
+	"route_randomly",
+	"sentinel_auth_empty_password",
+	"skip_verify",
+	"tls_verify_node_host",
+	"unstable_resp3",
+	"use_disconnected_replicas",
+	"username",
+	"write_buffer_size",
+	"write_timeout",
+}
+
+func TestParseURLErrorRedactsPassword(t *testing.T) {
+	urls := []string{
+		"redis://user:s3cr3t@localhost:6379x/0",
+		"rediss://:s3cr3t@[::1/0",
+		"redis://user:s3cr3t%zz@localhost/0",
+		"redis://user:s3/cr@t@localhost:bad/0",
+		"redis://user:s3#cr@localhost:bad/0",
+		"redis://user:%s3@localhost/0",
+		"redis://sentinel:pass@localhost:bad?password=s3cr3t",
+		"redis://sentinel:pass@localhost:bad?password=app@s3cr3t",
+		"redis://user:/s3cr3t@localhost/0",
+		"redis://user:/s3cr3t@localhost",
+		"redis://user:?s3cr3t@localhost/0",
+		"redis://user:6379?s3=cr3t@localhost/0",
+		"redis:/%zz?password=s3cr3t://foo",
+		"redis://localhost?password=s3&cr3t",
+		"redis://user:6379?max_retries=s3cr3t@localhost/0",
+		"redis://user:6379?max_retries=s3&x=cr3t@localhost/0",
+		"redis://user:?read_timeout=s3cr3t@localhost/0",
+		"redis://user:?pool_fifo=s3cr3t@localhost/0",
+		"redis://user:?db=s3cr3t@localhost/0",
+		"redis://user:?addr=s3cr3t@localhost/0",
+		"redis://localhost?password=s3&db=cr3t",
+		"redis://localhost?password=s3&max_retries=cr3t",
+		"redis://localhost?password=s3&read_timeout=cr3t",
+		"redis://localhost?password=s3&pool_fifo=cr3t",
+		"redis://localhost?password=s3&addr=cr3t",
+		"redis://user:/s3cr3t?x@localhost/0",
+		"redis://user:s3@dummy:cr3t#x@localhost/0",
+		"redis://localhost?%70assword=s3&cr3t",
+		"redis://localhost?password=s3&dialer_retry_timeout=cr3t",
+		"redis://localhost:6379?password=s3#%zzcr3t&db=x",
+	}
+	for name, parse := range parseURLFuncs {
+		for _, u := range urls {
+			err := parse(u)
+			if err == nil && name == "ParseClusterURL" {
+				continue // ParseClusterURL ignores the path
+			}
+			if err == nil {
+				t.Fatalf("%s(%q): expected an error", name, u)
+			}
+			if msg := err.Error(); strings.Contains(msg, "s3") || strings.Contains(msg, "cr3t") {
+				t.Errorf("%s(%q): error leaks the password: %s", name, u, msg)
+			}
+		}
+	}
+}
+
+// An unescaped '&' in a query password turns the rest of it into a key, and a
+// known option then gets a password fragment as its value. No error may quote
+// it, whichever option it lands on.
+func TestParseURLQueryOptionErrorsHidePassword(t *testing.T) {
+	for _, option := range parseURLQueryOptions {
+		// Both schemes, since skip_verify and tls_verify_node_host are only
+		// read when TLS is on.
+		for _, scheme := range []string{"redis", "rediss"} {
+			rawURL := scheme + "://localhost:6379?password=s3&" + option + "=cr3t"
+			for name, parse := range parseURLFuncs {
+				err := parse(rawURL)
+				if err == nil {
+					continue // the value is valid for this option
+				}
+				if msg := err.Error(); strings.Contains(msg, "cr3t") {
+					t.Errorf("%s(%q): error leaks the password: %s", name, rawURL, msg)
+				}
+			}
+		}
+	}
+}
+
+func TestParseURLHiddenValueKeepsNumError(t *testing.T) {
+	_, err := ParseURL("redis://localhost?db=oops&client_name=a@b")
+	var numErr *strconv.NumError
+	if !errors.As(err, &numErr) || !errors.Is(err, strconv.ErrSyntax) {
+		t.Fatalf("expected a *strconv.NumError, got %v", err)
+	}
+	if strings.Contains(err.Error(), "a@b") {
+		t.Fatalf("error quotes the query: %v", err)
 	}
 }
 

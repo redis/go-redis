@@ -3954,7 +3954,7 @@ var _ = Describe("Command Tips tests", func() {
 			}, {
 				test: "InvalidQueryAddr",
 				url:  "rediss://foo:bar@localhost:123?addr=rediss://foo:barr@localhost:1234",
-				err:  errors.New(`redis: unable to parse addr param: rediss://foo:barr@localhost:1234`),
+				err:  errors.New(`redis: unable to parse addr param: (not shown: the URL may contain a password)`),
 			}, {
 				test: "InvalidInt",
 				url:  "redis://localhost?pool_size=five",

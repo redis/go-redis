@@ -524,7 +524,7 @@ func (opt *FailoverOptions) clusterOptions() *ClusterOptions {
 //		ReadTimeout: 6 * time.Second,
 //	}
 func ParseFailoverURL(redisURL string) (*FailoverOptions, error) {
-	u, err := url.Parse(redisURL)
+	u, err := parseURL(redisURL)
 	if err != nil {
 		return nil, err
 	}
@@ -548,6 +548,7 @@ func setupFailoverConn(u *url.URL) (*FailoverOptions, error) {
 		return nil, fmt.Errorf("redis: invalid URL scheme: %s", u.Scheme)
 	}
 
+	hide := urlMayHoldPassword(u)
 	f := strings.FieldsFunc(u.Path, func(r rune) bool {
 		return r == '/'
 	})
@@ -557,22 +558,23 @@ func setupFailoverConn(u *url.URL) (*FailoverOptions, error) {
 	case 1:
 		var err error
 		if o.DB, err = strconv.Atoi(f[0]); err != nil {
-			return nil, fmt.Errorf("redis: invalid database number: %q", f[0])
+			return nil, fmt.Errorf("redis: invalid database number: %s", urlValue(hide, strconv.Quote(f[0])))
 		}
 		// A negative index parses fine but makes every connection fail on
 		// SELECT, so reject it when the URL is read.
 		if o.DB < 0 {
-			return nil, fmt.Errorf("redis: invalid database number: %q", f[0])
+			return nil, fmt.Errorf("redis: invalid database number: %s", urlValue(hide, strconv.Quote(f[0])))
 		}
 	default:
-		return nil, fmt.Errorf("redis: invalid URL path: %s", u.Path)
+		return nil, fmt.Errorf("redis: invalid URL path: %s", urlValue(hide, u.Path))
 	}
 
 	return setupFailoverConnParams(u, o)
 }
 
 func setupFailoverConnParams(u *url.URL, o *FailoverOptions) (*FailoverOptions, error) {
-	q := queryOptions{q: u.Query()}
+	hide := urlMayHoldPassword(u)
+	q := queryOptions{q: u.Query(), hide: hide}
 
 	o.MasterName = q.string("master_name")
 	o.ClientName = q.string("client_name")
@@ -637,10 +639,10 @@ func setupFailoverConnParams(u *url.URL, o *FailoverOptions) (*FailoverOptions, 
 	if tmp := q.string("db"); tmp != "" {
 		db, err := strconv.Atoi(tmp)
 		if err != nil {
-			return nil, fmt.Errorf("redis: invalid database number: %w", err)
+			return nil, fmt.Errorf("redis: invalid database number: %w", urlValueError(hide, err))
 		}
 		if db < 0 {
-			return nil, fmt.Errorf("redis: invalid database number: %q", tmp)
+			return nil, fmt.Errorf("redis: invalid database number: %s", urlValue(hide, strconv.Quote(tmp)))
 		}
 		o.DB = db
 	}
@@ -649,7 +651,7 @@ func setupFailoverConnParams(u *url.URL, o *FailoverOptions) (*FailoverOptions, 
 	for _, addr := range addrs {
 		h, p, err := net.SplitHostPort(addr)
 		if err != nil || h == "" || p == "" {
-			return nil, fmt.Errorf("redis: unable to parse addr param: %s", addr)
+			return nil, fmt.Errorf("redis: unable to parse addr param: %s", urlValue(hide, addr))
 		}
 
 		o.SentinelAddrs = append(o.SentinelAddrs, net.JoinHostPort(h, p))
@@ -664,7 +666,7 @@ func setupFailoverConnParams(u *url.URL, o *FailoverOptions) (*FailoverOptions, 
 
 	// any parameters left?
 	if r := q.remaining(); len(r) > 0 {
-		return nil, fmt.Errorf("redis: unexpected option: %s", strings.Join(r, ", "))
+		return nil, fmt.Errorf("redis: unexpected option: %s", urlValue(hide, strings.Join(r, ", ")))
 	}
 
 	return o, nil
