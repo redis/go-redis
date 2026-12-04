@@ -148,3 +148,35 @@ func TestHGetDelSliceKeepsMissingFields(t *testing.T) {
 		})
 	}
 }
+
+func TestHGetDelHGetEXSliceScan(t *testing.T) {
+	type data struct {
+		F1    string `redis:"f1"`
+		Empty string `redis:"empty"`
+		N     int    `redis:"n"`
+	}
+	ctx := context.Background()
+	var captured Cmder
+	c := captureCmdable(&captured)
+	opt := &HGetEXOptions{ExpirationType: HGetEXExpirationEX, ExpirationVal: 60}
+
+	cmds := map[string]*SliceCmd{
+		"HGetDelSlice":            c.HGetDelSlice(ctx, "key", "f1", "empty", "n", "missing"),
+		"HGetEXWithArgsSlice nil": c.HGetEXWithArgsSlice(ctx, "key", nil, "f1", "empty", "n", "missing"),
+		"HGetEXWithArgsSlice EX":  c.HGetEXWithArgsSlice(ctx, "key", opt, "f1", "empty", "n", "missing"),
+		"HGetEXWithArgsSlice PERSIST": c.HGetEXWithArgsSlice(ctx, "key",
+			&HGetEXOptions{ExpirationType: HGetEXExpirationPERSIST}, "f1", "empty", "n", "missing"),
+	}
+	for name, cmd := range cmds {
+		t.Run(name, func(t *testing.T) {
+			cmd.SetVal([]interface{}{"v1", "", "42", nil})
+			var d data
+			if err := cmd.Scan(&d); err != nil {
+				t.Fatal(err)
+			}
+			if want := (data{F1: "v1", N: 42}); d != want {
+				t.Errorf("got %+v, want %+v", d, want)
+			}
+		})
+	}
+}
