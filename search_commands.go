@@ -952,7 +952,7 @@ func FTAggregateQuery(query string, options *FTAggregateOptions) (AggregateQuery
 					}
 				}
 			}
-			if options.SortBy != nil {
+			if len(options.SortBy) > 0 {
 				queryArgs = append(queryArgs, "SORTBY")
 				sortByOptions := []interface{}{}
 				for _, sortBy := range options.SortBy {
@@ -1315,7 +1315,7 @@ func (c cmdable) FTAggregateWithArgs(ctx context.Context, index string, query st
 					}
 				}
 			}
-			if options.SortBy != nil {
+			if len(options.SortBy) > 0 {
 				args = append(args, "SORTBY")
 				sortByOptions := []interface{}{}
 				for _, sortBy := range options.SortBy {
@@ -3577,7 +3577,7 @@ func FTSearchQuery(query string, options *FTSearchOptions) (SearchQuery, error) 
 		if options.Payload != "" {
 			queryArgs = append(queryArgs, "PAYLOAD", options.Payload)
 		}
-		if options.SortBy != nil {
+		if len(options.SortBy) > 0 {
 			queryArgs = append(queryArgs, "SORTBY")
 			for _, sortBy := range options.SortBy {
 				queryArgs = append(queryArgs, sortBy.FieldName)
@@ -3692,7 +3692,7 @@ func (c cmdable) FTSearchWithArgs(ctx context.Context, index string, query strin
 		if options.Payload != "" {
 			args = append(args, "PAYLOAD", options.Payload)
 		}
-		if options.SortBy != nil {
+		if len(options.SortBy) > 0 {
 			args = append(args, "SORTBY")
 			for _, sortBy := range options.SortBy {
 				args = append(args, sortBy.FieldName)
