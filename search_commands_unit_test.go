@@ -929,6 +929,38 @@ func TestFTSearchAndAggregateEmptyParams(t *testing.T) {
 	}
 }
 
+// An empty, non-nil SortBy slice must not emit a bare "SORTBY" keyword, which
+// the server rejects. FT.HYBRID already guards on len(options.SortBy).
+func TestFTSearchAndAggregateEmptySortBy(t *testing.T) {
+	want := []interface{}{"*", "DIALECT", 2}
+
+	searchOptions := &FTSearchOptions{SortBy: []FTSearchSortBy{}}
+	search, err := FTSearchQuery("*", searchOptions)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !reflect.DeepEqual([]interface{}(search), want) {
+		t.Errorf("FTSearchQuery args mismatch\n got: %#v\nwant: %#v", search, want)
+	}
+	searchCmd := captureCmdable(new(Cmder)).FTSearchWithArgs(context.Background(), "idx", "*", searchOptions)
+	if want := append([]interface{}{"FT.SEARCH", "idx"}, want...); !reflect.DeepEqual(searchCmd.Args(), want) {
+		t.Errorf("FTSearchWithArgs args mismatch\n got: %#v\nwant: %#v", searchCmd.Args(), want)
+	}
+
+	aggregateOptions := &FTAggregateOptions{SortBy: []FTAggregateSortBy{}}
+	aggregate, err := FTAggregateQuery("*", aggregateOptions)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !reflect.DeepEqual([]interface{}(aggregate), want) {
+		t.Errorf("FTAggregateQuery args mismatch\n got: %#v\nwant: %#v", aggregate, want)
+	}
+	aggregateCmd := captureCmdable(new(Cmder)).FTAggregateWithArgs(context.Background(), "idx", "*", aggregateOptions)
+	if want := append([]interface{}{"FT.AGGREGATE", "idx"}, want...); !reflect.DeepEqual(aggregateCmd.Args(), want) {
+		t.Errorf("FTAggregateWithArgs args mismatch\n got: %#v\nwant: %#v", aggregateCmd.Args(), want)
+	}
+}
+
 func TestFTHybridWithArgsOffsetWithoutLimitUsesDefaultPageSize(t *testing.T) {
 	m := &mockCmdable{}
 	c := m.asCmdable()
