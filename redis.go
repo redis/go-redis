@@ -4008,7 +4008,10 @@ func (c *baseClient) processPushNotifications(ctx context.Context, cn *pool.Conn
 	// 4. Push notifications will be processed by the next WithReader call
 	// used it is set on getConn, so we should use another timer (lastPutAt?)
 	lastHealthCheckNs := cn.LastPutAtNs()
-	if lastHealthCheckNs > 0 {
+	// The shortcut only saves the socket peek. Bytes already in the reader are
+	// free to check and are not covered by the health check: a reply and its
+	// trailing push can arrive in one socket read.
+	if lastHealthCheckNs > 0 && !cn.HasBufferedData() {
 		// Use pool's cached time to avoid expensive time.Now() syscall
 		nowNs := pool.GetCachedTimeNs()
 		if nowNs-lastHealthCheckNs < int64(5*time.Second) {
