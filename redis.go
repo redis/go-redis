@@ -1723,7 +1723,9 @@ func (c *baseClient) drainAndRelease(p pool.Pooler, cn *pool.Conn, replies int, 
 		p.Remove(ctx, cn, cause)
 		return
 	}
-	c.releaseConnToPool(ctx, p, cn, nil)
+	// pushCtx, not ctx: a push buffered behind the discarded reply is handled
+	// on release and must stay within the same drain budget.
+	c.releaseConnToPool(pushCtx, p, cn, nil)
 }
 
 // drainSessionCommands are commands whose effect on the connection session
@@ -1758,13 +1760,14 @@ var drainSessionCommands = map[string]struct{}{
 // drainSessionClientSubcommands are the CLIENT subcommands that change the
 // calling connection's session.
 var drainSessionClientSubcommands = map[string]struct{}{
-	"setname":  {},
-	"setinfo":  {},
-	"tracking": {},
-	"caching":  {},
-	"reply":    {},
-	"no-evict": {},
-	"no-touch": {},
+	"setname":             {},
+	"setinfo":             {},
+	"maint_notifications": {},
+	"tracking":            {},
+	"caching":             {},
+	"reply":               {},
+	"no-evict":            {},
+	"no-touch":            {},
 }
 
 // changesConnSession reports whether cmd changes the state of the connection
