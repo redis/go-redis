@@ -541,3 +541,54 @@ func TestSubMillisecondDurationArgs(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamOptionalModeArgs(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name string
+		call func(c cmdable) Cmder
+		want []interface{}
+	}{
+		{
+			name: "xackdel_empty_mode_omitted",
+			call: func(c cmdable) Cmder { return c.XAckDel(ctx, "stream", "group", "", "1-0", "2-0") },
+			want: []interface{}{"xackdel", "stream", "group", "ids", 2, "1-0", "2-0"},
+		},
+		{
+			name: "xackdel_with_mode",
+			call: func(c cmdable) Cmder { return c.XAckDel(ctx, "stream", "group", "KEEPREF", "1-0") },
+			want: []interface{}{"xackdel", "stream", "group", "KEEPREF", "ids", 1, "1-0"},
+		},
+		{
+			name: "xdelex_empty_mode_omitted",
+			call: func(c cmdable) Cmder { return c.XDelEx(ctx, "stream", "", "1-0", "2-0") },
+			want: []interface{}{"xdelex", "stream", "ids", 2, "1-0", "2-0"},
+		},
+		{
+			name: "xdelex_with_mode",
+			call: func(c cmdable) Cmder { return c.XDelEx(ctx, "stream", "DELREF", "1-0") },
+			want: []interface{}{"xdelex", "stream", "DELREF", "ids", 1, "1-0"},
+		},
+		{
+			name: "xtrim_maxlen_mode_empty_omitted",
+			call: func(c cmdable) Cmder { return c.XTrimMaxLenMode(ctx, "stream", 100, "") },
+			want: []interface{}{"xtrim", "stream", "maxlen", "=", int64(100)},
+		},
+		{
+			name: "xtrim_minid_approx_mode_empty_omitted",
+			call: func(c cmdable) Cmder { return c.XTrimMinIDApproxMode(ctx, "stream", "4-0", 10, "") },
+			want: []interface{}{"xtrim", "stream", "minid", "~", "4-0", "limit", int64(10)},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var captured Cmder
+			cmd := tt.call(captureCmdable(&captured))
+			if !reflect.DeepEqual(cmd.Args(), tt.want) {
+				t.Errorf("args mismatch\n got: %#v\nwant: %#v", cmd.Args(), tt.want)
+			}
+		})
+	}
+}
