@@ -1,6 +1,7 @@
 package streaming
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -236,5 +237,131 @@ func TestReAuthRespectsClosed(t *testing.T) {
 	// Verify state is still CLOSED
 	if state := cn.GetStateMachine().GetState(); state != pool.StateClosed {
 		t.Errorf("Expected state to remain CLOSED, got %s", state)
+	}
+}
+
+// TestReAuthOnPutClearsScheduledOnClosedConn verifies that if a connection
+// closes before the re-auth worker starts running (for example while waiting
+// for a worker semaphore slot), the worker still clears scheduledReAuth so
+// closed connection IDs do not leak in the map.
+func TestReAuthOnPutClearsScheduledOnClosedConn(t *testing.T) {
+	hook := NewReAuthPoolHook(1, time.Second)
+
+	// Occupy the sole worker slot with a live connection whose re-auth blocks.
+	blockerStarted := make(chan struct{})
+	releaseBlocker := make(chan struct{})
+	blockerConn := pool.NewConn(nil)
+	blockerConn.GetStateMachine().Transition(pool.StateInitializing)
+	blockerConn.GetStateMachine().Transition(pool.StateIdle)
+	hook.MarkForReAuth(blockerConn.GetID(), func(err error) {
+		close(blockerStarted)
+		<-releaseBlocker
+	})
+	_, _, _ = hook.OnPut(context.Background(), blockerConn)
+	<-blockerStarted
+
+	// Schedule a second connection; its worker blocks waiting for the semaphore.
+	closingConn := pool.NewConn(nil)
+	closingConn.GetStateMachine().Transition(pool.StateInitializing)
+	closingConn.GetStateMachine().Transition(pool.StateIdle)
+	var reauthCalled atomic.Bool
+	hook.MarkForReAuth(closingConn.GetID(), func(err error) {
+		reauthCalled.Store(true)
+	})
+	_, _, _ = hook.OnPut(context.Background(), closingConn)
+
+	// Close the second connection while its worker is still queued on the
+	// semaphore, then release the first worker.
+	closingConn.GetStateMachine().Transition(pool.StateClosed)
+	close(releaseBlocker)
+
+	// Both connections' scheduledReAuth entries must be cleared.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !hook.hasReAuth(blockerConn.GetID()) && !hook.hasReAuth(closingConn.GetID()) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if hook.hasReAuth(closingConn.GetID()) {
+		t.Fatalf("scheduledReAuth leaked for closed conn %d", closingConn.GetID())
+	}
+	if reauthCalled.Load() {
+		t.Fatal("re-auth callback ran on closed connection")
+	}
+}
+
+// TestReAuthOnPutSkipsClosedConn verifies that OnPut does not schedule a
+// worker or populate scheduledReAuth for a connection that is already closed.
+func TestReAuthOnPutSkipsClosedConn(t *testing.T) {
+	hook := NewReAuthPoolHook(1, time.Second)
+
+	cn := pool.NewConn(nil)
+	cn.GetStateMachine().Transition(pool.StateInitializing)
+	cn.GetStateMachine().Transition(pool.StateIdle)
+
+	var called atomic.Bool
+	hook.MarkForReAuth(cn.GetID(), func(err error) {
+		called.Store(true)
+	})
+	cn.GetStateMachine().Transition(pool.StateClosed)
+
+	_, _, _ = hook.OnPut(context.Background(), cn)
+
+	// Give any erroneously spawned goroutine a chance to run.
+	time.Sleep(20 * time.Millisecond)
+
+	if hook.hasReAuth(cn.GetID()) {
+		t.Fatalf("re-auth state leaked for already-closed conn %d", cn.GetID())
+	}
+	if called.Load() {
+		t.Fatal("re-auth callback ran on already-closed connection")
+	}
+}
+
+// TestReAuthOnPutDoesNotDoubleSchedule verifies that concurrent OnPut calls
+// for the same connection ID only schedule a single re-auth worker.
+func TestReAuthOnPutDoesNotDoubleSchedule(t *testing.T) {
+	hook := NewReAuthPoolHook(4, time.Second)
+
+	cn := pool.NewConn(nil)
+	cn.GetStateMachine().Transition(pool.StateInitializing)
+	cn.GetStateMachine().Transition(pool.StateIdle)
+
+	var calls atomic.Int32
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	hook.MarkForReAuth(cn.GetID(), func(err error) {
+		calls.Add(1)
+		started <- struct{}{}
+		<-release
+	})
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _, _ = hook.OnPut(context.Background(), cn)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("re-auth worker did not start")
+	}
+	close(release)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && hook.hasReAuth(cn.GetID()) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("re-auth callback ran %d times, want 1", got)
 	}
 }

@@ -120,9 +120,11 @@ type RingOptions struct {
 	// See Options.DialerRetryBackoff for details.
 	DialerRetryBackoff func(attempt int) time.Duration
 
-	ReadTimeout           time.Duration
-	WriteTimeout          time.Duration
-	ContextTimeoutEnabled bool
+	ReadTimeout                time.Duration
+	WriteTimeout               time.Duration
+	ContextTimeoutEnabled      bool
+	DrainOnContextTimeout      bool
+	ContextTimeoutDrainTimeout time.Duration
 
 	// PoolFIFO uses FIFO mode for each node connection pool GET/PUT (default LIFO).
 	PoolFIFO bool
@@ -253,13 +255,15 @@ func (opt *RingOptions) clientOptions() *Options {
 
 		MaxRetries: -1,
 
-		DialTimeout:           opt.DialTimeout,
-		DialerRetries:         opt.DialerRetries,
-		DialerRetryTimeout:    opt.DialerRetryTimeout,
-		DialerRetryBackoff:    opt.DialerRetryBackoff,
-		ReadTimeout:           opt.ReadTimeout,
-		WriteTimeout:          opt.WriteTimeout,
-		ContextTimeoutEnabled: opt.ContextTimeoutEnabled,
+		DialTimeout:                opt.DialTimeout,
+		DialerRetries:              opt.DialerRetries,
+		DialerRetryTimeout:         opt.DialerRetryTimeout,
+		DialerRetryBackoff:         opt.DialerRetryBackoff,
+		ReadTimeout:                opt.ReadTimeout,
+		WriteTimeout:               opt.WriteTimeout,
+		ContextTimeoutEnabled:      opt.ContextTimeoutEnabled,
+		DrainOnContextTimeout:      opt.DrainOnContextTimeout,
+		ContextTimeoutDrainTimeout: opt.ContextTimeoutDrainTimeout,
 
 		PoolFIFO:                    opt.PoolFIFO,
 		PoolSize:                    opt.PoolSize,
@@ -519,6 +523,10 @@ func (c *ringSharding) GetByName(shardName string) (*ringShard, error) {
 
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+
+	if c.closed {
+		return nil, pool.ErrClosed
+	}
 
 	shard, ok := c.shards.m[shardName]
 	if !ok {

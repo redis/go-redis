@@ -57,6 +57,10 @@ type UniversalOptions struct {
 	SentinelPassword string
 	// SentinelAuthEmptyPassword: see FailoverOptions.SentinelAuthEmptyPassword.
 	SentinelAuthEmptyPassword bool
+	// SentinelDialer: see FailoverOptions.SentinelDialer.
+	SentinelDialer func(ctx context.Context, network, addr string) (net.Conn, error)
+	// SentinelTLSConfig: see FailoverOptions.SentinelTLSConfig.
+	SentinelTLSConfig *tls.Config
 
 	MaxRetries      int
 	MinRetryBackoff time.Duration
@@ -95,6 +99,15 @@ type UniversalOptions struct {
 	// ContextTimeoutEnabled controls whether the client respects context timeouts and deadlines.
 	// See https://redis.io/docs/latest/develop/clients/go/produsage/#timeouts
 	ContextTimeoutEnabled bool
+
+	// DrainOnContextTimeout reuses a connection whose command hit its context
+	// deadline once the late reply has been drained in the background.
+	// See Options.DrainOnContextTimeout.
+	DrainOnContextTimeout bool
+
+	// ContextTimeoutDrainTimeout bounds the background drain.
+	// See Options.ContextTimeoutDrainTimeout.
+	ContextTimeoutDrainTimeout time.Duration
 
 	// ReadBufferSize is the size of the bufio.Reader buffer for each connection.
 	// Larger buffers can improve performance for commands that return large responses.
@@ -301,7 +314,9 @@ func (o *UniversalOptions) Cluster() *ClusterOptions {
 		ReadTimeout:        o.ReadTimeout,
 		WriteTimeout:       o.WriteTimeout,
 
-		ContextTimeoutEnabled: o.ContextTimeoutEnabled,
+		ContextTimeoutEnabled:      o.ContextTimeoutEnabled,
+		DrainOnContextTimeout:      o.DrainOnContextTimeout,
+		ContextTimeoutDrainTimeout: o.ContextTimeoutDrainTimeout,
 
 		ReadBufferSize:  o.ReadBufferSize,
 		WriteBufferSize: o.WriteBufferSize,
@@ -371,6 +386,8 @@ func (o *UniversalOptions) Failover() *FailoverOptions {
 		SentinelUsername:          o.SentinelUsername,
 		SentinelPassword:          o.SentinelPassword,
 		SentinelAuthEmptyPassword: o.SentinelAuthEmptyPassword,
+		SentinelDialer:            o.SentinelDialer,
+		SentinelTLSConfig:         o.SentinelTLSConfig,
 
 		RouteByLatency:          o.RouteByLatency,
 		RouteByLatencyTolerance: o.RouteByLatencyTolerance,
@@ -386,7 +403,9 @@ func (o *UniversalOptions) Failover() *FailoverOptions {
 		ReadTimeout:        o.ReadTimeout,
 		WriteTimeout:       o.WriteTimeout,
 
-		ContextTimeoutEnabled: o.ContextTimeoutEnabled,
+		ContextTimeoutEnabled:      o.ContextTimeoutEnabled,
+		DrainOnContextTimeout:      o.DrainOnContextTimeout,
+		ContextTimeoutDrainTimeout: o.ContextTimeoutDrainTimeout,
 
 		ReadBufferSize:  o.ReadBufferSize,
 		WriteBufferSize: o.WriteBufferSize,
@@ -456,7 +475,9 @@ func (o *UniversalOptions) Simple() *Options {
 		ReadTimeout:        o.ReadTimeout,
 		WriteTimeout:       o.WriteTimeout,
 
-		ContextTimeoutEnabled: o.ContextTimeoutEnabled,
+		ContextTimeoutEnabled:      o.ContextTimeoutEnabled,
+		DrainOnContextTimeout:      o.DrainOnContextTimeout,
+		ContextTimeoutDrainTimeout: o.ContextTimeoutDrainTimeout,
 
 		ReadBufferSize:  o.ReadBufferSize,
 		WriteBufferSize: o.WriteBufferSize,

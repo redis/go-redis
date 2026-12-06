@@ -173,6 +173,7 @@ const (
 	CmdTypeACLUser
 	CmdTypeClusterSlotStats
 	CmdTypeRole
+	CmdTypeLatencyHistory
 )
 
 type (
@@ -399,7 +400,7 @@ func cmdFirstKeyPosWithInfo(cmd Cmder, info *CommandInfo) int {
 		return 0
 	case "memory":
 		// https://github.com/redis/redis/issues/7493
-		if cmd.stringArg(1) == "usage" {
+		if strings.EqualFold(cmd.stringArg(1), "usage") {
 			return 2
 		}
 	case "msetex":
@@ -4454,7 +4455,7 @@ type XInfoStreamGroupPending struct {
 type XInfoStreamConsumer struct {
 	Name       string
 	SeenTime   time.Time
-	ActiveTime time.Time
+	ActiveTime time.Time // zero if the consumer was never active
 	PelCount   int64
 	Pending    []XInfoStreamConsumerPending
 }
@@ -4754,7 +4755,10 @@ func readXInfoStreamConsumers(rd *proto.Reader) ([]XInfoStreamConsumer, error) {
 				if err != nil {
 					return nil, err
 				}
-				c.ActiveTime = time.UnixMilli(active)
+				// -1 means the consumer was never active.
+				if active != -1 {
+					c.ActiveTime = time.UnixMilli(active)
+				}
 			case "pel-count":
 				c.PelCount, err = rd.ReadInt()
 			case "pending":
@@ -7064,6 +7068,87 @@ func (cmd *LatencyCmd) Clone() Cmder {
 	return &LatencyCmd{
 		baseCmd: cmd.cloneBaseCmd(),
 		val:     val,
+	}
+}
+
+//-----------------------------------------------------------------------
+
+// LatencySample is one latency spike of an event, as reported by
+// LATENCY HISTORY.
+type LatencySample struct {
+	Time    time.Time
+	Latency time.Duration
+}
+
+type LatencyHistoryCmd struct {
+	baseCmd
+
+	val []LatencySample
+}
+
+var _ Cmder = (*LatencyHistoryCmd)(nil)
+
+func NewLatencyHistoryCmd(ctx context.Context, args ...interface{}) *LatencyHistoryCmd {
+	return &LatencyHistoryCmd{
+		baseCmd: baseCmd{
+			ctx:     ctx,
+			args:    args,
+			cmdType: CmdTypeLatencyHistory,
+		},
+	}
+}
+
+func (cmd *LatencyHistoryCmd) SetVal(val []LatencySample) {
+	cmd.val = val
+}
+
+func (cmd *LatencyHistoryCmd) Val() []LatencySample {
+	cmd.await()
+	return cmd.val
+}
+
+func (cmd *LatencyHistoryCmd) Result() ([]LatencySample, error) {
+	cmd.await()
+	return cmd.val, cmd.err
+}
+
+func (cmd *LatencyHistoryCmd) String() string {
+	cmd.await()
+	return cmdString(cmd, cmd.val)
+}
+
+func (cmd *LatencyHistoryCmd) readReply(rd *proto.Reader) error {
+	n, err := rd.ReadArrayLen()
+	if err != nil {
+		return err
+	}
+	cmd.val = make([]LatencySample, n)
+
+	for i := range cmd.val {
+		if err := rd.ReadFixedArrayLen(2); err != nil {
+			return err
+		}
+		sec, err := rd.ReadInt()
+		if err != nil {
+			return err
+		}
+		ms, err := rd.ReadInt()
+		if err != nil {
+			return err
+		}
+		cmd.val[i] = LatencySample{
+			Time:    time.Unix(sec, 0),
+			Latency: time.Duration(ms) * time.Millisecond,
+		}
+	}
+
+	return nil
+}
+
+func (cmd *LatencyHistoryCmd) Clone() Cmder {
+	return &LatencyHistoryCmd{
+		baseCmd: cmd.cloneBaseCmd(),
+		val:     slices.Clone(cmd.val),
 	}
 }
 
@@ -10697,6 +10782,13 @@ func ExtractCommandValue(cmd interface{}) (interface{}, error) {
 				Err() error
 			}); ok {
 				return roleCmd.Val(), roleCmd.Err()
+			}
+		case CmdTypeLatencyHistory:
+			if latencyHistoryCmd, ok := cmd.(interface {
+				Val() []LatencySample
+				Err() error
+			}); ok {
+				return latencyHistoryCmd.Val(), latencyHistoryCmd.Err()
 			}
 		case CmdTypeClusterShards:
 			if clusterShardsCmd, ok := cmd.(interface {
