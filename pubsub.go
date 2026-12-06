@@ -585,7 +585,7 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 		if err != nil {
 			if isRedisError(err) {
 				c.mu.Lock()
-				if c.authPending > 0 {
+				if c.authPending > 0 && IsAuthError(err) {
 					c.authPending--
 					c.reconnect(ctx, err)
 					c.mu.Unlock()
