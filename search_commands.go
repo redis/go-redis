@@ -2846,6 +2846,12 @@ type FTSearchCmd struct {
 }
 
 func newFTSearchCmd(ctx context.Context, options *FTSearchOptions, args ...interface{}) *FTSearchCmd {
+	if options != nil {
+		// Copy the options: readReply uses them after the caller may have
+		// changed them, e.g. to queue the next command of a pipeline.
+		o := *options
+		options = &o
+	}
 	return &FTSearchCmd{
 		baseCmd: baseCmd{
 			ctx:     ctx,
