@@ -1646,6 +1646,12 @@ func (c *baseClient) releaseConnToPool(ctx context.Context, p pool.Pooler, cn *p
 	if ep := cn.ServingEndpoint(); ep != "" {
 		connAddr = ep
 	}
+	if replies := cn.TakePendingReplies(); replies > 0 && c.canDrainOnRelease(p, cn, err) {
+		// The conn stays checked out, holding its pool turn, until the drain
+		// either Puts it back or Removes it.
+		go c.drainAndRelease(p, cn, replies, err)
+		return
+	}
 	if isBadConn(err, false, connAddr) || errors.Is(err, errConnUnusable) {
 		p.Remove(ctx, cn, err)
 		return
@@ -1670,6 +1676,149 @@ func (c *baseClient) releaseConnToPool(ctx context.Context, p pool.Pooler, cn *p
 		cn.MarkCscReadPending()
 	}
 	p.Put(ctx, cn)
+}
+
+// defaultContextTimeoutDrainTimeout is the drain budget when
+// Options.ContextTimeoutDrainTimeout is unset.
+const defaultContextTimeoutDrainTimeout = 100 * time.Millisecond
+
+func (c *baseClient) contextTimeoutDrainTimeout() time.Duration {
+	if c.opt.ContextTimeoutDrainTimeout > 0 {
+		return c.opt.ContextTimeoutDrainTimeout
+	}
+	return defaultContextTimeoutDrainTimeout
+}
+
+// isContextDeadlineError reports whether err is a socket timeout raised by the
+// caller's context deadline (as opposed to ReadTimeout or a transport error).
+func isContextDeadlineError(err error) bool {
+	var deadlineErr *pool.ContextDeadlineError
+	return errors.As(err, &deadlineErr)
+}
+
+// canDrainOnRelease decides whether a conn released with pending replies is
+// drained in the background instead of removed. Only the shared ConnPool
+// qualifies: a sticky or single-conn pool hands the same conn straight back to
+// its owner, which would then race the drain on the reader.
+func (c *baseClient) canDrainOnRelease(p pool.Pooler, cn *pool.Conn, err error) bool {
+	if !c.opt.DrainOnContextTimeout || !isContextDeadlineError(err) || errors.Is(err, errConnUnusable) {
+		return false
+	}
+	if _, ok := p.(*pool.ConnPool); !ok {
+		return false
+	}
+	return !cn.IsClosed()
+}
+
+// drainAndRelease reads and discards the replies the server still owes on cn
+// after its command hit the context deadline, then releases cn through the
+// normal path. Push notifications that arrive first go to the push processor
+// instead of being discarded. Any failure, including the drain budget running
+// out, removes the conn as an undrained context timeout always did.
+func (c *baseClient) drainAndRelease(p pool.Pooler, cn *pool.Conn, replies int, cause error) {
+	ctx := context.Background()
+	budget := c.contextTimeoutDrainTimeout()
+	// Push handlers get a context bounded by the same budget as the read, so a
+	// slow handler cannot hold the pool slot past ContextTimeoutDrainTimeout.
+	pushCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	err := cn.WithReaderHardDeadline(budget, func(rd *proto.Reader) error {
+		for ; replies > 0; replies-- {
+			if c.opt.Protocol == 3 && c.pushProcessor != nil {
+				// Blocking mode: handles every push ahead of the reply and stops
+				// when a non-push frame is next.
+				if err := c.drainPushFrames(pushCtx, cn, rd, true); err != nil {
+					return err
+				}
+			}
+			// PeekReplyType consumes any RESP3 attribute ahead of the reply, so
+			// DiscardNext below always lands on the reply itself.
+			if _, err := rd.PeekReplyType(); err != nil {
+				return err
+			}
+			if err := rd.DiscardNext(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		p.Remove(ctx, cn, cause)
+		return
+	}
+	c.releaseConnToPool(ctx, p, cn, nil)
+}
+
+// drainSessionCommands are commands whose effect on the connection session
+// (selected DB, identity, protocol, transaction or tracking state, ...) the
+// server applies even when the caller already gave up on the reply. Closing the
+// conn hides that from the next caller; draining it would not, so they are never
+// drained.
+var drainSessionCommands = map[string]struct{}{
+	"select":       {},
+	"auth":         {},
+	"hello":        {},
+	"reset":        {},
+	"multi":        {},
+	"exec":         {},
+	"discard":      {},
+	"watch":        {},
+	"unwatch":      {},
+	"readonly":     {},
+	"readwrite":    {},
+	"asking":       {},
+	"quit":         {},
+	"monitor":      {},
+	"subscribe":    {},
+	"unsubscribe":  {},
+	"psubscribe":   {},
+	"punsubscribe": {},
+	"ssubscribe":   {},
+	"sunsubscribe": {},
+	"himport":      {},
+}
+
+// drainSessionClientSubcommands are the CLIENT subcommands that change the
+// calling connection's session.
+var drainSessionClientSubcommands = map[string]struct{}{
+	"setname":  {},
+	"setinfo":  {},
+	"tracking": {},
+	"caching":  {},
+	"reply":    {},
+	"no-evict": {},
+	"no-touch": {},
+}
+
+// changesConnSession reports whether cmd changes the state of the connection
+// it runs on (see drainSessionCommands).
+func changesConnSession(cmd Cmder) bool {
+	name := cmd.Name()
+	if _, ok := drainSessionCommands[name]; ok {
+		return true
+	}
+	if name == "client" {
+		_, ok := drainSessionClientSubcommands[internal.ToLower(cmd.stringArg(1))]
+		return ok
+	}
+	return false
+}
+
+// cmdDrainable reports whether a timed-out reply to cmd may be drained instead
+// of closing the conn. Blocking commands are excluded by their COMMAND metadata
+// (the same blocking flag the CSC eligibility check uses), so a raw
+// Do(ctx, "BLPOP", key, 0) without a read timeout is caught too; unknown
+// commands fail closed. Commands that change the connection session are
+// excluded by name.
+func (c *baseClient) cmdDrainable(cmd Cmder) bool {
+	if cmd.readTimeout() != nil {
+		return false
+	}
+	meta, ok := cscLookupMeta(c.cscInvocationView(cmd), cmd)
+	if !ok || meta.bits&cscFlagBlocking != 0 {
+		return false
+	}
+	return !changesConnSession(cmd)
 }
 
 func (c *baseClient) withConn(
@@ -2093,7 +2242,7 @@ func (c *baseClient) processWithRetry(
 		// the failure was a pre-write desync (forced): the command never reached the
 		// wire, so replaying it is its first execution, which NoRetry does not forbid
 		// (NoRetry guards against a SECOND execution of a possibly-written command).
-		if err == nil || !retry || (cmd.NoRetry() && !forced) {
+		if err == nil || !retry || (cmd.NoRetry() && !forced) || c.pinnedConnLost() {
 			if err != nil {
 				c.recordCommandError(ctx, err, lastConn, totalAttempts-1)
 			}
@@ -2325,6 +2474,19 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 			retryTimeout.Store(1)
 			return err
 		}
+		// A reply that hits the context deadline can be drained later instead of
+		// closing the conn, but only when this read is the plain one-reply case:
+		// no CSC prefix or raw capture, no injected HIMPORT replies, not a blocking
+		// command (its server-side wait can outlive any drain budget), not a
+		// command that changes the connection session, and nothing already
+		// buffered, so a zero-byte read proves a frame boundary.
+		canDrain := c.opt.DrainOnContextTimeout && c.opt.ContextTimeoutEnabled &&
+			flag == 0 && capture == nil && len(injected) == 0 &&
+			!cn.HasBufferedData() && c.cmdDrainable(cmd)
+		var readStart uint64
+		if canDrain {
+			readStart = cn.BytesRead()
+		}
 		readReplyFunc := cmd.readReply
 		// When the caller requested raw-reply capture (client-side cache),
 		// read the reply as raw RESP bytes and re-parse them through the
@@ -2412,6 +2574,11 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 			} else {
 				retryTimeout.Store(0)
 			}
+			if canDrain && cn.BytesRead() == readStart && isContextDeadlineError(readErr) {
+				// The deadline fired before any reply byte arrived: the server still
+				// owes exactly this one reply and the reader is on a frame boundary.
+				cn.SetPendingReplies(1)
+			}
 			// Carry the held connection's logical endpoint with hostless redirects
 			// so ClusterClient can resolve them after release (#4233 review).
 			return wrapServingEndpoint(cn, readErr)
@@ -2438,6 +2605,20 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 
 func (c *baseClient) retryBackoff(attempt int) time.Duration {
 	return internal.RetryBackoff(attempt, c.opt.MinRetryBackoff, c.opt.MaxRetryBackoff)
+}
+
+// pinnedConnLost reports whether c runs on a pool pinned to one connection
+// (the SingleConnPool of initConn and re-auth, the StickyConnPool of Conn and
+// Tx) and that connection failed. Every Get then fails with the same error,
+// so a retry would only sleep through the backoff.
+func (c *baseClient) pinnedConnLost() bool {
+	switch p := c.connPool.(type) {
+	case *pool.SingleConnPool:
+		return p.Removed()
+	case *pool.StickyConnPool:
+		return p.Bad()
+	}
+	return false
 }
 
 func (c *baseClient) cmdTimeout(cmd Cmder) time.Duration {
@@ -2729,6 +2910,9 @@ func (c *baseClient) generalProcessPipelineFrom(
 		// Earlier failed spill attempts must not suppress that reply retry.
 		if connAcquired && dialExhausted != nil {
 			dialExhausted.Store(false)
+		}
+		if c.pinnedConnLost() {
+			canRetry = false
 		}
 		// Don't retry if any command in the pipeline explicitly disables retries
 		// (e.g., RawWriteToCmd which writes directly to an io.Writer and cannot

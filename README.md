@@ -5,6 +5,7 @@
 [![Documentation](https://img.shields.io/badge/redis-documentation-informational)](https://redis.io/docs/latest/develop/clients/go/)
 [![Go Report Card](https://goreportcard.com/badge/github.com/redis/go-redis/v9)](https://goreportcard.com/report/github.com/redis/go-redis/v9)
 [![codecov](https://codecov.io/github/redis/go-redis/graph/badge.svg?token=tsrCZKuSSw)](https://codecov.io/github/redis/go-redis)
+[![Protected by Tracebit Community Edition](.github/assets/tracebit-badge-compact.svg)](https://community.tracebit.com/supplychainattacks)
 
 [![Discord](https://img.shields.io/discord/697882427875393627.svg?style=social&logo=discord)](https://discord.gg/W4txy5AeKM)
 [![Twitch](https://img.shields.io/twitch/status/redisinc?style=social)](https://www.twitch.tv/redisinc)
@@ -376,13 +377,14 @@ handles master/replica role changes on Sentinel-triggered failover, and its
 internal hash-slot calculation does not interfere with routing. Prefer it when
 `RouteByLatency` or `RouteRandomly` is needed.
 
-Primary-only failover clients also verify the role when `HELLO` reports one,
-for both RESP2 and RESP3, even without CSC. A non-primary data connection is
-rejected before application commands are sent, and discovery prefers another
-Sentinel. Once the previously selected Sentinel supplies a fallback response,
-peers are preferred for at most 500ms or half the remaining context budget,
-whichever is shorter. If no peer succeeds in that window, discovery uses the
-fallback and still verifies the data connection's role.
+For primary-only failover clients, if `HELLO` returns a `role`, it must be
+`master`. This applies to RESP2 and RESP3, including clients without CSC.
+A data connection reporting another role is rejected before application commands
+are sent, and discovery prefers another Sentinel. Once the previously selected
+Sentinel supplies a fallback response, peers are preferred for at most 500ms or
+half the remaining context budget, whichever is shorter. If no peer succeeds in
+that window, discovery uses the fallback and still verifies the data connection's
+role.
 Exhausted acquisition retries return an error matching
 `ErrEndpointChanged`, with endpoint and role details when available.
 Internal Sentinel discovery honors context deadlines, including the current

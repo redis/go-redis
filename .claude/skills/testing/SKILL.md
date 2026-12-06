@@ -39,7 +39,7 @@ make test.e2e.logic        # logic-only tests, no proxy required
 - `CLIENT_LIBS_TEST_IMAGE` — full image ref, e.g. `redislabs/client-libs-test:8.8-m03`. (To change the default tag, use the `update-ci-image` skill — it lives in several files.)
 - `RE_CLUSTER=true` — point tests at a Redis Enterprise cluster instead of the docker-compose stack. The suite then skips ring/sentinel/TLS-cluster setup.
 - `RCE_DOCKER=true` — using Redis CE in docker (default for `make test`).
-- `REDIS_PORT` — override the default standalone port (`6380`) used by `main_test.go`.
+- `REDIS_PORT` — override the default standalone port (`6379`) used by `main_test.go`.
 
 ## Running a single test
 

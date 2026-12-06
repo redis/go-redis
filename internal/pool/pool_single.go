@@ -103,6 +103,12 @@ func (p *SingleConnPool) RemoveWithoutTurn(ctx context.Context, cn *Conn, reason
 	p.Remove(ctx, cn, reason)
 }
 
+// Removed reports whether the connection was removed or the pool closed.
+// Every Get then fails with the same error.
+func (p *SingleConnPool) Removed() bool {
+	return p.cn == nil
+}
+
 func (p *SingleConnPool) Close() error {
 	p.cn = nil
 	p.stickyErr = ErrClosed

@@ -80,6 +80,18 @@ type FailoverOptions struct {
 	// independent, like the sentinel and data-node credentials.
 	SentinelAuthEmptyPassword bool
 
+	// SentinelDialer dials sentinel connections. When nil, Dialer is used for
+	// both sentinels and data nodes. It is called with the address of the
+	// sentinel being dialed, both for the configured seed addresses and for the
+	// sentinels discovered from them.
+	SentinelDialer func(ctx context.Context, network, addr string) (net.Conn, error)
+
+	// SentinelTLSConfig is used for sentinel connections. When nil, TLSConfig
+	// is used for both sentinels and data nodes. It has no effect when the
+	// dialer in use is a custom one (SentinelDialer, or Dialer when
+	// SentinelDialer is nil): such a dialer must handle TLS itself.
+	SentinelTLSConfig *tls.Config
+
 	// Push notifications are always enabled for RESP3 connections
 	// CredentialsProvider allows the username and password to be updated
 	// before reconnecting. It should return the current username and password.
@@ -165,9 +177,11 @@ type FailoverOptions struct {
 	// See Options.DialerRetryBackoff for details.
 	DialerRetryBackoff func(attempt int) time.Duration
 
-	ReadTimeout           time.Duration
-	WriteTimeout          time.Duration
-	ContextTimeoutEnabled bool
+	ReadTimeout                time.Duration
+	WriteTimeout               time.Duration
+	ContextTimeoutEnabled      bool
+	DrainOnContextTimeout      bool
+	ContextTimeoutDrainTimeout time.Duration
 
 	// ReadBufferSize is the size of the bufio.Reader buffer for each connection.
 	// Larger buffers can improve performance for commands that return large responses.
@@ -309,7 +323,9 @@ func (opt *FailoverOptions) clientOptions() *Options {
 		ReadTimeout:        opt.ReadTimeout,
 		WriteTimeout:       opt.WriteTimeout,
 
-		ContextTimeoutEnabled: opt.ContextTimeoutEnabled,
+		ContextTimeoutEnabled:      opt.ContextTimeoutEnabled,
+		DrainOnContextTimeout:      opt.DrainOnContextTimeout,
+		ContextTimeoutDrainTimeout: opt.ContextTimeoutDrainTimeout,
 
 		PoolFIFO:                    opt.PoolFIFO,
 		PoolSize:                    opt.PoolSize,
@@ -342,6 +358,15 @@ func (opt *FailoverOptions) clientOptions() *Options {
 }
 
 func (opt *FailoverOptions) sentinelOptions(addr string) *Options {
+	dialer := opt.Dialer
+	if opt.SentinelDialer != nil {
+		dialer = opt.SentinelDialer
+	}
+	tlsConfig := opt.TLSConfig
+	if opt.SentinelTLSConfig != nil {
+		tlsConfig = opt.SentinelTLSConfig
+	}
+
 	readTimeout, writeTimeout := opt.ReadTimeout, opt.WriteTimeout
 	// Data sockets may skip deadlines entirely. Internal discovery must still
 	// apply its context deadline, including the reconciliation task's bound.
@@ -355,7 +380,7 @@ func (opt *FailoverOptions) sentinelOptions(addr string) *Options {
 		Addr:       addr,
 		ClientName: opt.ClientName,
 
-		Dialer:    opt.Dialer,
+		Dialer:    dialer,
 		OnConnect: opt.OnConnect,
 
 		DB:                0,
@@ -380,13 +405,15 @@ func (opt *FailoverOptions) sentinelOptions(addr string) *Options {
 
 		// Internal discovery must honor its bounded contexts even when data
 		// commands intentionally ignore context deadlines.
-		ContextTimeoutEnabled: true,
+		ContextTimeoutEnabled:      true,
+		DrainOnContextTimeout:      opt.DrainOnContextTimeout,
+		ContextTimeoutDrainTimeout: opt.ContextTimeoutDrainTimeout,
 
 		PoolFIFO:                    opt.PoolFIFO,
 		PoolSize:                    opt.PoolSize,
 		MaxConcurrentDials:          opt.MaxConcurrentDials,
 		PoolTimeout:                 opt.PoolTimeout,
-		MinIdleConns:                opt.MinIdleConns,
+		MinIdleConns:                0, // sentinels are lookup-only; do not inherit data-node idle (#4146)
 		MaxIdleConns:                opt.MaxIdleConns,
 		MaxActiveConns:              opt.MaxActiveConns,
 		ConnMaxIdleTime:             opt.ConnMaxIdleTime,
@@ -394,7 +421,7 @@ func (opt *FailoverOptions) sentinelOptions(addr string) *Options {
 		ConnMaxLifetimeJitter:       opt.ConnMaxLifetimeJitter,
 		ConnMaxLifetimeReapInterval: opt.ConnMaxLifetimeReapInterval,
 
-		TLSConfig: opt.TLSConfig,
+		TLSConfig: tlsConfig,
 
 		DisableIdentity:  opt.DisableIdentity,
 		DisableIndentity: opt.DisableIndentity,
@@ -459,7 +486,9 @@ func (opt *FailoverOptions) clusterOptions() *ClusterOptions {
 		ReadTimeout:        opt.ReadTimeout,
 		WriteTimeout:       opt.WriteTimeout,
 
-		ContextTimeoutEnabled: opt.ContextTimeoutEnabled,
+		ContextTimeoutEnabled:      opt.ContextTimeoutEnabled,
+		DrainOnContextTimeout:      opt.DrainOnContextTimeout,
+		ContextTimeoutDrainTimeout: opt.ContextTimeoutDrainTimeout,
 
 		PoolFIFO:                    opt.PoolFIFO,
 		PoolSize:                    opt.PoolSize,
@@ -530,7 +559,7 @@ func (opt *FailoverOptions) clusterOptions() *ClusterOptions {
 //		ReadTimeout: 6 * time.Second,
 //	}
 func ParseFailoverURL(redisURL string) (*FailoverOptions, error) {
-	u, err := url.Parse(redisURL)
+	u, err := parseURL(redisURL)
 	if err != nil {
 		return nil, err
 	}
@@ -554,6 +583,7 @@ func setupFailoverConn(u *url.URL) (*FailoverOptions, error) {
 		return nil, fmt.Errorf("redis: invalid URL scheme: %s", u.Scheme)
 	}
 
+	hide := urlMayHoldPassword(u)
 	f := strings.FieldsFunc(u.Path, func(r rune) bool {
 		return r == '/'
 	})
@@ -563,22 +593,23 @@ func setupFailoverConn(u *url.URL) (*FailoverOptions, error) {
 	case 1:
 		var err error
 		if o.DB, err = strconv.Atoi(f[0]); err != nil {
-			return nil, fmt.Errorf("redis: invalid database number: %q", f[0])
+			return nil, fmt.Errorf("redis: invalid database number: %s", urlValue(hide, strconv.Quote(f[0])))
 		}
 		// A negative index parses fine but makes every connection fail on
 		// SELECT, so reject it when the URL is read.
 		if o.DB < 0 {
-			return nil, fmt.Errorf("redis: invalid database number: %q", f[0])
+			return nil, fmt.Errorf("redis: invalid database number: %s", urlValue(hide, strconv.Quote(f[0])))
 		}
 	default:
-		return nil, fmt.Errorf("redis: invalid URL path: %s", u.Path)
+		return nil, fmt.Errorf("redis: invalid URL path: %s", urlValue(hide, u.Path))
 	}
 
 	return setupFailoverConnParams(u, o)
 }
 
 func setupFailoverConnParams(u *url.URL, o *FailoverOptions) (*FailoverOptions, error) {
-	q := queryOptions{q: u.Query()}
+	hide := urlMayHoldPassword(u)
+	q := queryOptions{q: u.Query(), hide: hide}
 
 	o.MasterName = q.string("master_name")
 	o.ClientName = q.string("client_name")
@@ -643,10 +674,10 @@ func setupFailoverConnParams(u *url.URL, o *FailoverOptions) (*FailoverOptions, 
 	if tmp := q.string("db"); tmp != "" {
 		db, err := strconv.Atoi(tmp)
 		if err != nil {
-			return nil, fmt.Errorf("redis: invalid database number: %w", err)
+			return nil, fmt.Errorf("redis: invalid database number: %w", urlValueError(hide, err))
 		}
 		if db < 0 {
-			return nil, fmt.Errorf("redis: invalid database number: %q", tmp)
+			return nil, fmt.Errorf("redis: invalid database number: %s", urlValue(hide, strconv.Quote(tmp)))
 		}
 		o.DB = db
 	}
@@ -655,7 +686,7 @@ func setupFailoverConnParams(u *url.URL, o *FailoverOptions) (*FailoverOptions, 
 	for _, addr := range addrs {
 		h, p, err := net.SplitHostPort(addr)
 		if err != nil || h == "" || p == "" {
-			return nil, fmt.Errorf("redis: unable to parse addr param: %s", addr)
+			return nil, fmt.Errorf("redis: unable to parse addr param: %s", urlValue(hide, addr))
 		}
 
 		o.SentinelAddrs = append(o.SentinelAddrs, net.JoinHostPort(h, p))
@@ -670,7 +701,7 @@ func setupFailoverConnParams(u *url.URL, o *FailoverOptions) (*FailoverOptions, 
 
 	// any parameters left?
 	if r := q.remaining(); len(r) > 0 {
-		return nil, fmt.Errorf("redis: unexpected option: %s", strings.Join(r, ", "))
+		return nil, fmt.Errorf("redis: unexpected option: %s", urlValue(hide, strings.Join(r, ", ")))
 	}
 
 	return o, nil
@@ -1142,6 +1173,11 @@ type sentinelFailover struct {
 	masterAddr string
 	sentinel   *SentinelClient
 	pubsub     *PubSub
+	// masterAddrFlight / replicaAddrsFlight coalesce concurrent lookups so a
+	// burst of dials shares one SENTINEL query (#4146). Waiters keep their own
+	// context: a cancelled waiter returns early without aborting the shared call.
+	masterAddrFlight   singleflightGroup
+	replicaAddrsFlight singleflightGroup
 	// closed is set by Close (under mu). Once set, MasterAddr and replicaAddrs
 	// refuse to create a new SentinelClient/pubsub and return pool.ErrClosed.
 	// Close runs as an onClose hook, which fires BEFORE a pool-sharing wrapper's
@@ -1207,6 +1243,19 @@ func (c *sentinelFailover) RandomReplicaAddr(ctx context.Context) (string, error
 }
 
 func (c *sentinelFailover) MasterAddr(ctx context.Context) (string, error) {
+	// The shared context outlives an individual waiter. Use the initiating
+	// caller's deadline only to budget the preference for another Sentinel.
+	preferenceDeadline, _ := ctx.Deadline()
+	v, err := c.masterAddrFlight.Do(ctx, "master", func(shared context.Context) (interface{}, error) {
+		return c.masterAddrOnce(shared, preferenceDeadline)
+	})
+	if err != nil {
+		return "", err
+	}
+	return v.(string), nil
+}
+
+func (c *sentinelFailover) masterAddrOnce(ctx context.Context, preferenceDeadline time.Time) (string, error) {
 	c.mu.RLock()
 	sentinel := c.sentinel
 	rediscover := c.rediscover
@@ -1236,10 +1285,14 @@ func (c *sentinelFailover) MasterAddr(ctx context.Context) (string, error) {
 	if c.sentinel != nil {
 		addr, err := c.getMasterAddr(ctx, c.sentinel)
 		if err != nil {
-			_ = c.closeSentinel()
 			if isContextError(ctx.Err()) {
+				// The shared lookup was abandoned (its last waiter left) or its
+				// detached context was cancelled. That is not a sentinel failure,
+				// so keep the client and its failover pubsub: closing them here
+				// would tear down a sentinel a newer lookup already uses.
 				return "", err
 			}
+			_ = c.closeSentinel()
 			// Continue on other errors
 			internal.Logger.Printf(ctx, "sentinel: GetMasterAddrByName name=%q failed: %s",
 				c.opt.MasterName, err)
@@ -1305,8 +1358,8 @@ collect:
 			fallback = r
 			if preferOther == nil && received+1 < len(clients) {
 				wait := 500 * time.Millisecond
-				if deadline, ok := ctx.Deadline(); ok {
-					wait = min(wait, time.Until(deadline)/2)
+				if !preferenceDeadline.IsZero() {
+					wait = min(wait, time.Until(preferenceDeadline)/2)
 				}
 				timer := time.NewTimer(wait)
 				defer timer.Stop()
@@ -1344,6 +1397,20 @@ collect:
 }
 
 func (c *sentinelFailover) replicaAddrs(ctx context.Context, useDisconnected bool) ([]string, error) {
+	key := "replicas"
+	if useDisconnected {
+		key = "replicas-disconnected"
+	}
+	v, err := c.replicaAddrsFlight.Do(ctx, key, func(shared context.Context) (interface{}, error) {
+		return c.replicaAddrsOnce(shared, useDisconnected)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.([]string), nil
+}
+
+func (c *sentinelFailover) replicaAddrsOnce(ctx context.Context, useDisconnected bool) ([]string, error) {
 	c.mu.RLock()
 	sentinel := c.sentinel
 	c.mu.RUnlock()
@@ -1368,10 +1435,12 @@ func (c *sentinelFailover) replicaAddrs(ctx context.Context, useDisconnected boo
 	if c.sentinel != nil {
 		addrs, err := c.getReplicaAddrs(ctx, c.sentinel)
 		if err != nil {
-			_ = c.closeSentinel()
 			if isContextError(ctx.Err()) {
+				// Abandoned shared lookup, as in masterAddrOnce: keep the sentinel
+				// client and its pubsub instead of closing a live one.
 				return nil, err
 			}
+			_ = c.closeSentinel()
 			// Continue on other errors
 			internal.Logger.Printf(ctx, "sentinel: Replicas name=%q failed: %s",
 				c.opt.MasterName, err)

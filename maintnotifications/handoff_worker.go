@@ -439,8 +439,27 @@ func (hwm *handoffWorkerManager) performHandoffInternal(
 		return true, err
 	}
 
-	// Get the old connection
+	// Get the old connection and its transport generation before replacement.
 	oldConn := conn.GetNetConn()
+	oldGen := conn.NetConnGen()
+
+	// Close whichever transport conn is not left holding when handoff exits:
+	// oldConn once SetNetConn replaces it (whether initConn succeeds, fails,
+	// or panics), or newNetConn if SetNetConnAndInitConn fails before
+	// installing it. Compare generations rather than net.Conn interface values
+	// so non-comparable custom net.Conn implementations cannot panic.
+	var handoffDone bool
+	defer func() {
+		if handoffDone || conn.NetConnGen() != oldGen {
+			if oldConn != nil {
+				_ = oldConn.Close()
+			}
+			return
+		}
+		if newNetConn != nil {
+			_ = newNetConn.Close()
+		}
+	}()
 
 	// Apply relaxed timeout to the new connection for the configured post-handoff duration
 	// This gives the new connection more time to handle operations during cluster transition
@@ -469,14 +488,10 @@ func (hwm *handoffWorkerManager) performHandoffInternal(
 		// Initialization failed - remove the connection
 		return false, err
 	}
+	handoffDone = true
 	// Record the logical handoff target (hostname:port), not RemoteAddr.
 	// Hostless MOVED/ASK must reuse this endpoint (#4230 / #4233 review).
 	conn.SetServingEndpoint(newEndpoint)
-	defer func() {
-		if oldConn != nil {
-			oldConn.Close()
-		}
-	}()
 
 	// Clear handoff state will:
 	// - set the connection as usable again

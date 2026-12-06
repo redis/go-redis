@@ -20,6 +20,8 @@ func TestRawCommandsRouteByTheirKey(t *testing.T) {
 		{"xreadgroup", "group", "g", "c", "streams", K, ">"},
 		{"xreadgroup", "group", "streams", "streams", "count", 1, "noack", "streams", K, ">"},
 		{"object", "encoding", K},
+		{"memory", "usage", K},
+		{"MEMORY", "USAGE", K, "SAMPLES", 5},
 		{"xinfo", "stream", K},
 		{"xgroup", "create", K, "g", "$"},
 		{"XGROUP", "CREATE", K, "g", "$", "MKSTREAM"},

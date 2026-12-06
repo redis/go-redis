@@ -11,8 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	uberatomic "go.uber.org/atomic"
-
 	"github.com/redis/go-redis/v9/internal"
 	"github.com/redis/go-redis/v9/internal/maintnotifications/logs"
 	"github.com/redis/go-redis/v9/internal/proto"
@@ -110,7 +108,8 @@ type Conn struct {
 
 	// Lock-free netConn access using atomic.Value
 	// Contains *atomicNetConn wrapper, accessed atomically for better performance
-	netConnAtomic atomic.Value // stores *atomicNetConn
+	netConnAtomic atomic.Value  // stores *atomicNetConn
+	netConnGen    atomic.Uint64 // incremented on each SetNetConn replacement
 
 	rd             *proto.Reader
 	deadlineReader deadlineReader
@@ -169,12 +168,12 @@ type Conn struct {
 	// When a goroutine closes a connection, it usually knows the reason, so closeReason is not needed.
 	// closeReason is only used when an in-use connection is closed by another goroutine,
 	// to inform the goroutine using the connection why the connection was closed.
-	closeReason uberatomic.String
+	closeReason atomic.Pointer[string]
 
 	// closeOnPutReason marks an in-use connection for removal when it is returned
 	// to the pool. The socket is left open for the in-flight command and closed
 	// by ConnPool.Put.
-	closeOnPutReason uberatomic.String
+	closeOnPutReason atomic.Pointer[string]
 
 	// relaxed holds the relaxed-timeout window for maintenance notifications
 	// (migrations and failovers). One atomic pointer publishes the whole window: the
@@ -225,6 +224,12 @@ type Conn struct {
 	// lastCscPeriodicProbeNs throttles bounded fallback reads on platforms and
 	// opaque transports without a non-consuming readiness mechanism.
 	lastCscPeriodicProbeNs atomic.Int64
+
+	// pendingReplies is the number of whole replies the server still owes after a
+	// command's read hit its context deadline on a frame boundary. The client sets
+	// it before releasing the conn and the release path consumes it to decide
+	// whether the conn can be drained and reused instead of closed.
+	pendingReplies atomic.Int32
 }
 
 func NewConn(netConn net.Conn) *Conn {
@@ -483,6 +488,7 @@ func (cn *Conn) getNetConn() net.Conn {
 // This is used for the fast path of connection replacement.
 func (cn *Conn) setNetConn(netConn net.Conn) {
 	cn.netConnAtomic.Store(&atomicNetConn{conn: netConn})
+	cn.netConnGen.Add(1)
 }
 
 // Handoff state management - atomic access to handoff metadata
@@ -574,13 +580,16 @@ func (cn *Conn) IsPooled() bool {
 
 // MarkCloseOnPut marks the connection for removal when it is returned to the pool.
 func (cn *Conn) MarkCloseOnPut(reason string) {
-	cn.closeOnPutReason.Store(reason)
+	cn.closeOnPutReason.Store(new(reason))
 }
 
 // CloseOnPutReason returns a non-empty reason when the connection should be
 // removed instead of pooled on Put.
 func (cn *Conn) CloseOnPutReason() string {
-	return cn.closeOnPutReason.Load()
+	if p := cn.closeOnPutReason.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 // IsPubSub returns true if the connection is used for PubSub.
@@ -990,6 +999,11 @@ func (cn *Conn) ClearPreparedFieldsets(epoch uint64) {
 // This method is used by the pool for health checks and provides better performance.
 func (cn *Conn) GetNetConn() net.Conn {
 	return cn.getNetConn()
+}
+
+// NetConnGen returns the monotonic transport replacement generation counter.
+func (cn *Conn) NetConnGen() uint64 {
+	return cn.netConnGen.Load()
 }
 
 // SetNetConnAndInitConn replaces the underlying connection and executes the initialization.
@@ -1495,6 +1509,29 @@ func (cn *Conn) CheckForData() (bool, error) {
 		return checkForData(netConn)
 	}
 	return false, nil
+}
+
+// BytesRead reports how many bytes the reader has pulled from the transport over
+// the connection's life. Comparing two snapshots around a reply read tells
+// whether the read consumed anything.
+func (cn *Conn) BytesRead() uint64 {
+	return cn.deadlineReader.bytesRead.Load()
+}
+
+// SetPendingReplies records that the server still owes n whole replies on this
+// connection, none of which has been started. Only valid when the reader sits on
+// a frame boundary; the release path drains exactly n frames.
+func (cn *Conn) SetPendingReplies(n int) {
+	cn.pendingReplies.Store(int32(n))
+}
+
+// TakePendingReplies consumes the count set by SetPendingReplies. It runs on
+// every release, so the common zero case is a plain load.
+func (cn *Conn) TakePendingReplies() int {
+	if cn.pendingReplies.Load() == 0 {
+		return 0
+	}
+	return int(cn.pendingReplies.Swap(0))
 }
 
 // MarkCscReadPending requests one conservative CSC drain after a command read
