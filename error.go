@@ -45,8 +45,11 @@ func HasErrorPrefix(err error, prefix string) bool {
 		return false
 	}
 	msg := rErr.Error()
-	msg = strings.TrimPrefix(msg, "ERR ") // KVRocks adds such prefix
-	return strings.HasPrefix(msg, prefix)
+	if strings.HasPrefix(msg, prefix) {
+		return true
+	}
+	// KVRocks puts "ERR " before the error code.
+	return strings.HasPrefix(strings.TrimPrefix(msg, "ERR "), prefix)
 }
 
 type Error interface {
