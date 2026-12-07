@@ -132,6 +132,24 @@ func TestClusterTransportErrorReloadsTopologyWithoutRetry(t *testing.T) {
 	}
 }
 
+// TestClusterTransportErrorReloadsTopologyBroadcast covers an all-shards
+// command: process returns fan-out errors before its own reload.
+func TestClusterTransportErrorReloadsTopologyBroadcast(t *testing.T) {
+	var newGets atomic.Int32
+	newSrv := "127.0.0.1" + newOKTestServer(t, &newGets)
+	client, loads := newHungPrimaryClusterClient(t, newSrv, false)
+	client.SetCommandInfoResolver(NewCommandMetadataResolver())
+	if err := client.DBSize(context.Background()).Err(); err == nil {
+		t.Fatal("DBSIZE on the hung primary succeeded")
+	}
+	for deadline := time.Now().Add(2 * time.Second); loads.Load() < 2 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := loads.Load(); n < 2 {
+		t.Fatalf("topology loads = %d after a failed DBSIZE broadcast, want >= 2", n)
+	}
+}
+
 // newHungPrimaryClusterClient returns a client whose first topology load
 // points at a node that never answers commands; later loads point at newSrv.
 func newHungPrimaryClusterClient(t *testing.T, newSrv string, disableRoutingPolicies bool) (*ClusterClient, *atomic.Int32) {

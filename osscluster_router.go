@@ -675,6 +675,8 @@ func (c *ClusterClient) executeParallelTarget(
 			c.recordClusterRedirectMetric(ctx, ask)
 			return lastErr
 		}
+		// process returns fan-out errors before its own reload, so reload here.
+		c.reloadOnTransportError(lastErr)
 		if !shouldRetry(lastErr, cmd.readTimeout() == nil) || cmd.NoRetry() {
 			return lastErr
 		}
