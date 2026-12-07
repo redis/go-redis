@@ -83,21 +83,52 @@ func TestIsTransportError(t *testing.T) {
 	}
 }
 
-// TestClusterTransportErrorReloadsTopologyMultiSlot covers a multi-key
-// command whose keys span slots.
+// TestClusterTransportErrorReloadsTopologyMultiSlot covers a cross-slot DEL
+// split per slot by the metadata resolver.
 func TestClusterTransportErrorReloadsTopologyMultiSlot(t *testing.T) {
+	var dels atomic.Int32
 	newSrv := "127.0.0.1" + newClusterCSCTestServer(t, func(cmd string) string {
 		switch cmd {
 		case "hello":
 			return "%0\r\n"
 		case "del":
+			dels.Add(1)
 			return ":1\r\n"
 		}
 		return "+OK\r\n"
 	})
 	client, loads := newHungPrimaryClusterClient(t, newSrv, false)
-	if n, err := client.Del(context.Background(), "a", "b").Result(); err != nil || n == 0 {
-		t.Fatalf("del = %d, %v; want >0, nil (topology loads: %d)", n, err, loads.Load())
+	client.SetCommandInfoResolver(NewCommandMetadataResolver())
+	if n, err := client.Del(context.Background(), "a", "b").Result(); err != nil || n != 2 {
+		t.Fatalf("del = %d, %v; want 2, nil (topology loads: %d)", n, err, loads.Load())
+	}
+	if got := dels.Load(); got != 2 {
+		t.Fatalf("new primary served %d DEL fragments, want 2", got)
+	}
+}
+
+// TestClusterTransportErrorReloadsTopologyWithoutRetry covers a command that
+// is not replayed (NoRetry; blocking commands take the same branch): the
+// topology must still reload.
+func TestClusterTransportErrorReloadsTopologyWithoutRetry(t *testing.T) {
+	for _, disablePolicies := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disableRoutingPolicies=%v", disablePolicies), func(t *testing.T) {
+			var newGets atomic.Int32
+			newSrv := "127.0.0.1" + newOKTestServer(t, &newGets)
+			client, loads := newHungPrimaryClusterClient(t, newSrv, disablePolicies)
+			ctx := context.Background()
+			get := NewStringCmd(ctx, "get", "key")
+			get.setNoRetry(true)
+			if err := client.Process(ctx, get); err == nil {
+				t.Fatal("GET on the hung primary succeeded")
+			}
+			for deadline := time.Now().Add(2 * time.Second); loads.Load() < 2 && time.Now().Before(deadline); {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if n := loads.Load(); n < 2 {
+				t.Fatalf("topology loads = %d after a failed NoRetry GET, want >= 2", n)
+			}
+		})
 	}
 }
 

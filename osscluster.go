@@ -2434,8 +2434,9 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 			continue
 		}
 
+		// Reload even when the command is not replayed (NoRetry, blocking).
+		c.reloadOnTransportError(lastErr)
 		if shouldRetry(lastErr, cmd.readTimeout() == nil) && !cmd.NoRetry() {
-			c.reloadOnTransportError(lastErr)
 			// First retry the same node.
 			if attempt == 0 {
 				continue
@@ -3567,6 +3568,7 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 	for i, cmd := range cmds {
 		if flags != nil && flags[i] != 0 {
 			if err := node.Client.readCSCPipelinePrefix(ctx, cn, rd); err != nil {
+				c.reloadOnTransportError(err)
 				setCmdsErr(cmds[i:], err)
 				return err
 			}

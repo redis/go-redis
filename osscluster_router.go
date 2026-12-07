@@ -427,8 +427,8 @@ func (c *ClusterClient) executeMultiSlotCommand(
 			continue
 		}
 
+		c.reloadOnTransportError(lastErr)
 		if shouldRetry(lastErr, cmd.readTimeout() == nil) && !cmd.NoRetry() {
-			c.reloadOnTransportError(lastErr)
 			if attempt > 0 {
 				node.MarkAsFailing()
 				node = nil
