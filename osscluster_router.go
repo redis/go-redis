@@ -387,7 +387,12 @@ func (c *ClusterClient) executeMultiSlotCommand(
 		}
 
 		if dialExhausted != nil && dialExhausted.Load() {
-			if ctx.Err() != nil || cmd.NoRetry() || attempt == c.opt.MaxRedirects {
+			if ctx.Err() != nil {
+				return lastErr
+			}
+			// Reload before the retry guard (last attempt, NoRetry).
+			c.state.LazyReload()
+			if cmd.NoRetry() || attempt == c.opt.MaxRedirects {
 				return lastErr
 			}
 			moved, ask, redirected = false, false, false
@@ -396,7 +401,6 @@ func (c *ClusterClient) executeMultiSlotCommand(
 			}
 			exhaustedEndpoints[endpoint] = lastErr
 			node.MarkAsFailing()
-			c.state.LazyReload()
 			node = nil
 			continue
 		}

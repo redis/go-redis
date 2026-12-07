@@ -150,6 +150,53 @@ func TestClusterTransportErrorReloadsTopologyBroadcast(t *testing.T) {
 	}
 }
 
+// TestClusterDialFailureReloadsTopologyWithoutRedirects covers a dial
+// failure on the only allowed attempt (MaxRedirects < 0): the topology must
+// still reload.
+func TestClusterDialFailureReloadsTopologyWithoutRedirects(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := ln.Addr().String()
+	_ = ln.Close()
+
+	for _, mode := range []string{"single", "single-nopolicy", "multislot"} {
+		t.Run(mode, func(t *testing.T) {
+			var loads atomic.Int32
+			client := NewClusterClient(&ClusterOptions{
+				Protocol:                 3,
+				DisableIdentity:          true,
+				DisableRoutingPolicies:   mode == "single-nopolicy",
+				MaxRedirects:             -1,
+				DialerRetries:            1,
+				MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
+				ClusterSlots: func(context.Context) ([]ClusterSlot, error) {
+					loads.Add(1)
+					return []ClusterSlot{{Start: 0, End: 16383, Nodes: []ClusterNode{{Addr: refused}}}}, nil
+				},
+			})
+			t.Cleanup(func() { _ = client.Close() })
+			ctx := context.Background()
+			if mode == "multislot" {
+				client.SetCommandInfoResolver(NewCommandMetadataResolver())
+				err = client.Del(ctx, "a", "b").Err()
+			} else {
+				err = client.Get(ctx, "key").Err()
+			}
+			if err == nil {
+				t.Fatal("command on a refused endpoint succeeded")
+			}
+			for deadline := time.Now().Add(2 * time.Second); loads.Load() < 2 && time.Now().Before(deadline); {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if n := loads.Load(); n < 2 {
+				t.Fatalf("topology loads = %d after a dial failure, want >= 2", n)
+			}
+		})
+	}
+}
+
 // newHungPrimaryClusterClient returns a client whose first topology load
 // points at a node that never answers commands; later loads point at newSrv.
 func newHungPrimaryClusterClient(t *testing.T, newSrv string, disableRoutingPolicies bool) (*ClusterClient, *atomic.Int32) {

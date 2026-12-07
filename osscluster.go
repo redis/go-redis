@@ -2381,7 +2381,13 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 			return specialErr.err
 		}
 		if dialExhausted != nil && dialExhausted.Load() {
-			if ctx.Err() != nil || cmd.NoRetry() || attempt == c.opt.MaxRedirects {
+			if ctx.Err() != nil {
+				return lastErr
+			}
+			// Reload before the retry guard: the last attempt and NoRetry
+			// commands also leave a stale slot owner behind.
+			c.state.LazyReload()
+			if cmd.NoRetry() || attempt == c.opt.MaxRedirects {
 				return lastErr
 			}
 			// A dial failure after MOVED/ASK needs normal retry backoff.
@@ -2391,7 +2397,6 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 			}
 			exhaustedEndpoints[node.Client.opt.Addr] = lastErr
 			node.MarkAsFailing()
-			c.state.LazyReload()
 			node = nil
 			continue
 		}
