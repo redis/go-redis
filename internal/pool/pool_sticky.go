@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 )
 
@@ -38,6 +39,7 @@ type StickyConnPool struct {
 	shared atomic.Int32
 
 	state atomic.Uint32
+	chMu  sync.RWMutex
 	ch    chan *Conn
 
 	// onFirstConn runs once when this sticky pool claims a connection from its
@@ -104,11 +106,26 @@ func (p *StickyConnPool) Get(ctx context.Context) (*Conn, error) {
 			if err := p.badConnError(); err != nil {
 				return nil, err
 			}
-			cn, ok := <-p.ch
-			if !ok {
-				return nil, ErrClosed
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-			return cn, nil
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case cn, ok := <-p.ch:
+				if !ok {
+					return nil, ErrClosed
+				}
+				if err := p.badConnError(); err != nil {
+					p.returnBadConn(ctx, cn, err)
+					return nil, err
+				}
+				if p.state.Load() == stateClosed {
+					p.freeConn(ctx, cn)
+					return nil, ErrClosed
+				}
+				return cn, nil
+			}
 		case stateClosed:
 			return nil, ErrClosed
 		default:
@@ -140,11 +157,6 @@ func (p *StickyConnPool) NewConnOnGet() {
 }
 
 func (p *StickyConnPool) Put(ctx context.Context, cn *Conn) {
-	defer func() {
-		if recover() != nil {
-			p.freeConn(ctx, cn)
-		}
-	}()
 	// A connection marked for removal on release (it may hold unread
 	// replies) must not be served to the next Get: record it as a bad
 	// connection — exactly like Remove — so Get refuses and the underlying
@@ -153,7 +165,14 @@ func (p *StickyConnPool) Put(ctx context.Context, cn *Conn) {
 	if reason := cn.CloseOnPutReason(); reason != "" {
 		p._badConnError.Store(BadConnError{wrapped: errors.New(reason)})
 	}
+	p.chMu.RLock()
+	if p.state.Load() == stateClosed {
+		p.chMu.RUnlock()
+		p.freeConn(ctx, cn)
+		return
+	}
 	p.ch <- cn
+	p.chMu.RUnlock()
 }
 
 func (p *StickyConnPool) freeConn(ctx context.Context, cn *Conn) {
@@ -174,14 +193,20 @@ func (p *StickyConnPool) removeConn(ctx context.Context, cn *Conn, reason error)
 	}
 }
 
-func (p *StickyConnPool) Remove(ctx context.Context, cn *Conn, reason error) {
-	defer func() {
-		if recover() != nil {
-			p.removeConn(ctx, cn, ErrClosed)
-		}
-	}()
-	p._badConnError.Store(BadConnError{wrapped: reason})
+func (p *StickyConnPool) returnBadConn(ctx context.Context, cn *Conn, reason error) {
+	p.chMu.RLock()
+	if p.state.Load() == stateClosed {
+		p.chMu.RUnlock()
+		p.removeConn(ctx, cn, reason)
+		return
+	}
 	p.ch <- cn
+	p.chMu.RUnlock()
+}
+
+func (p *StickyConnPool) Remove(ctx context.Context, cn *Conn, reason error) {
+	p._badConnError.Store(BadConnError{wrapped: reason})
+	p.returnBadConn(ctx, cn, ErrClosed)
 }
 
 // RemoveWithoutTurn has the same behavior as Remove for StickyConnPool
@@ -201,7 +226,9 @@ func (p *StickyConnPool) Close() error {
 			return ErrClosed
 		}
 		if p.state.CompareAndSwap(state, stateClosed) {
+			p.chMu.Lock()
 			close(p.ch)
+			p.chMu.Unlock()
 			cn, ok := <-p.ch
 			if ok {
 				p.freeConn(context.TODO(), cn)
