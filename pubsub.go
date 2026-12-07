@@ -886,14 +886,17 @@ func (c *channel) initHealthCheck() {
 	go func() {
 		timer := time.NewTimer(time.Minute)
 		timer.Stop()
+		defer timer.Stop()
 
 		for {
 			timer.Reset(c.checkInterval)
 			select {
 			case <-c.ping:
-				select {
-				case <-timer.C:
-				default:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
 				}
 			case <-timer.C:
 				ctx, cancel := context.WithTimeout(context.Background(), c.pingTimeout)
@@ -901,7 +904,19 @@ func (c *channel) initHealthCheck() {
 				cancel()
 
 				if pingErr != nil {
+					if errors.Is(pingErr, pool.ErrClosed) {
+						return
+					}
+					select {
+					case <-c.pubSub.exit:
+						return
+					default:
+					}
 					c.pubSub.mu.Lock()
+					if c.pubSub.closed {
+						c.pubSub.mu.Unlock()
+						return
+					}
 					reconnectCtx, reconnectCancel := context.WithTimeout(context.Background(), c.reconnectTimeout)
 					c.pubSub.reconnect(reconnectCtx, pingErr)
 					reconnectCancel()
@@ -920,19 +935,26 @@ func (c *channel) initMsgChan() {
 	c.msgCh = make(chan *Message, c.chanSize)
 
 	go func() {
+		defer close(c.msgCh)
+
 		timer := time.NewTimer(time.Minute)
 		timer.Stop()
+		defer timer.Stop()
 
 		var errCount int
 		for {
 			msg, err := c.pubSub.Receive(ctx)
 			if err != nil {
-				if err == pool.ErrClosed {
-					close(c.msgCh)
+				if errors.Is(err, pool.ErrClosed) {
 					return
 				}
 				if errCount > 0 {
-					time.Sleep(100 * time.Millisecond)
+					timer.Reset(100 * time.Millisecond)
+					select {
+					case <-c.pubSub.exit:
+						return
+					case <-timer.C:
+					}
 				}
 				errCount++
 				continue
@@ -956,8 +978,13 @@ func (c *channel) initMsgChan() {
 				select {
 				case c.msgCh <- msg:
 					if !timer.Stop() {
-						<-timer.C
+						select {
+						case <-timer.C:
+						default:
+						}
 					}
+				case <-c.pubSub.exit:
+					return
 				case <-timer.C:
 					internal.Logger.Printf(
 						ctx, "redis: %v channel is full for %s (message is dropped)",
@@ -977,19 +1004,26 @@ func (c *channel) initAllChan() {
 	c.allCh = make(chan interface{}, c.chanSize)
 
 	go func() {
+		defer close(c.allCh)
+
 		timer := time.NewTimer(time.Minute)
 		timer.Stop()
+		defer timer.Stop()
 
 		var errCount int
 		for {
 			msg, err := c.pubSub.Receive(ctx)
 			if err != nil {
-				if err == pool.ErrClosed {
-					close(c.allCh)
+				if errors.Is(err, pool.ErrClosed) {
 					return
 				}
 				if errCount > 0 {
-					time.Sleep(100 * time.Millisecond)
+					timer.Reset(100 * time.Millisecond)
+					select {
+					case <-c.pubSub.exit:
+						return
+					case <-timer.C:
+					}
 				}
 				errCount++
 				continue
@@ -1011,8 +1045,13 @@ func (c *channel) initAllChan() {
 				select {
 				case c.allCh <- msg:
 					if !timer.Stop() {
-						<-timer.C
+						select {
+						case <-timer.C:
+						default:
+						}
 					}
+				case <-c.pubSub.exit:
+					return
 				case <-timer.C:
 					internal.Logger.Printf(
 						ctx, "redis: %v channel is full for %s (message is dropped)",
