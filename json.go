@@ -171,15 +171,17 @@ func (cmd *JSONCmd) readReply(rd *proto.Reader) error {
 			return nil
 		}
 
-		expanded := make([]interface{}, size)
+		expanded := make([]interface{}, 0, arrayReplyPrealloc(size))
 
 		for i := 0; i < size; i++ {
 			// A null element is a value, not a missing reply. With RESP3,
 			// JSON.NUMINCRBY reports null for each match that is not a
 			// number.
-			if expanded[i], err = rd.ReadReply(); err != nil && err != Nil {
+			v, err := rd.ReadReply()
+			if err != nil && err != Nil {
 				return err
 			}
+			expanded = append(expanded, v)
 		}
 		cmd.expanded = expanded
 
@@ -271,15 +273,15 @@ func (cmd *JSONSliceCmd) readReply(rd *proto.Reader) error {
 		if err != nil {
 			return err
 		}
-		cmd.val = make([]interface{}, n)
-		for i := 0; i < len(cmd.val); i++ {
+		cmd.val = make([]interface{}, 0, arrayReplyPrealloc(n))
+		for i := 0; i < n; i++ {
 			switch s, err := rd.ReadString(); {
 			case err == Nil:
-				cmd.val[i] = ""
+				cmd.val = append(cmd.val, "")
 			case err != nil:
 				return err
 			default:
-				cmd.val[i] = s
+				cmd.val = append(cmd.val, s)
 			}
 		}
 	}
@@ -377,14 +379,17 @@ func (cmd *IntPointerSliceCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]*int64, n)
+	cmd.val = make([]*int64, 0, arrayReplyPrealloc(n))
 
-	for i := 0; i < len(cmd.val); i++ {
+	for i := 0; i < n; i++ {
 		val, err := rd.ReadInt()
 		if err != nil && err != Nil {
 			return err
-		} else if err != Nil {
-			cmd.val[i] = &val
+		}
+		if err == Nil {
+			cmd.val = append(cmd.val, &val)
+		} else {
+			cmd.val = append(cmd.val, nil)
 		}
 	}
 

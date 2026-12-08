@@ -988,7 +988,7 @@ func (cmd *TSTimestampValueSliceCmd) readReply(rd *proto.Reader) (err error) {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]TSTimestampValue, n)
+	cmd.val = make([]TSTimestampValue, 0, arrayReplyPrealloc(n))
 	for i := 0; i < n; i++ {
 		itemLen, err := rd.ReadArrayLen()
 		if err != nil {
@@ -998,6 +998,7 @@ func (cmd *TSTimestampValueSliceCmd) readReply(rd *proto.Reader) (err error) {
 			return fmt.Errorf("redis: got %d elements in timeseries sample, expected at least 1", itemLen)
 		}
 
+		cmd.val = append(cmd.val, TSTimestampValue{})
 		timestamp, err := rd.ReadInt()
 		if err != nil {
 			return err
@@ -1015,16 +1016,17 @@ func (cmd *TSTimestampValueSliceCmd) readReply(rd *proto.Reader) (err error) {
 			continue
 		}
 
-		cmd.val[i].Values = make([]float64, itemLen-1)
+		cmd.val[i].Values = make([]float64, 0, arrayReplyPrealloc(itemLen-1))
 		for j := 0; j < itemLen-1; j++ {
 			value, err := rd.ReadString()
 			if err != nil {
 				return err
 			}
-			cmd.val[i].Values[j], err = util.ParseStringToFloat(value)
+			v, err := util.ParseStringToFloat(value)
 			if err != nil {
 				return err
 			}
+			cmd.val[i].Values = append(cmd.val[i].Values, v)
 		}
 	}
 
@@ -1331,7 +1333,7 @@ func (cmd *TSNRangePivotRowSliceCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]TSNRangePivotRow, n)
+	cmd.val = make([]TSNRangePivotRow, 0, arrayReplyPrealloc(n))
 	for i := 0; i < n; i++ {
 		// Each row is a 2-element array: [timestamp, [value_0, value_1, ...]]
 		if _, err = rd.ReadArrayLen(); err != nil {
@@ -1341,22 +1343,24 @@ func (cmd *TSNRangePivotRowSliceCmd) readReply(rd *proto.Reader) error {
 		if err != nil {
 			return err
 		}
+		cmd.val = append(cmd.val, TSNRangePivotRow{})
 		cmd.val[i].Timestamp = timestamp
 
 		valCount, err := rd.ReadArrayLen()
 		if err != nil {
 			return err
 		}
-		cmd.val[i].Values = make([]float64, valCount)
+		cmd.val[i].Values = make([]float64, 0, arrayReplyPrealloc(valCount))
 		for j := 0; j < valCount; j++ {
 			s, err := rd.ReadString()
 			if err != nil {
 				return err
 			}
-			cmd.val[i].Values[j], err = util.ParseStringToFloat(s)
+			v, err := util.ParseStringToFloat(s)
 			if err != nil {
 				return err
 			}
+			cmd.val[i].Values = append(cmd.val[i].Values, v)
 		}
 	}
 	return nil
