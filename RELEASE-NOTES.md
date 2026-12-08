@@ -5,6 +5,11 @@
 - **Client-side cache publication:** A reply whose tracking connection was
   removed before its coverage generation was captured is returned to the
   caller without being cached.
+- **Cluster replica reads**: a keyless command whose policy is read-only
+  with a default request (`FT.SEARCH`, `FT.AGGREGATE`, `FT.SPELLCHECK`,
+  ...) can be served by a replica again under `ReadOnly`, `RouteRandomly`
+  and `RouteByLatency`. With the default resolver a direct call was always
+  sent to a master since 9.24.0.
 
 # 9.24.1 (2026-11-27)
 
