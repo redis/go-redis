@@ -786,3 +786,26 @@ func assertAttributeContains(t *testing.T, attrs []attribute.KeyValue, attr attr
 	}
 	t.Fatalf("attribute %v not found", attr)
 }
+
+// A hook further down the chain may wrap redis.Nil; a missing key is still
+// not a failure of the command.
+func TestWrappedNilIsNotAnError(t *testing.T) {
+	wrapped := fmt.Errorf("get key: %w", redis.Nil)
+
+	imsb := tracetest.NewInMemoryExporter()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(imsb))
+	hook := newTracingHook("", WithTracerProvider(provider))
+
+	cmd := redis.NewCmd(context.Background(), "get", "key")
+	processHook := hook.ProcessHook(func(ctx context.Context, cmd redis.Cmder) error {
+		return wrapped
+	})
+	assertEqual(t, wrapped, processHook(context.Background(), cmd))
+	assertEqual(t, 1, len(imsb.GetSpans()))
+
+	spanData := imsb.GetSpans()[0]
+	assertEqual(t, 0, len(spanData.Events))
+	assertEqual(t, codes.Unset, spanData.Status.Code)
+
+	assertEqual(t, attribute.String("status", "nil"), statusAttr(wrapped))
+}

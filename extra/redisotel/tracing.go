@@ -2,6 +2,7 @@ package redisotel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
@@ -192,7 +193,7 @@ func (th *tracingHook) ProcessPipelineHook(
 }
 
 func recordError(span trace.Span, err error) {
-	if err != redis.Nil {
+	if !errors.Is(err, redis.Nil) {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 	}
