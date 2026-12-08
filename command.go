@@ -1476,7 +1476,7 @@ func (cmd *SliceCmd) Scan(dst interface{}) error {
 	// Pass the list of keys and values.
 	// Skip the first two args for: HMGET key
 	var args []interface{}
-	if cmd.args[0] == "hmget" {
+	if cmd.Name() == "hmget" {
 		args = cmd.args[2:]
 	} else {
 		// Otherwise, it's: MGET field field ...
