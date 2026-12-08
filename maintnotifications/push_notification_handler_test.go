@@ -371,3 +371,122 @@ func TestRelaxingNotificationsRecordRelaxedTimeoutMetric(t *testing.T) {
 		}
 	}
 }
+
+func TestHandleMoving_PubSubDoesNotLeakTrackedMovingOperation(t *testing.T) {
+	t.Run("explicit endpoint", func(t *testing.T) {
+		server, client := net.Pipe()
+		t.Cleanup(func() { server.Close(); client.Close() })
+
+		psp := pool.NewPubSubPool(&pool.Options{Name: "pubsub-test"}, func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return client, nil
+		})
+		cn, err := psp.NewConn(context.Background(), "tcp", "localhost:6379", nil)
+		if err != nil {
+			t.Fatalf("PubSub NewConn: %v", err)
+		}
+		t.Cleanup(func() { cn.Close() })
+
+		manager := createTestManager("127.0.0.1:6379")
+		handler := &NotificationHandler{
+			manager:           manager,
+			operationsManager: manager,
+		}
+
+		notification := []interface{}{"MOVING", int64(42), int64(15), "new-endpoint:6380"}
+		if err := handler.handleMoving(context.Background(), push.NotificationHandlerContext{Conn: cn}, notification); err != nil {
+			t.Fatalf("handleMoving: %v", err)
+		}
+		if !cn.ShouldHandoff() {
+			t.Fatal("expected ShouldHandoff on PubSub connection")
+		}
+		if got := manager.GetActiveOperationCount(); got != 0 {
+			t.Fatalf("active operations after PubSub MOVING: got %d, want 0", got)
+		}
+		if manager.IsHandoffInProgress() {
+			t.Fatal("IsHandoffInProgress is true after PubSub MOVING")
+		}
+		if ops := manager.GetActiveMovingOperations(); len(ops) != 0 {
+			t.Fatalf("active moving ops after PubSub MOVING: got %d, want 0", len(ops))
+		}
+	})
+
+	t.Run("null endpoint", func(t *testing.T) {
+		cn, manager, hook := setupNullMovingPubSub(t, 0)
+		deadline := time.Now().Add(2 * time.Second)
+		for !cn.ShouldHandoff() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		// Give the time.AfterFunc callback a chance to finish markConnForHandoff
+		// after MarkForHandoff flips ShouldHandoff.
+		time.Sleep(20 * time.Millisecond)
+		assertPubSubMarkedNotQueued(t, cn, manager, hook)
+		if got := manager.GetActiveOperationCount(); got != 0 {
+			t.Fatalf("active operations after PubSub null-endpoint MOVING: got %d, want 0", got)
+		}
+		if ops := manager.GetActiveMovingOperations(); len(ops) != 0 {
+			t.Fatalf("active moving ops after PubSub null-endpoint MOVING: got %d, want 0", len(ops))
+		}
+	})
+}
+
+func TestHandleMoving_NullEndpointQueueFailureUntracksMovingOperation(t *testing.T) {
+	manager := createTestManager("127.0.0.1:6379")
+	hook := NewPoolHook(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return &mockNetConn{addr: addr}, nil
+	}, "tcp", DefaultConfig(), manager)
+	manager.poolHooksRef = hook
+
+	// Shut down the worker manager before the MOVING notification arrives so
+	// queueHandoff fails in the idle null-endpoint callback.
+	if err := hook.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	// Create a pooled connection in StateIdle so handleMoving enters the
+	// null-endpoint idle-claim path (which requires IsPooled() && StateIdle).
+	cp := pool.NewConnPool(&pool.Options{
+		Dialer: func(ctx context.Context) (net.Conn, error) {
+			return &mockNetConn{addr: "127.0.0.1:6379"}, nil
+		},
+		PoolSize:           2,
+		PoolTimeout:        time.Second,
+		MaxConcurrentDials: 2,
+	})
+	t.Cleanup(func() { cp.Close() })
+	conn, err := cp.Get(context.Background())
+	if err != nil {
+		t.Fatalf("cp.Get: %v", err)
+	}
+	conn.SetUsable(true)
+	conn.SetUsed(true)
+	cp.Put(context.Background(), conn)
+	if !conn.IsPooled() || conn.GetStateMachine().GetState() != pool.StateIdle {
+		t.Fatalf("expected pooled idle conn, got IsPooled=%v state=%v", conn.IsPooled(), conn.GetStateMachine().GetState())
+	}
+
+	handler := &NotificationHandler{
+		manager:           manager,
+		operationsManager: manager,
+	}
+	notification := []interface{}{"MOVING", int64(99), int64(0), nil}
+	if err := handler.handleMoving(context.Background(), push.NotificationHandlerContext{Conn: conn}, notification); err != nil {
+		t.Fatalf("handleMoving: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if conn.GetStateMachine().GetState() == pool.StateUnusable {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if state := conn.GetStateMachine().GetState(); state != pool.StateUnusable {
+		t.Fatalf("expected idle conn to be claimed into StateUnusable, got %v", state)
+	}
+	if got := manager.GetActiveOperationCount(); got != 0 {
+		t.Fatalf("active operations after null-endpoint queue failure: got %d, want 0", got)
+	}
+	if manager.IsHandoffInProgress() {
+		t.Fatal("IsHandoffInProgress is true after null-endpoint queue failure")
+	}
+}
