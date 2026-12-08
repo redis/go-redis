@@ -8,12 +8,14 @@ import (
 	"math/rand"
 	"net"
 	"net/url"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/redis/go-redis/v9/auth"
 	"github.com/redis/go-redis/v9/internal"
@@ -351,6 +353,15 @@ func (opt *FailoverOptions) sentinelOptions(addr string) *Options {
 		tlsConfig = opt.SentinelTLSConfig
 	}
 
+	readTimeout, writeTimeout := opt.ReadTimeout, opt.WriteTimeout
+	// Data sockets may skip deadlines entirely. Internal discovery must still
+	// apply its context deadline, including the reconciliation task's bound.
+	if readTimeout == -2 {
+		readTimeout = -1
+	}
+	if writeTimeout == -2 {
+		writeTimeout = -1
+	}
 	return &Options{
 		Addr:       addr,
 		ClientName: opt.ClientName,
@@ -375,10 +386,12 @@ func (opt *FailoverOptions) sentinelOptions(addr string) *Options {
 		DialerRetries:      opt.DialerRetries,
 		DialerRetryTimeout: opt.DialerRetryTimeout,
 		DialerRetryBackoff: opt.DialerRetryBackoff,
-		ReadTimeout:        opt.ReadTimeout,
-		WriteTimeout:       opt.WriteTimeout,
+		ReadTimeout:        readTimeout,
+		WriteTimeout:       writeTimeout,
 
-		ContextTimeoutEnabled:      opt.ContextTimeoutEnabled,
+		// Internal discovery must honor its bounded contexts even when data
+		// commands intentionally ignore context deadlines.
+		ContextTimeoutEnabled:      true,
 		DrainOnContextTimeout:      opt.DrainOnContextTimeout,
 		ContextTimeoutDrainTimeout: opt.ContextTimeoutDrainTimeout,
 
@@ -713,8 +726,11 @@ func NewFailoverClient(failoverOpt *FailoverOptions) *Client {
 		sentinelAddrs: sentinelAddrs,
 	}
 
-	opt := failoverOpt.clientOptions()
+	opt := failoverOpt.clientOptions().clone()
 	opt.Dialer = masterReplicaDialer(failover, opt)
+	if !failoverOpt.ReplicaOnly {
+		opt.failover = failover
+	}
 	opt.init()
 
 	rdb := &Client{
@@ -726,6 +742,7 @@ func NewFailoverClient(failoverOpt *FailoverOptions) *Client {
 			himport:   newHImportRegistry(),
 		},
 	}
+	opt.failoverOwner = rdb.baseClient
 	rdb.rec, rdb.poolMetrics = clientRecorder(opt.OTelRecorder)
 	rdb.init()
 
@@ -742,6 +759,21 @@ func NewFailoverClient(failoverOpt *FailoverOptions) *Client {
 	// must already include this one — otherwise those discovery resources outlive
 	// the client nobody will ever hold (Copilot on #4002).
 	rdb.onClose.register(onCloseHookIDSentinelFailover, failover.Close)
+	// The listener owns failover, so it cannot be its own GC cleanup target.
+	// The shared base stays alive through Conn/EphemeralConn pools as well as
+	// Client clones. Keep cleanup non-blocking; Close joins rediscovery.
+	runtime.AddCleanup(rdb.baseClient, func(f *sentinelFailover) { go func() { _ = f.Close() }() }, failover)
+	owner := weak.Make(rdb.baseClient)
+	failover.onFailover = func(ctx context.Context, _ string) {
+		if client := owner.Value(); client != nil {
+			if p, ok := client.connPool.(*pool.ConnPool); ok {
+				_ = p.Filter(func(cn *pool.Conn) bool { return cn.DialGeneration() < failover.epoch.Load() })
+			}
+			if ref := client.loadPipelinePool(); ref != nil {
+				_ = ref.pool.Filter(func(cn *pool.Conn) bool { return cn.DialGeneration() < failover.epoch.Load() })
+			}
+		}
+	}
 
 	// Close a partially-built client if any construction step below panics before
 	// this constructor returns. Mirrors NewClient: the pools (and their MinIdleConns
@@ -807,23 +839,9 @@ func NewFailoverClient(failoverOpt *FailoverOptions) *Client {
 	otel.RegisterPools(rdb.recorder(), rdb.connPool, rdb.pubSubPool, rdb.getPipelinePool())
 
 	failover.mu.Lock()
-	failover.onFailover = func(ctx context.Context, addr string) {
-		if connPool, ok := rdb.connPool.(*pool.ConnPool); ok {
-			_ = connPool.Filter(func(cn *pool.Conn) bool {
-				return cn.RemoteAddr().String() != addr
-			})
-		}
-		// Drop stale pipeline-pool connections dialed to the demoted master too;
-		// otherwise pipelined traffic keeps using the old address after failover.
-		// The pipeline pool is created at construction (before this callback can
-		// fire), so the ref is simply read here.
-		if ref := rdb.loadPipelinePool(); ref != nil {
-			_ = ref.pool.Filter(func(cn *pool.Conn) bool {
-				return cn.RemoteAddr().String() != addr
-			})
-		}
-	}
+	failover.ready = true
 	failover.mu.Unlock()
+	failover.cleanOldConnections(context.Background())
 
 	built = true
 	return rdb
@@ -836,17 +854,25 @@ func masterReplicaDialer(
 	return func(ctx context.Context, network, _ string) (net.Conn, error) {
 		var addr string
 		var err error
+		observedEpoch := failover.epoch.Load()
 
 		if failover.opt.ReplicaOnly {
 			addr, err = failover.RandomReplicaAddr(ctx)
 		} else {
 			addr, err = failover.MasterAddr(ctx)
 			if err == nil {
-				failover.trySwitchMaster(ctx, addr)
+				failover.switchMasterIfCurrent(ctx, addr, observedEpoch)
 			}
 		}
 		if err != nil {
 			return nil, err
+		}
+		if !failover.opt.ReplicaOnly {
+			failover.mu.RLock()
+			addr = failover.masterAddr
+			epoch := failover.epoch.Load()
+			failover.mu.RUnlock()
+			pool.SetDialGeneration(ctx, epoch)
 		}
 		if failover.opt.Dialer != nil {
 			return failover.opt.Dialer(ctx, network, addr)
@@ -1093,6 +1119,16 @@ type sentinelFailover struct {
 
 	onFailover func(ctx context.Context, addr string)
 	onUpdate   func(ctx context.Context)
+	// epoch is published with masterAddr under mu; pool admission only loads it.
+	epoch atomic.Uint64
+	// Fields below are protected by mu. ready publishes fully built pools.
+	ready            bool
+	rediscover       string // Discredited Sentinel address; empty for ordinary discovery.
+	roleWarned       bool
+	reconcileRunning bool
+	reconcileAgain   bool
+	reconcileCancel  context.CancelFunc
+	reconcileDone    chan struct{}
 
 	mu         sync.RWMutex
 	masterAddr string
@@ -1115,12 +1151,20 @@ type sentinelFailover struct {
 
 func (c *sentinelFailover) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.closed = true
-	if c.sentinel != nil {
-		return c.closeSentinel()
+	cancel, done := c.reconcileCancel, c.reconcileDone
+	if cancel != nil {
+		cancel()
 	}
-	return nil
+	var err error
+	if c.sentinel != nil {
+		err = c.closeSentinel()
+	}
+	c.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+	return err
 }
 
 func (c *sentinelFailover) closeSentinel() error {
@@ -1160,8 +1204,11 @@ func (c *sentinelFailover) RandomReplicaAddr(ctx context.Context) (string, error
 }
 
 func (c *sentinelFailover) MasterAddr(ctx context.Context) (string, error) {
+	// The shared context outlives an individual waiter. Use the initiating
+	// caller's deadline only to budget the preference for another Sentinel.
+	preferenceDeadline, _ := ctx.Deadline()
 	v, err := c.masterAddrFlight.Do(ctx, "master", func(shared context.Context) (interface{}, error) {
-		return c.masterAddrOnce(shared)
+		return c.masterAddrOnce(shared, preferenceDeadline)
 	})
 	if err != nil {
 		return "", err
@@ -1169,12 +1216,13 @@ func (c *sentinelFailover) MasterAddr(ctx context.Context) (string, error) {
 	return v.(string), nil
 }
 
-func (c *sentinelFailover) masterAddrOnce(ctx context.Context) (string, error) {
+func (c *sentinelFailover) masterAddrOnce(ctx context.Context, preferenceDeadline time.Time) (string, error) {
 	c.mu.RLock()
 	sentinel := c.sentinel
+	rediscover := c.rediscover
 	c.mu.RUnlock()
 
-	if sentinel != nil {
+	if sentinel != nil && rediscover == "" {
 		addr, err := c.getMasterAddr(ctx, sentinel)
 		if err != nil {
 			if isContextError(ctx.Err()) {
@@ -1191,6 +1239,10 @@ func (c *sentinelFailover) masterAddrOnce(ctx context.Context) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	rediscover = c.rediscover
+	if rediscover != "" && c.sentinel != nil {
+		_ = c.closeSentinel()
+	}
 	if c.sentinel != nil {
 		addr, err := c.getMasterAddr(ctx, c.sentinel)
 		if err != nil {
@@ -1220,53 +1272,87 @@ func (c *sentinelFailover) masterAddrOnce(ctx context.Context) (string, error) {
 		return "", errors.New("redis: no sentinels configured")
 	}
 
-	var (
-		masterAddr string
-		wg         sync.WaitGroup
-		once       sync.Once
-		errCh      = make(chan error, len(c.sentinelAddrs))
-	)
-
-	ctx, cancel := context.WithCancel(ctx)
+	type result struct {
+		index int
+		addr  string
+		err   error
+	}
+	clients := make([]*SentinelClient, len(c.sentinelAddrs))
+	results := make(chan result, len(clients))
+	var wg sync.WaitGroup
+	queryCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-
 	for i, sentinelAddr := range c.sentinelAddrs {
+		clients[i] = NewSentinelClient(c.opt.sentinelOptions(sentinelAddr))
 		wg.Add(1)
-		go func(i int, addr string) {
+		go func() {
 			defer wg.Done()
-			sentinelCli := NewSentinelClient(c.opt.sentinelOptions(addr))
-			addrVal, err := sentinelCli.GetMasterAddrByName(ctx, c.opt.MasterName).Result()
-			if err != nil {
-				internal.Logger.Printf(ctx, "sentinel: GetMasterAddrByName addr=%s, master=%q failed: %s",
-					addr, c.opt.MasterName, err)
-				_ = sentinelCli.Close()
-				errCh <- err
-				return
+			addr, err := c.getMasterAddr(queryCtx, clients[i])
+			if err != nil && queryCtx.Err() == nil {
+				internal.Logger.Printf(queryCtx, "sentinel: GetMasterAddrByName addr=%s, master=%q failed: %s", sentinelAddr, c.opt.MasterName, err)
 			}
-
-			once.Do(func() {
-				masterAddr = net.JoinHostPort(addrVal[0], addrVal[1])
-				// Push working sentinel to the top
-				c.sentinelAddrs[0], c.sentinelAddrs[i] = c.sentinelAddrs[i], c.sentinelAddrs[0]
-				c.setSentinel(ctx, sentinelCli)
-				internal.Logger.Printf(ctx, "sentinel: selected addr=%s masterAddr=%s", addr, masterAddr)
-				cancel()
-			})
-
-			if sentinelCli != c.sentinel {
-				_ = sentinelCli.Close()
-			}
-		}(i, sentinelAddr)
+			results <- result{index: i, addr: addr, err: err}
+		}()
 	}
 
+	selected, fallback := -1, result{index: -1}
+	var masterAddr string
+	var preferOther <-chan time.Time
+	errs := make([]error, 0, len(clients))
+collect:
+	for received := range clients {
+		var r result
+		select {
+		case r = <-results:
+		case <-ctx.Done():
+			break collect
+		case <-preferOther:
+			break collect
+		}
+		if r.err != nil {
+			errs = append(errs, r.err)
+			continue
+		}
+		if c.sentinelAddrs[r.index] == rediscover {
+			// Give peers a bounded preference once a usable fallback exists.
+			// Reserve time for selection and subscription within this budget.
+			fallback = r
+			if preferOther == nil && received+1 < len(clients) {
+				wait := 500 * time.Millisecond
+				if !preferenceDeadline.IsZero() {
+					wait = min(wait, time.Until(preferenceDeadline)/2)
+				}
+				timer := time.NewTimer(wait)
+				defer timer.Stop()
+				preferOther = timer.C
+			}
+			continue
+		}
+		selected, masterAddr = r.index, r.addr
+		break
+	}
+	if selected == -1 {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+		} else if fallback.index != -1 {
+			selected, masterAddr = fallback.index, fallback.addr
+		}
+	}
+	cancel()
+	for i, client := range clients {
+		if i != selected {
+			// Cancellation alone does not interrupt an established socket read.
+			// Close losing clients before joining their discovery goroutines.
+			_ = client.Close()
+		}
+	}
 	wg.Wait()
-	close(errCh)
-	if masterAddr != "" {
+	if selected != -1 {
+		c.rediscover = ""
+		c.sentinelAddrs[0], c.sentinelAddrs[selected] = c.sentinelAddrs[selected], c.sentinelAddrs[0]
+		c.setSentinel(ctx, clients[selected])
+		internal.Logger.Printf(ctx, "sentinel: selected addr=%s masterAddr=%s", c.sentinelAddrs[0], masterAddr)
 		return masterAddr, nil
-	}
-	errs := make([]error, 0, len(errCh))
-	for err := range errCh {
-		errs = append(errs, err)
 	}
 	return "", fmt.Errorf("redis: all sentinels specified in configuration are unreachable: %w", errors.Join(errs...))
 }
@@ -1416,27 +1502,64 @@ func parseReplicaAddrs(addrs []map[string]string, keepDisconnected bool) []strin
 	return nodes
 }
 
-func (c *sentinelFailover) trySwitchMaster(ctx context.Context, addr string) {
+func (c *sentinelFailover) trySwitchMaster(ctx context.Context, addr string) bool {
+	return c.switchMasterIfCurrent(ctx, addr, c.epoch.Load())
+}
+
+func (c *sentinelFailover) switchMasterIfCurrent(ctx context.Context, addr string, observed uint64) bool {
 	c.mu.RLock()
-	currentAddr := c.masterAddr //nolint:ifshort
+	unchanged := c.closed || c.epoch.Load() != observed || addr == c.masterAddr
 	c.mu.RUnlock()
-
-	if addr == currentAddr {
-		return
+	if unchanged {
+		return false
 	}
-
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if addr == c.masterAddr {
-		return
+	if c.closed || c.epoch.Load() != observed || addr == c.masterAddr {
+		c.mu.Unlock()
+		return false
 	}
 	c.masterAddr = addr
+	c.roleWarned = false
+	c.epoch.Add(1)
+	c.mu.Unlock()
+	internal.Logger.Printf(ctx, "sentinel: new master=%q addr=%q", c.opt.MasterName, addr)
+	c.cleanOldConnections(ctx)
+	return true
+}
 
-	internal.Logger.Printf(ctx, "sentinel: new master=%q addr=%q",
-		c.opt.MasterName, addr)
-	if c.onFailover != nil {
-		c.onFailover(ctx, addr)
+// rejectRole makes the next discovery prefer a different observer. Repeated
+// replies from an already retired source cannot disturb its replacement.
+func (c *sentinelFailover) rejectRole(ctx context.Context, generation uint64, role, addr string) {
+	c.mu.Lock()
+	if c.closed || c.epoch.Load() != generation {
+		c.mu.Unlock()
+		return
+	}
+	if c.sentinel != nil {
+		selected := c.sentinel.opt.Addr
+		c.rediscover = selected
+		if i := slices.Index(c.sentinelAddrs, selected); i >= 0 {
+			copy(c.sentinelAddrs[i:], c.sentinelAddrs[i+1:])
+			c.sentinelAddrs[len(c.sentinelAddrs)-1] = selected
+		}
+	}
+	warn := !c.roleWarned
+	c.roleWarned = true
+	c.epoch.Add(1)
+	c.mu.Unlock()
+	if warn {
+		internal.Logger.Printf(ctx, "sentinel: expected primary at %s, got role %q; rediscovering through Sentinels", addr, role)
+	}
+	c.cleanOldConnections(ctx)
+	c.enqueueReconcile()
+}
+
+func (c *sentinelFailover) cleanOldConnections(ctx context.Context) {
+	c.mu.RLock()
+	callback, ready, addr := c.onFailover, c.ready, c.masterAddr
+	c.mu.RUnlock()
+	if ready && callback != nil {
+		callback(ctx, addr)
 	}
 }
 
@@ -1478,31 +1601,60 @@ func (c *sentinelFailover) discoverSentinels(ctx context.Context) {
 }
 
 func (c *sentinelFailover) listen(pubsub *PubSub) {
-	ctx := context.TODO()
-
+	ctx := context.Background()
 	if c.onUpdate != nil {
 		c.onUpdate(ctx)
 	}
-
-	ch := pubsub.Channel()
-	for msg := range ch {
+	for msg := range pubsub.Channel() {
+		ctx = pubsub.getContext()
 		if msg.Channel == "+switch-master" {
-			parts := strings.Split(msg.Payload, " ")
-			if parts[0] != c.opt.MasterName {
-				internal.Logger.Printf(pubsub.getContext(), "sentinel: ignore addr for master=%q", parts[0])
+			parts := strings.Fields(msg.Payload)
+			if len(parts) != 5 || parts[0] != c.opt.MasterName {
 				continue
 			}
-			addr := net.JoinHostPort(parts[3], parts[4])
-			c.trySwitchMaster(pubsub.getContext(), addr)
+			c.trySwitchMaster(ctx, net.JoinHostPort(parts[3], parts[4]))
 		}
-
 		if c.onUpdate != nil {
 			c.onUpdate(ctx)
 		}
 	}
 }
 
-//------------------------------------------------------------------------------
+func (c *sentinelFailover) enqueueReconcile() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	if c.reconcileRunning {
+		c.reconcileAgain = true
+		return
+	}
+	c.reconcileRunning = true
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	c.reconcileCancel, c.reconcileDone = cancel, done
+	go func() {
+		defer close(done)
+		defer cancel()
+		for {
+			attemptCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+			observed := c.epoch.Load()
+			if addr, err := c.MasterAddr(attemptCtx); err == nil {
+				c.switchMasterIfCurrent(attemptCtx, addr, observed)
+			}
+			stop()
+			c.mu.Lock()
+			if c.closed || !c.reconcileAgain {
+				c.reconcileRunning = false
+				c.mu.Unlock()
+				return
+			}
+			c.reconcileAgain = false
+			c.mu.Unlock()
+		}
+	}()
+}
 
 // NewFailoverClusterClient returns a client that supports routing read-only commands
 // to a replica node.

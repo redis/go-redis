@@ -377,6 +377,20 @@ handles master/replica role changes on Sentinel-triggered failover, and its
 internal hash-slot calculation does not interfere with routing. Prefer it when
 `RouteByLatency` or `RouteRandomly` is needed.
 
+For primary-only failover clients, if `HELLO` returns a `role`, it must be
+`master`. This applies to RESP2 and RESP3, including clients without CSC.
+A data connection reporting another role is rejected before application commands
+are sent, and discovery prefers another Sentinel. Once the previously selected
+Sentinel supplies a fallback response, peers are preferred for at most 500ms or
+half the remaining context budget, whichever is shorter. If no peer succeeds in
+that window, discovery uses the fallback and still verifies the data connection's
+role.
+Exhausted acquisition retries return an error matching
+`ErrEndpointChanged`, with endpoint and role details when available.
+Internal Sentinel discovery honors context deadlines, including the current
+data-dial attempt's `DialTimeout`, even when data commands use
+`ContextTimeoutEnabled: false`.
+
 ### Client-side caching
 
 go-redis supports server-assisted client-side caching for standalone and Cluster clients.
