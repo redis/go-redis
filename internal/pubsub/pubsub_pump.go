@@ -2,6 +2,7 @@ package pubsub
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9/internal"
@@ -24,7 +25,7 @@ const (
 // send when the handle closes.
 func pump[T any](
 	events <-chan any, done <-chan struct{}, out chan T,
-	sendTimeout, logInterval time.Duration, filter func(any) (T, bool),
+	sendTimeout, logInterval time.Duration, drops *atomic.Uint64, filter func(any) (T, bool),
 ) {
 	var timer *time.Timer
 	if sendTimeout > 0 {
@@ -53,6 +54,9 @@ loop:
 		case <-done:
 			break loop
 		case <-timer.C:
+			if _, ok := ev.(*Message); ok {
+				drops.Add(1)
+			}
 			dropLog.Printf(context.TODO(),
 				"redis: pubsub: dropped a message to a slow consumer (send timed out after %s, see WithChannelSendTimeout)",
 				sendTimeout)

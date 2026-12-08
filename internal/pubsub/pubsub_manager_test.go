@@ -1053,6 +1053,12 @@ func TestManagerBacklogLimitDropsMessagesOnly(t *testing.T) {
 	// out before anything is read.
 	fsc.sendMessage(t, "message", "fence", "done")
 	recvMsg(t, fenceCh)
+	if dropped := h.Dropped(); dropped != 6 {
+		t.Fatalf("dropped %d messages, want 6 (confirmations do not count)", dropped)
+	}
+	if dropped := fence.Dropped(); dropped != 0 {
+		t.Fatalf("fence subscriber dropped %d messages, want 0", dropped)
+	}
 
 	var got []string
 	for range 5 {

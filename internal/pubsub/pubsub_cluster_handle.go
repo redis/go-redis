@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9/internal"
@@ -182,6 +183,9 @@ type clusterShardHandle struct {
 	closing chan struct{}
 	done    chan struct{}
 
+	// All parts share this count so it survives slot moves and part removal.
+	drops atomic.Uint64
+
 	// The lazily started consumer view over events (guarded by mu).
 	pump  pumpMode
 	msgCh chan *Message
@@ -228,6 +232,8 @@ func (h *clusterShardHandle) Events() <-chan any {
 	return h.events
 }
 
+func (h *clusterShardHandle) Dropped() uint64 { return h.drops.Load() }
+
 // Channel returns a Go channel carrying the messages of every part,
 // created on the first call. The buffer size and send timeout options
 // apply to this channel only; the connection options apply to every
@@ -254,7 +260,7 @@ func (h *clusterShardHandle) Channel(opt ...ChannelOption) <-chan *Message {
 	case pumpNone:
 		h.pump = pumpMessages
 		h.msgCh = make(chan *Message, cc.size)
-		go pump(h.events, h.done, h.msgCh, cc.sendTimeout, logInterval, messageFilter)
+		go pump(h.events, h.done, h.msgCh, cc.sendTimeout, logInterval, &h.drops, messageFilter)
 	}
 	return h.msgCh
 }
@@ -283,7 +289,7 @@ func (h *clusterShardHandle) ChannelWithSubscriptions(opt ...ChannelOption) <-ch
 	case pumpNone:
 		h.pump = pumpAll
 		h.allCh = make(chan any, cc.size)
-		go pump(h.events, h.done, h.allCh, cc.sendTimeout, logInterval, allEventsFilter)
+		go pump(h.events, h.done, h.allCh, cc.sendTimeout, logInterval, &h.drops, allEventsFilter)
 	}
 	return h.allCh
 }
@@ -703,7 +709,7 @@ func (h *clusterShardHandle) placeLocked(pl *placement) error {
 		}
 		pl.target = &shardPart{
 			addr:      pl.addr,
-			handle:    nm.NewHandle(),
+			handle:    nm.newHandle(&h.drops),
 			schannels: make(map[string]struct{}, len(pl.moved)),
 		}
 		pl.fresh, pl.nm = true, nm
@@ -849,7 +855,7 @@ func (h *clusterShardHandle) broadcastPart() (PubSuber, error) {
 
 	// Created with h.mu released (the manager's NewHandle takes its own
 	// lock), then published under it; a racing creator's handle is closed.
-	bh := h.m.broadcast.NewHandle()
+	bh := h.m.broadcast.newHandle(&h.drops)
 	h.mu.Lock()
 	if h.state != shardHandleOpen {
 		h.mu.Unlock()

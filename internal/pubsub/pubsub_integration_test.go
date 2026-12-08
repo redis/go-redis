@@ -552,3 +552,45 @@ func TestPubSubIntrospectionCommands(t *testing.T) {
 		t.Fatalf("PubSubShardChannels = %v, want [psint:sch]", schannels)
 	}
 }
+
+// TestPubSubDropped counts a blocked delivery for just that subscriber.
+func TestPubSubDropped(t *testing.T) {
+	client := newTestClient(t)
+	const topic = "ps:dropped"
+	slow := client.Subscribe(ctx, topic)
+	defer slow.Close()
+	fast := client.Subscribe(ctx, topic)
+	defer fast.Close()
+
+	// This client shares one Redis connection between both handles.
+	chSlow := slow.Channel(redis.WithChannelSize(1), redis.WithChannelSendTimeout(50*time.Millisecond))
+	chFast := fast.Channel(redis.WithChannelSize(2))
+	waitSubscribers(t, client, topic, 1)
+	for _, payload := range []string{"first", "second"} {
+		if err := client.Publish(ctx, topic, payload).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []string{"first", "second"} {
+		select {
+		case got := <-chFast:
+			if got == nil || got.Payload != want {
+				t.Fatalf("fast subscriber got %v, want %q", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("fast subscriber did not receive %q", want)
+		}
+	}
+	eventually(t, 5*time.Second, "slow subscriber to record one drop", func() bool { return slow.Dropped() == 1 })
+	select {
+	case got := <-chSlow:
+		if got == nil || got.Payload != "first" {
+			t.Fatalf("slow subscriber got %v, want first message", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow subscriber did not receive the first message")
+	}
+	if got := fast.Dropped(); got != 0 {
+		t.Fatalf("fast subscriber dropped %d messages, want 0", got)
+	}
+}

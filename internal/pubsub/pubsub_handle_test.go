@@ -447,6 +447,12 @@ func TestChannelSendTimeoutPerSubscriber(t *testing.T) {
 			t.Fatalf("blocking: got %q, want %q", msg.Payload, want)
 		}
 	}
+	if got := fast.Dropped(); got != 1 {
+		t.Fatalf("dropping subscriber lost %d messages, want 1", got)
+	}
+	if got := slow.Dropped(); got != 0 {
+		t.Fatalf("blocking subscriber lost %d messages, want 0", got)
+	}
 }
 
 // TestChannelSizeIgnoresNonPositive pins that WithChannelSize with a
