@@ -553,6 +553,13 @@ func (c *PubSub) newMessage(ctx context.Context, cn *pool.Conn, reply interface{
 	}
 }
 
+// isAuthReplyError reports whether err is a rejection that only AUTH
+// returns: WRONGPASS/NOAUTH, or the error for a password-only AUTH when
+// the default user has no password configured.
+func isAuthReplyError(err error) bool {
+	return IsAuthError(err) || strings.HasPrefix(err.Error(), "ERR AUTH ")
+}
+
 // ReceiveTimeout acts like Receive but returns an error if message
 // is not received in time. This is low-level API and in most cases
 // Channel should be used instead.
@@ -585,7 +592,12 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 		if err != nil {
 			if isRedisError(err) {
 				c.mu.Lock()
-				if c.authPending > 0 {
+				// Only an error that AUTH alone returns is taken as the
+				// reply to the pending in-place AUTH; any other error
+				// (e.g. NOPERM for a SUBSCRIBE) belongs to another
+				// command. AUTH is exempt from ACL checks, so it never
+				// fails with NOPERM.
+				if c.authPending > 0 && isAuthReplyError(err) {
 					c.authPending--
 					c.reconnect(ctx, err)
 					c.mu.Unlock()
