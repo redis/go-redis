@@ -1319,6 +1319,51 @@ func (r *Reader) ReadRawReplyWriteTo(w io.Writer) (int64, error) {
 	return r.readRawReplyWriteTo(w)
 }
 
+// writeRawBulkTo copies exactly n bytes through the reader's bounded buffer.
+// Unlike io.CopyN it does not allocate a LimitedReader for every bulk value.
+// The writer may use p only during Write, as required by io.Writer; callers that
+// retain a raw frame still own its storage. Never consume bytes beyond this body.
+func (r *Reader) writeRawBulkTo(w io.Writer, n int64) (int64, error) {
+	if n < 0 {
+		return 0, io.EOF
+	}
+	var written int64
+	for n > 0 {
+		available := r.rd.Buffered()
+		if available == 0 {
+			if _, err := r.rd.Peek(1); err != nil {
+				return written, err
+			}
+			available = r.rd.Buffered()
+		}
+		if int64(available) > n {
+			available = int(n)
+		}
+		p, err := r.rd.Peek(available)
+		if err != nil {
+			return written, err
+		}
+		nw, writeErr := w.Write(p)
+		// The body window has been read even if its writer fails, as with io.CopyN.
+		_, _ = r.rd.Discard(available)
+		if nw < 0 || nw > len(p) {
+			nw = 0
+			if writeErr == nil {
+				writeErr = fmt.Errorf("invalid Write result")
+			}
+		}
+		written += int64(nw)
+		if writeErr != nil {
+			return written, writeErr
+		}
+		if nw != len(p) {
+			return written, io.ErrShortWrite
+		}
+		n -= int64(nw)
+	}
+	return written, nil
+}
+
 func (r *Reader) readRawReplyWriteTo(w io.Writer) (int64, error) {
 	line, err := r.readLine()
 	if err != nil {
@@ -1356,7 +1401,7 @@ func (r *Reader) readRawReplyWriteTo(w io.Writer) (int64, error) {
 			}
 			return written, err
 		}
-		copied, err := io.CopyN(w, r.rd, int64(dataLen)+2)
+		copied, err := r.writeRawBulkTo(w, int64(dataLen)+2)
 		written += copied
 		return written, err
 
