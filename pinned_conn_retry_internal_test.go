@@ -38,6 +38,14 @@ func TestPinnedConnDropIsNotRetried(t *testing.T) {
 			defer cn.Close()
 			return cn.Ping(ctx).Err()
 		}},
+		{name: "Conn pipeline dropped on PING", replies: []string{helloOK}, run: func(ctx context.Context, rdb *Client) error {
+			cn := rdb.Conn()
+			defer cn.Close()
+			pipe := cn.Pipeline()
+			pipe.Ping(ctx)
+			_, err := pipe.Exec(ctx)
+			return err
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
