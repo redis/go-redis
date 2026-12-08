@@ -1340,6 +1340,31 @@ func TestFTSearchCmdReadReplyReturnZero(t *testing.T) {
 	}
 }
 
+// TestFTSearchCmdKeepsOptionsOfItsQuery validates that a RESP2 reply is parsed
+// with the options the command was built with, even if the caller changes the
+// options afterwards (for example to queue the next command of a pipeline).
+func TestFTSearchCmdKeepsOptionsOfItsQuery(t *testing.T) {
+	var captured Cmder
+	options := &FTSearchOptions{WithScores: true}
+	cmd := captureCmdable(&captured).FTSearchWithArgs(context.Background(), "idx", "hello", options)
+	options.WithScores = false
+
+	reply := "*4\r\n:1\r\n$5\r\ndoc:1\r\n$3\r\n0.5\r\n*2\r\n$1\r\nt\r\n$5\r\nhello\r\n"
+	if err := cmd.readReply(proto.NewReader(strings.NewReader(reply))); err != nil {
+		t.Fatalf("readReply() error = %v", err)
+	}
+	if len(cmd.val.Docs) != 1 {
+		t.Fatalf("Docs count = %d, want 1", len(cmd.val.Docs))
+	}
+	doc := cmd.val.Docs[0]
+	if doc.Score == nil || *doc.Score != 0.5 {
+		t.Errorf("Score = %v, want 0.5", doc.Score)
+	}
+	if doc.Fields["t"] != "hello" {
+		t.Errorf("Fields = %v, want t=hello", doc.Fields)
+	}
+}
+
 // TestFTAggregateRESP2AndRESP3Equivalence validates that RESP2 and RESP3 parsing
 // produce semantically equivalent results for FT.AGGREGATE
 func TestFTAggregateRESP2AndRESP3Equivalence(t *testing.T) {
