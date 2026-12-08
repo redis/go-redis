@@ -475,7 +475,7 @@ func TestHandleMoving_NullEndpointQueueFailureUntracksMovingOperation(t *testing
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if conn.GetStateMachine().GetState() == pool.StateUnusable {
+		if conn.GetStateMachine().GetState() == pool.StateUnusable && manager.GetActiveOperationCount() == 0 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
