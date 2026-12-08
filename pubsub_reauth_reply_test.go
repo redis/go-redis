@@ -135,28 +135,40 @@ func TestPubSubReAuthIgnoresUnrelatedErrorReply(t *testing.T) {
 	}
 }
 
-// A rejected in-place AUTH (WRONGPASS) must still replace the connection:
-// the connection keeps the old credentials otherwise.
+// A rejected in-place AUTH must still replace the connection: the
+// connection keeps the old credentials otherwise, and authPending must not
+// stay set for a reply that was already read.
 func TestPubSubReAuthReconnectsOnAuthErrorReply(t *testing.T) {
-	ps, cn, server, dials := authPendingPubSub(t)
+	for _, tc := range []struct {
+		name  string
+		reply string
+	}{
+		{"WRONGPASS", "WRONGPASS invalid username-password pair or user is disabled."},
+		// A password-only AUTH when the default user has no password.
+		{"ERR AUTH", "ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ps, cn, server, dials := authPendingPubSub(t)
 
-	writeFrames(server, "-WRONGPASS invalid username-password pair or user is disabled.\r\n")
+			writeFrames(server, "-"+tc.reply+"\r\n")
 
-	_, err := ps.ReceiveTimeout(context.Background(), time.Second)
-	if !IsAuthError(err) {
-		t.Fatalf("ReceiveTimeout err = %v, want the WRONGPASS reply", err)
-	}
+			_, err := ps.ReceiveTimeout(context.Background(), time.Second)
+			if err == nil || err.Error() != tc.reply {
+				t.Fatalf("ReceiveTimeout err = %v, want %q", err, tc.reply)
+			}
 
-	ps.mu.Lock()
-	sameConn := ps.cn == cn
-	ps.mu.Unlock()
-	if sameConn || dials() != 2 {
-		t.Fatalf("WRONGPASS reply did not reconnect (same conn = %v, dials = %d)", sameConn, dials())
-	}
-	if !cn.IsClosed() {
-		t.Fatal("rejected connection was not closed")
-	}
-	if got := pubSubAuthPending(ps); got != 0 {
-		t.Fatalf("authPending after WRONGPASS = %d, want 0", got)
+			ps.mu.Lock()
+			sameConn := ps.cn == cn
+			ps.mu.Unlock()
+			if sameConn || dials() != 2 {
+				t.Fatalf("AUTH error reply did not reconnect (same conn = %v, dials = %d)", sameConn, dials())
+			}
+			if !cn.IsClosed() {
+				t.Fatal("rejected connection was not closed")
+			}
+			if got := pubSubAuthPending(ps); got != 0 {
+				t.Fatalf("authPending after AUTH error = %d, want 0", got)
+			}
+		})
 	}
 }
