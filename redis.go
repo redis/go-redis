@@ -1562,7 +1562,7 @@ var errConnUnusable = errors.New("redis: connection unusable (reply stream desyn
 
 func (c *baseClient) releaseConn(ctx context.Context, cn *pool.Conn, err error) {
 	if limiter := c.limiter(); limiter != nil {
-		limiter.ReportResult(err)
+		limiter.ReportResult(unwrapPendingReply(err))
 	}
 	c.releaseConnToPool(ctx, c.connPool, cn, err)
 }
@@ -1607,6 +1607,26 @@ func wrapServingEndpoint(cn *pool.Conn, err error) error {
 	return &errWithServingEndpoint{endpoint: ep, err: err}
 }
 
+// errPendingReply marks a context-deadline read error that fired before any
+// reply byte arrived: the server still owes exactly one whole reply and the
+// reader sits on a frame boundary, so releaseConnToPool may drain the conn
+// instead of closing it. It only travels from the command read to the release
+// in withConn, which hands callers the bare error.
+type errPendingReply struct {
+	err error
+}
+
+func (e *errPendingReply) Error() string { return e.err.Error() }
+
+func (e *errPendingReply) Unwrap() error { return e.err }
+
+func unwrapPendingReply(err error) error {
+	if e, ok := err.(*errPendingReply); ok {
+		return e.err
+	}
+	return err
+}
+
 // releaseConnToPool returns a conn to p after a command or pipeline ran on
 // it: bad conns are Removed, pending push notifications are drained (a
 // mid-frame drain failure also Removes — the reply stream may be
@@ -1623,11 +1643,14 @@ func (c *baseClient) releaseConnToPool(ctx context.Context, p pool.Pooler, cn *p
 	if ep := cn.ServingEndpoint(); ep != "" {
 		connAddr = ep
 	}
-	if replies := cn.TakePendingReplies(); replies > 0 && c.canDrainOnRelease(p, cn, err) {
-		// The conn stays checked out, holding its pool turn, until the drain
-		// either Puts it back or Removes it.
-		go c.drainAndRelease(p, cn, replies, err)
-		return
+	if pending, ok := err.(*errPendingReply); ok {
+		err = pending.err
+		if c.canDrainOnRelease(p, cn, err) {
+			// The conn stays checked out, holding its pool turn, until the drain
+			// either Puts it back or Removes it.
+			go c.drainAndRelease(p, cn, 1, err)
+			return
+		}
 	}
 	if isBadConn(err, false, connAddr) || errors.Is(err, errConnUnusable) {
 		p.Remove(ctx, cn, err)
@@ -1825,7 +1848,9 @@ func (c *baseClient) withConn(
 
 	fnErr = fn(ctx, cn)
 
-	return fnErr
+	// releaseConn (deferred above) still sees an errPendingReply; callers,
+	// retry logic and hooks get the read error itself.
+	return unwrapPendingReply(fnErr)
 }
 
 // withPipelineConn executes fn with a connection from the pipeline pool when
@@ -2557,7 +2582,7 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 			if canDrain && cn.BytesRead() == readStart && isContextDeadlineError(readErr) {
 				// The deadline fired before any reply byte arrived: the server still
 				// owes exactly this one reply and the reader is on a frame boundary.
-				cn.SetPendingReplies(1)
+				return &errPendingReply{err: readErr}
 			}
 			// Carry the held connection's logical endpoint with hostless redirects
 			// so ClusterClient can resolve them after release (#4233 review).
