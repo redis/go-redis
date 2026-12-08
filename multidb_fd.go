@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 
 	imultidb "github.com/redis/go-redis/v9/internal/multidb"
 )
@@ -65,9 +64,9 @@ type multidbFDRouter struct {
 	// on its context while a drain holds it) serializes lane switches and hd
 	// writes; hd is atomic so len can read it without waiting out a lane
 	// switch's drain.
-	lane    atomic.Pointer[AutoPipeliner]
+	lane    apPointer
 	laneSem chan struct{}
-	hd      atomic.Pointer[AutoPipeliner]
+	hd      apPointer
 	hdCfg   AutoPipelineOptions
 
 	// removeHooks holds the members this router registered an onRemove hook
