@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 )
 
 // PoolHook defines the interface for connection lifecycle hooks.
@@ -33,16 +34,28 @@ type PoolHook interface {
 }
 
 // PoolHookManager manages multiple pool hooks.
+//
+// Mutations copy the slice and publish an immutable snapshot atomically so
+// concurrent ProcessOnGet, ProcessOnPut, and ProcessOnRemove calls iterate
+// lock-free without racing with AddHook or RemoveHook.
 type PoolHookManager struct {
-	hooks   []PoolHook
-	hooksMu sync.RWMutex
+	hooks   atomic.Pointer[[]PoolHook]
+	hooksMu sync.Mutex
 }
 
 // NewPoolHookManager creates a new pool hook manager.
 func NewPoolHookManager() *PoolHookManager {
-	return &PoolHookManager{
-		hooks: make([]PoolHook, 0),
+	phm := &PoolHookManager{}
+	empty := make([]PoolHook, 0)
+	phm.hooks.Store(&empty)
+	return phm
+}
+
+func (phm *PoolHookManager) loadHooks() []PoolHook {
+	if hooks := phm.hooks.Load(); hooks != nil {
+		return *hooks
 	}
+	return nil
 }
 
 // AddHook adds a pool hook to the manager.
@@ -50,19 +63,27 @@ func NewPoolHookManager() *PoolHookManager {
 func (phm *PoolHookManager) AddHook(hook PoolHook) {
 	phm.hooksMu.Lock()
 	defer phm.hooksMu.Unlock()
-	phm.hooks = append(phm.hooks, hook)
+
+	oldHooks := phm.loadHooks()
+	newHooks := make([]PoolHook, len(oldHooks)+1)
+	copy(newHooks, oldHooks)
+	newHooks[len(oldHooks)] = hook
+	phm.hooks.Store(&newHooks)
 }
 
-// RemoveHook removes a pool hook from the manager.
+// RemoveHook removes a pool hook from the manager while preserving the
+// registration order of remaining hooks.
 func (phm *PoolHookManager) RemoveHook(hook PoolHook) {
 	phm.hooksMu.Lock()
 	defer phm.hooksMu.Unlock()
 
-	for i, h := range phm.hooks {
+	oldHooks := phm.loadHooks()
+	for i, h := range oldHooks {
 		if h == hook {
-			// Remove hook by swapping with last element and truncating
-			phm.hooks[i] = phm.hooks[len(phm.hooks)-1]
-			phm.hooks = phm.hooks[:len(phm.hooks)-1]
+			newHooks := make([]PoolHook, len(oldHooks)-1)
+			copy(newHooks, oldHooks[:i])
+			copy(newHooks[i:], oldHooks[i+1:])
+			phm.hooks.Store(&newHooks)
 			break
 		}
 	}
@@ -71,12 +92,9 @@ func (phm *PoolHookManager) RemoveHook(hook PoolHook) {
 // ProcessOnGet calls all OnGet hooks in order.
 // If any hook returns an error, processing stops and the error is returned.
 func (phm *PoolHookManager) ProcessOnGet(ctx context.Context, conn *Conn, isNewConn bool) (acceptConn bool, err error) {
-	// Copy slice reference while holding lock (fast)
-	phm.hooksMu.RLock()
-	hooks := phm.hooks
-	phm.hooksMu.RUnlock()
+	// Load immutable snapshot lock-free; hooks run outside any manager lock.
+	hooks := phm.loadHooks()
 
-	// Call hooks without holding lock (slow operations)
 	for _, hook := range hooks {
 		acceptConn, err := hook.OnGet(ctx, conn, isNewConn)
 		if err != nil {
@@ -93,14 +111,11 @@ func (phm *PoolHookManager) ProcessOnGet(ctx context.Context, conn *Conn, isNewC
 // ProcessOnPut calls all OnPut hooks in order.
 // The first hook that returns shouldRemove=true or shouldPool=false will stop processing.
 func (phm *PoolHookManager) ProcessOnPut(ctx context.Context, conn *Conn) (shouldPool bool, shouldRemove bool, err error) {
-	// Copy slice reference while holding lock (fast)
-	phm.hooksMu.RLock()
-	hooks := phm.hooks
-	phm.hooksMu.RUnlock()
+	// Load immutable snapshot lock-free; hooks run outside any manager lock.
+	hooks := phm.loadHooks()
 
 	shouldPool = true // Default to pooling the connection
 
-	// Call hooks without holding lock (slow operations)
 	for _, hook := range hooks {
 		hookShouldPool, hookShouldRemove, hookErr := hook.OnPut(ctx, conn)
 
@@ -123,12 +138,9 @@ func (phm *PoolHookManager) ProcessOnPut(ctx context.Context, conn *Conn) (shoul
 
 // ProcessOnRemove calls all OnRemove hooks in order.
 func (phm *PoolHookManager) ProcessOnRemove(ctx context.Context, conn *Conn, reason error) {
-	// Copy slice reference while holding lock (fast)
-	phm.hooksMu.RLock()
-	hooks := phm.hooks
-	phm.hooksMu.RUnlock()
+	// Load immutable snapshot lock-free; hooks run outside any manager lock.
+	hooks := phm.loadHooks()
 
-	// Call hooks without holding lock (slow operations)
 	for _, hook := range hooks {
 		hook.OnRemove(ctx, conn, reason)
 	}
@@ -136,30 +148,25 @@ func (phm *PoolHookManager) ProcessOnRemove(ctx context.Context, conn *Conn, rea
 
 // GetHookCount returns the number of registered hooks (for testing).
 func (phm *PoolHookManager) GetHookCount() int {
-	phm.hooksMu.RLock()
-	defer phm.hooksMu.RUnlock()
-	return len(phm.hooks)
+	return len(phm.loadHooks())
 }
 
 // GetHooks returns a copy of all registered hooks.
 func (phm *PoolHookManager) GetHooks() []PoolHook {
-	phm.hooksMu.RLock()
-	defer phm.hooksMu.RUnlock()
-
-	hooks := make([]PoolHook, len(phm.hooks))
-	copy(hooks, phm.hooks)
+	cur := phm.loadHooks()
+	hooks := make([]PoolHook, len(cur))
+	copy(hooks, cur)
 	return hooks
 }
 
 // Clone creates a copy of the hook manager with the same hooks.
 // This is used for lock-free atomic updates of the hook manager.
 func (phm *PoolHookManager) Clone() *PoolHookManager {
-	phm.hooksMu.RLock()
-	defer phm.hooksMu.RUnlock()
+	cur := phm.loadHooks()
+	copied := make([]PoolHook, len(cur))
+	copy(copied, cur)
 
-	newManager := &PoolHookManager{
-		hooks: make([]PoolHook, len(phm.hooks)),
-	}
-	copy(newManager.hooks, phm.hooks)
+	newManager := &PoolHookManager{}
+	newManager.hooks.Store(&copied)
 	return newManager
 }

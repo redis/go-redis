@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -598,4 +599,282 @@ func TestPoolCloseInvokesOnRemove(t *testing.T) {
 			t.Errorf("OnRemove call %d reason = %v, want ErrClosed", i, h.reasons[i])
 		}
 	}
+}
+
+type orderRecordingHook struct {
+	name  string
+	mu    *sync.Mutex
+	order *[]string
+}
+
+func (h *orderRecordingHook) record() {
+	h.mu.Lock()
+	*h.order = append(*h.order, h.name)
+	h.mu.Unlock()
+}
+
+func (h *orderRecordingHook) OnGet(context.Context, *Conn, bool) (bool, error) {
+	h.record()
+	return true, nil
+}
+
+func (h *orderRecordingHook) OnPut(context.Context, *Conn) (bool, bool, error) {
+	h.record()
+	return true, false, nil
+}
+
+func (h *orderRecordingHook) OnRemove(context.Context, *Conn, error) {
+	h.record()
+}
+
+// TestPoolHookManagerRemovePreservesOrder verifies that removing a hook
+// preserves the registration order of the remaining hooks for both direct
+// PoolHookManager callers and ConnPool.RemovePoolHook.
+func TestPoolHookManagerRemovePreservesOrder(t *testing.T) {
+	t.Run("PoolHookManager", func(t *testing.T) {
+		var mu sync.Mutex
+		var order []string
+		h1 := &orderRecordingHook{name: "h1", mu: &mu, order: &order}
+		h2 := &orderRecordingHook{name: "h2", mu: &mu, order: &order}
+		h3 := &orderRecordingHook{name: "h3", mu: &mu, order: &order}
+
+		manager := NewPoolHookManager()
+		manager.AddHook(h1)
+		manager.AddHook(h2)
+		manager.AddHook(h3)
+		manager.RemoveHook(h1)
+
+		want := []string{"h2", "h3"}
+		ctx := context.Background()
+		conn := &Conn{}
+
+		order = nil
+		if accept, err := manager.ProcessOnGet(ctx, conn, false); err != nil || !accept {
+			t.Fatalf("ProcessOnGet = (%v, %v), want (true, nil)", accept, err)
+		}
+		if !reflect.DeepEqual(order, want) {
+			t.Fatalf("ProcessOnGet order = %v, want %v", order, want)
+		}
+
+		order = nil
+		if shouldPool, shouldRemove, err := manager.ProcessOnPut(ctx, conn); err != nil || !shouldPool || shouldRemove {
+			t.Fatalf("ProcessOnPut = (%v, %v, %v), want (true, false, nil)", shouldPool, shouldRemove, err)
+		}
+		if !reflect.DeepEqual(order, want) {
+			t.Fatalf("ProcessOnPut order = %v, want %v", order, want)
+		}
+
+		order = nil
+		manager.ProcessOnRemove(ctx, conn, nil)
+		if !reflect.DeepEqual(order, want) {
+			t.Fatalf("ProcessOnRemove order = %v, want %v", order, want)
+		}
+	})
+
+	t.Run("ConnPool", func(t *testing.T) {
+		p := NewConnPool(&Options{
+			Dialer: func(ctx context.Context) (net.Conn, error) {
+				c, _ := net.Pipe()
+				return c, nil
+			},
+			PoolSize:           1,
+			MaxConcurrentDials: 1,
+			DialTimeout:        time.Second,
+			PoolTimeout:        time.Second,
+		})
+		defer p.Close()
+
+		var mu sync.Mutex
+		var order []string
+		h1 := &orderRecordingHook{name: "h1", mu: &mu, order: &order}
+		h2 := &orderRecordingHook{name: "h2", mu: &mu, order: &order}
+		h3 := &orderRecordingHook{name: "h3", mu: &mu, order: &order}
+
+		p.AddPoolHook(h1)
+		p.AddPoolHook(h2)
+		p.AddPoolHook(h3)
+		p.RemovePoolHook(h1)
+
+		ctx := context.Background()
+		cn, err := p.Get(ctx)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		want := []string{"h2", "h3"}
+		if !reflect.DeepEqual(order, want) {
+			t.Fatalf("ConnPool Get hook order = %v, want %v", order, want)
+		}
+		p.Put(ctx, cn)
+	})
+}
+
+type rendezvousHook struct {
+	name    string
+	entered chan struct{}
+	release chan struct{}
+	mu      *sync.Mutex
+	seen    *[]string
+}
+
+func (h *rendezvousHook) step() {
+	if h.entered != nil {
+		close(h.entered)
+	}
+	if h.release != nil {
+		<-h.release
+	}
+	h.mu.Lock()
+	*h.seen = append(*h.seen, h.name)
+	h.mu.Unlock()
+}
+
+func (h *rendezvousHook) OnGet(context.Context, *Conn, bool) (bool, error) {
+	h.step()
+	return true, nil
+}
+
+func (h *rendezvousHook) OnPut(context.Context, *Conn) (bool, bool, error) {
+	h.step()
+	return true, false, nil
+}
+
+func (h *rendezvousHook) OnRemove(context.Context, *Conn, error) {
+	h.step()
+}
+
+// TestPoolHookManagerConcurrentProcessAndMutate verifies that ProcessOnGet,
+// ProcessOnPut, and ProcessOnRemove iterate an immutable snapshot and do not
+// race with concurrent RemoveHook/AddHook mutations or observe mutated elements
+// mid-iteration.
+func TestPoolHookManagerConcurrentProcessAndMutate(t *testing.T) {
+	ctx := context.Background()
+	conn := &Conn{}
+
+	cases := []struct {
+		name string
+		run  func(*PoolHookManager)
+	}{
+		{
+			name: "ProcessOnGet",
+			run: func(m *PoolHookManager) {
+				if accept, err := m.ProcessOnGet(ctx, conn, false); err != nil || !accept {
+					t.Errorf("ProcessOnGet = (%v, %v), want (true, nil)", accept, err)
+				}
+			},
+		},
+		{
+			name: "ProcessOnPut",
+			run: func(m *PoolHookManager) {
+				if shouldPool, shouldRemove, err := m.ProcessOnPut(ctx, conn); err != nil || !shouldPool || shouldRemove {
+					t.Errorf("ProcessOnPut = (%v, %v, %v), want (true, false, nil)", shouldPool, shouldRemove, err)
+				}
+			},
+		},
+		{
+			name: "ProcessOnRemove",
+			run: func(m *PoolHookManager) {
+				m.ProcessOnRemove(ctx, conn, nil)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var seen []string
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+
+			h1 := &rendezvousHook{name: "h1", entered: entered, release: release, mu: &mu, seen: &seen}
+			h2 := &rendezvousHook{name: "h2", mu: &mu, seen: &seen}
+			h3 := &rendezvousHook{name: "h3", mu: &mu, seen: &seen}
+
+			manager := NewPoolHookManager()
+			manager.AddHook(h1)
+			manager.AddHook(h2)
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				tc.run(manager)
+			}()
+
+			<-entered
+			// Mutate the manager while the iterator is paused between elements.
+			// On the old in-place slice implementation, RemoveHook+AddHook
+			// overwrote the backing array shared with the active iterator.
+			manager.RemoveHook(h1)
+			manager.AddHook(h3)
+			close(release)
+			<-done
+
+			want := []string{"h1", "h2"}
+			mu.Lock()
+			got := append([]string(nil), seen...)
+			mu.Unlock()
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("in-flight %s saw %v, want snapshot %v", tc.name, got, want)
+			}
+		})
+	}
+}
+
+type noopPoolHook struct{}
+
+func (*noopPoolHook) OnGet(context.Context, *Conn, bool) (bool, error) { return true, nil }
+func (*noopPoolHook) OnPut(context.Context, *Conn) (bool, bool, error) { return true, false, nil }
+func (*noopPoolHook) OnRemove(context.Context, *Conn, error)           {}
+
+// TestPoolHookManagerConcurrentRace exercises concurrent reads (ProcessOnGet,
+// ProcessOnPut, ProcessOnRemove, GetHooks, GetHookCount, Clone) against
+// concurrent AddHook/RemoveHook mutations under -race.
+func TestPoolHookManagerConcurrentRace(t *testing.T) {
+	ctx := context.Background()
+	conn := &Conn{}
+
+	manager := NewPoolHookManager()
+	h1 := &noopPoolHook{}
+	h2 := &noopPoolHook{}
+	h3 := &noopPoolHook{}
+	manager.AddHook(h1)
+	manager.AddHook(h2)
+
+	stop := make(chan struct{})
+	var writerWg sync.WaitGroup
+	writerWg.Add(1)
+	go func() {
+		defer writerWg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				manager.RemoveHook(h1)
+				manager.AddHook(h3)
+				manager.RemoveHook(h3)
+				manager.AddHook(h1)
+			}
+		}
+	}()
+
+	var readersWg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		readersWg.Add(1)
+		go func() {
+			defer readersWg.Done()
+			for j := 0; j < 1000; j++ {
+				_, _ = manager.ProcessOnGet(ctx, conn, false)
+				_, _, _ = manager.ProcessOnPut(ctx, conn)
+				manager.ProcessOnRemove(ctx, conn, nil)
+				_ = manager.GetHookCount()
+				_ = manager.GetHooks()
+				_ = manager.Clone()
+			}
+		}()
+	}
+
+	readersWg.Wait()
+	close(stop)
+	writerWg.Wait()
 }
