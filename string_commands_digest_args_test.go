@@ -8,11 +8,17 @@ import (
 )
 
 // A zero MatchDigest cannot be told apart from an unset one, so SetArgs and
-// DelExArgs must fail without sending the command.
+// DelExArgs must fail without sending the command. The failed command is still
+// reported to the process hook so a pipeline records it; the client then
+// short-circuits it without a round trip (see
+// TestPipelineClientValidationErrorsAreReported).
 func TestDigestConditionRejectsZeroDigest(t *testing.T) {
 	ctx := context.Background()
-	sent := 0
-	c := cmdable(func(_ context.Context, _ Cmder) error { sent++; return nil })
+	var delivered []Cmder
+	c := cmdable(func(_ context.Context, cmd Cmder) error {
+		delivered = append(delivered, cmd)
+		return cmd.Err()
+	})
 
 	cases := []struct {
 		name string
@@ -28,8 +34,13 @@ func TestDigestConditionRejectsZeroDigest(t *testing.T) {
 			t.Errorf("%s: err = %v, want %v", tc.name, err, errZeroMatchDigest)
 		}
 	}
-	if sent != 0 {
-		t.Errorf("sent %d commands, want 0", sent)
+	if len(delivered) != len(cases) {
+		t.Fatalf("reported %d commands to the process hook, want %d", len(delivered), len(cases))
+	}
+	for i, cmd := range delivered {
+		if !errors.Is(cmd.Err(), errZeroMatchDigest) {
+			t.Errorf("reported command %d: err = %v, want %v", i, cmd.Err(), errZeroMatchDigest)
+		}
 	}
 }
 

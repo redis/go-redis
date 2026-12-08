@@ -2204,6 +2204,14 @@ func (ap *AutoPipeliner) submitToken(ctx context.Context, cmd Cmder, token fdOut
 		}
 		return f
 	}
+	// A command rejected client-side before submission carries its error
+	// already; do not queue (and so do not send) it. The builders still submit
+	// it so the failure is observable through the typed command surface. Only
+	// the explicit marker counts, not an error left by an earlier call.
+	if cmd.base().preFailed && cmd.rawErr() != nil {
+		resetAutoPipelineCommand(cmd)
+		return finish(AutoFuture{cmd: cmd, batch: completedBatch})
+	}
 	// Validate routing even for commands that independently require diversion.
 	// A blocking command must not bypass the cluster's fan-out ordering check.
 	diverted := false

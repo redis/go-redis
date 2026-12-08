@@ -65,6 +65,8 @@ func (c cmdable) BitCount(ctx context.Context, key string, bitCount *BitCount) *
 				!strings.EqualFold(bitCount.Unit, BitCountIndexBit) {
 				cmd := NewIntCmd(ctx)
 				cmd.SetErr(errors.New("redis: invalid bitcount index"))
+				cmd.base().preFailed = true
+				_ = c(ctx, cmd)
 				return cmd
 			}
 			args = append(args, bitCount.Unit)
@@ -150,6 +152,8 @@ func (c cmdable) BitPos(ctx context.Context, key string, bit int64, pos ...int64
 	default:
 		cmd := NewIntCmd(ctx)
 		cmd.SetErr(errors.New("too many arguments"))
+		cmd.base().preFailed = true
+		_ = c(ctx, cmd)
 		return cmd
 	}
 	cmd := NewIntCmd(ctx, args...)
@@ -238,9 +242,11 @@ func (c cmdable) BitFieldRO(ctx context.Context, key string, values ...interface
 	args[0] = "BITFIELD_RO"
 	args[1] = key
 	if len(values)%2 != 0 {
-		c := NewIntSliceCmd(ctx)
-		c.SetErr(errors.New("BitFieldRO: invalid number of arguments, must be even"))
-		return c
+		cmd := NewIntSliceCmd(ctx)
+		cmd.SetErr(errors.New("BitFieldRO: invalid number of arguments, must be even"))
+		cmd.base().preFailed = true
+		_ = c(ctx, cmd)
+		return cmd
 	}
 	for i := 0; i < len(values); i += 2 {
 		args = append(args, "GET", values[i], values[i+1])
