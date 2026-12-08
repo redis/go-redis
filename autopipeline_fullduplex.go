@@ -992,7 +992,7 @@ func (fd *fdEngine) submitToken(ctx context.Context, cmd Cmder, token fdOutcomeT
 	// With process hooks installed, run the chain on a per-command host goroutine
 	// (see hostHook). Hooks are added before the client serves traffic, so the host
 	// loads live hook state like the synchronous path. hookCount is one atomic load.
-	if fd.ap.pipeliner.hookCount() > 0 {
+	if fd.hasHooks() {
 		hookDone = make(chan struct{})
 	}
 	// Hook-free blocking face: the batch is a single-waiter completion signal
@@ -1097,8 +1097,18 @@ func (fd *fdEngine) submitToken(ctx context.Context, cmd Cmder, token fdOutcomeT
 	}
 }
 
+// hasHooks reports whether commands need a hook host: the client has process
+// hooks, or the owner does (fdOuterHooks).
+func (fd *fdEngine) hasHooks() bool {
+	if fd.ap.pipeliner.hookCount() > 0 {
+		return true
+	}
+	outer := fd.ap.config.fdOuterHooks
+	return outer != nil && outer.hookCount() > 0
+}
+
 // hostHook runs the user process-hook chain for one full-duplex command on its
-// own goroutine, started only when hookCount()>0. The chain starts at ≈ submit
+// own goroutine, started only when hasHooks(). The chain starts at ≈ submit
 // time and its next() blocks until the reader (or a failure/close path) signals
 // hookDone, so an observing hook spans the command's real write→reply latency and
 // a hook that rewrites the result is honored before the waiter wakes. Each
@@ -1149,12 +1159,21 @@ func (fd *fdEngine) hostHook(ctx context.Context, cmd Cmder, b *apBatch, hookDon
 			b.close()
 		}
 	}()
-	err := fd.ap.pipeliner.withProcessHook(ctx, cmd, func(context.Context, Cmder) error {
+	wait := func(context.Context, Cmder) error {
 		<-hookDone // reply landed (or the command was failed)
 		awaited = true
 		return cmd.rawErr() // direct read: cmd.Err() would await batch.done, which
 		//                     this goroutine itself closes below → self-deadlock.
-	})
+	}
+	var err error
+	if outer := fd.ap.config.fdOuterHooks; outer != nil {
+		// Cluster child: the ClusterClient's hooks wrap the node client's.
+		err = outer.withProcessHook(ctx, cmd, func(ctx context.Context, cmd Cmder) error {
+			return fd.ap.pipeliner.withProcessHook(ctx, cmd, wait)
+		})
+	} else {
+		err = fd.ap.pipeliner.withProcessHook(ctx, cmd, wait)
+	}
 	// A hook that SHORT-CIRCUITS (returns without calling next) never received
 	// hookDone, but the command is already on the wire and the reader will still
 	// write into cmd: await that before releasing the caller. The command still
