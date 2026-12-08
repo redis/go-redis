@@ -1314,6 +1314,7 @@ func (r *Reader) readRawReplyBuf(buf []byte) ([]byte, error) {
 var crlf = []byte{'\r', '\n'}
 
 // ReadRawReplyWriteTo streams the next RESP reply directly to w without intermediate allocations.
+// The writer must not retain the byte slices passed to Write.
 // Returns the number of bytes written and any error encountered.
 func (r *Reader) ReadRawReplyWriteTo(w io.Writer) (int64, error) {
 	return r.readRawReplyWriteTo(w)
