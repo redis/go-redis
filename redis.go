@@ -1104,10 +1104,26 @@ func (opt *Options) sendAuth(username, password string) bool {
 	return password != "" || (username != "" && opt.AuthEmptyPassword)
 }
 
+// connInitKey marks the context of a connection's handshake (see IsConnInit).
+type connInitKey struct{}
+
+// IsConnInit reports whether ctx is the context of a new connection's
+// handshake: HELLO, AUTH, SELECT, CLIENT SETINFO and the other commands the
+// client sends before the connection serves commands, and OnConnect. Process
+// hooks see these commands too; a hook can use IsConnInit to tell them apart
+// from application commands, for example to keep them out of traces.
+//
+// It holds on every path that opens a connection, including full-duplex
+// autopipelining, where the handshake does not run inside the hook chain of
+// the command that triggered it.
+func IsConnInit(ctx context.Context) bool {
+	return ctx.Value(connInitKey{}) != nil
+}
+
 func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 	// Dial paths such as PubSub do not pass through command submission.
 	// Handshake commands and OnConnect must not inherit application cache intent.
-	ctx = cscUnmarkedContext(ctx)
+	ctx = context.WithValue(cscUnmarkedContext(ctx), connInitKey{}, true)
 	// This function is called in two scenarios:
 	// 1. First-time init: Connection is in CREATED state (from pool.Get())
 	//    - We need to transition CREATED → INITIALIZING and do the initialization
