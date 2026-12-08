@@ -36,9 +36,9 @@ module example.com/importsize
 go ${go_version}
 
 require github.com/redis/go-redis/v9 v9.0.0
-
-replace github.com/redis/go-redis/v9 => ${repo_root}
 EOF
+# go mod edit quotes the path if needed (for example, if it has spaces).
+(cd "${work_dir}" && go mod edit -replace "github.com/redis/go-redis/v9=${repo_root}")
 
 cat > "${work_dir}/importsize.go" <<'EOF'
 package importsize
