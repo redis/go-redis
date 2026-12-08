@@ -363,6 +363,14 @@ func (c *PubSub) ReceiveMessage(ctx context.Context) (*Message, error) {
 	}
 }
 
+// Dropped returns the number of messages discarded for this subscriber
+// because its backlog was full or its channel send timed out. The count
+// is cumulative across reconnects. It does not count subscription events
+// or messages that never reached the client.
+func (c *PubSub) Dropped() uint64 {
+	return c.handle.Dropped()
+}
+
 // Channel returns a Go channel for concurrently receiving messages.
 // The channel is closed together with the PubSub. A message the
 // consumer does not take within the send timeout (see

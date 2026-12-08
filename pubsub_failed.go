@@ -31,6 +31,8 @@ func (f *failedPubSuber) opErr() error {
 	return f.err
 }
 
+func (f *failedPubSuber) Dropped() uint64 { return 0 }
+
 // Events yields err once per call (ReceiveTimeout reads a fresh stream
 // each time), or a closed stream after Close.
 func (f *failedPubSuber) Events() <-chan any {
