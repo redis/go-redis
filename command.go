@@ -642,7 +642,7 @@ func (cmd *baseCmd) FullName() string {
 			return name
 		}
 		if s2, ok := cmd.args[1].(string); ok {
-			return name + " " + s2
+			return name + " " + internal.ToLower(s2)
 		}
 		return name
 	default:
