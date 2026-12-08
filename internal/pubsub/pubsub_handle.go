@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9/internal"
@@ -76,6 +77,8 @@ type handle struct {
 	// dropLog paces the slow-subscriber drop line: one per LogInterval,
 	// the drops in between counted on it.
 	dropLog internal.Logging
+	// drops is shared with the composite subscriber for cluster parts.
+	drops *atomic.Uint64
 
 	closed bool
 }
@@ -84,6 +87,8 @@ type handle struct {
 func (h *handle) Events() <-chan any {
 	return h.events
 }
+
+func (h *handle) Dropped() uint64 { return h.drops.Load() }
 
 // Channel returns a Go channel for concurrently receiving messages,
 // created on the first call and closed together with the handle.
@@ -144,11 +149,11 @@ func (h *handle) ChannelWithSubscriptions(opt ...ChannelOption) <-chan any {
 }
 
 func (h *handle) pumpMessages(sendTimeout time.Duration) {
-	pump(h.events, h.done, h.msgCh, sendTimeout, h.m.cfg.LogInterval, messageFilter)
+	pump(h.events, h.done, h.msgCh, sendTimeout, h.m.cfg.LogInterval, h.drops, messageFilter)
 }
 
 func (h *handle) pumpAll(sendTimeout time.Duration) {
-	pump(h.events, h.done, h.allCh, sendTimeout, h.m.cfg.LogInterval, allEventsFilter)
+	pump(h.events, h.done, h.allCh, sendTimeout, h.m.cfg.LogInterval, h.drops, allEventsFilter)
 }
 
 // The connConfiger methods update the shared connection's settings,
@@ -192,6 +197,7 @@ func (h *handle) deliverLocked(ev any) {
 	if msg, ok := ev.(*Message); ok {
 		size := messageSize(msg)
 		if h.backlogBytes+size > h.backlogLimit {
+			h.drops.Add(1)
 			h.dropLog.Printf(context.TODO(),
 				"redis: pubsub: dropped a message to a slow subscriber (%d bytes queued)",
 				h.backlogBytes)

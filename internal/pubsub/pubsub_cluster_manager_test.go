@@ -1404,3 +1404,66 @@ func TestClusterCloseEndsSweep(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 }
+
+// TestClusterDroppedSurvivesPartRemoval checks that a shard's backlog drops
+// belong to the subscriber, not to the lifetime of a node subscription.
+func TestClusterDroppedSurvivesPartRemoval(t *testing.T) {
+	ctx := context.Background()
+	const addr = "n1:6379"
+	c := newFakeCluster(addr)
+	c.own("slow", addr)
+	c.own("fence", addr)
+	cfg := testConfig("")
+	cfg.ChanSize = 1
+	cfg.BacklogLimit = 1 // A message cannot fit in the backlog.
+	m := NewClusterManager(cfg, c)
+	t.Cleanup(func() { _ = m.Close() })
+
+	h, err := m.SSubscribe(ctx, "slow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := c.nodes[addr].waitDial(t)
+	node.expectCmd(t, "ssubscribe", "slow")
+	recvSubscription(t, h.Events())
+
+	fence, err := m.SSubscribe(ctx, "fence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.expectCmd(t, "ssubscribe", "fence")
+	recvSubscription(t, fence.Events())
+
+	for range 16 {
+		node.sendMessage(t, "smessage", "slow", "queued")
+	}
+	node.sendMessage(t, "smessage", "fence", "done")
+	if msg, ok := recvEvent(t, fence.Events()).(*Message); !ok || msg.Payload != "done" {
+		t.Fatalf("did not receive the fence message: %v", msg)
+	}
+	dropped := h.Dropped()
+	if dropped == 0 || fence.Dropped() != 0 {
+		t.Fatalf("drops: slow=%d, fence=%d; want drops only on slow", dropped, fence.Dropped())
+	}
+
+	if err := h.SUnsubscribe(ctx, "slow"); err != nil {
+		t.Fatal(err)
+	}
+	node.expectCmd(t, "sunsubscribe", "slow")
+	recvSubscription(t, h.Events())
+	composite := h.(*clusterShardHandle)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		parts, _ := composite.openParts()
+		if len(parts) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("shard part was not removed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := h.Dropped(); got != dropped {
+		t.Fatalf("drops after part removal = %d, want %d", got, dropped)
+	}
+}

@@ -316,7 +316,10 @@ func (m *Manager) closedLocked() bool {
 
 // newHandleLocked constructs a handle with its events stream ready.
 // Callers must hold m.mu.
-func (m *Manager) newHandleLocked() *handle {
+func (m *Manager) newHandleLocked(drops *atomic.Uint64) *handle {
+	if drops == nil {
+		drops = new(atomic.Uint64)
+	}
 	return &handle{
 		m:         m,
 		channels:  make(map[string]struct{}),
@@ -326,6 +329,7 @@ func (m *Manager) newHandleLocked() *handle {
 		events:    make(chan any, m.cfg.ChanSize),
 		done:      make(chan struct{}),
 		dropLog:   internal.NewThrottledLogger(m.cfg.LogInterval, nil),
+		drops:     drops,
 
 		backlogLimit: cmp.Or(m.cfg.BacklogLimit, DefaultBacklogLimit),
 	}
@@ -334,10 +338,14 @@ func (m *Manager) newHandleLocked() *handle {
 // NewHandle returns a handle with no subscriptions; the PubSub API
 // wraps one. On a closed manager the handle is born closed.
 func (m *Manager) NewHandle() PubSuber {
+	return m.newHandle(nil)
+}
+
+func (m *Manager) newHandle(drops *atomic.Uint64) *handle {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	h := m.newHandleLocked()
+	h := m.newHandleLocked(drops)
 	select {
 	case <-m.done:
 		h.closed = true
@@ -493,7 +501,7 @@ func (m *Manager) handleSubscribe(ctx context.Context, h *handle, redisCommand s
 	// must not trigger a dial.
 	handle := h
 	if handle == nil {
-		handle = m.newHandleLocked()
+		handle = m.newHandleLocked(nil)
 		m.handles[handle] = struct{}{}
 	} else if handle.closed {
 		return nil, pool.ErrClosed

@@ -18,6 +18,8 @@ type PubSuber interface {
 	// handle creation and closed with it. Reading it directly after
 	// starting Channel/ChannelWithSubscriptions competes with the pump.
 	Events() <-chan any
+	// Dropped counts messages discarded because this subscriber could not keep up.
+	Dropped() uint64
 	// Channel returns a channel carrying only messages, fed by a pump
 	// over Events started on the first call.
 	Channel(opt ...ChannelOption) <-chan *Message
