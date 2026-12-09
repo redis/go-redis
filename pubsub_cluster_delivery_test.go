@@ -268,9 +268,26 @@ func testSlotDelivery(t *testing.T, f *deliveryCluster) {
 	if !ok || addr != dst.Options().Addr {
 		t.Fatalf("expected MOVED to %s, got %q", dst.Options().Addr, addr)
 	}
+	// The slot has moved, but the subscription can still be in flight. Record
+	// what an independent publisher sees immediately after topology convergence.
+	converged := time.Now()
+	publishDelivery(ctx, &l, dst, "handoff", channels, 6)
+
+	// This private cluster has exactly one subscriber to ch. Its registration
+	// on the destination marks recovery independently of any test message.
+	t.Logf("waiting for the shard subscription to %q on %s", ch, dst.Options().Addr)
+	clusterCSCLiveEventually(t, func() bool {
+		counts, err := dst.PubSubShardNumSub(ctx, ch).Result()
+		if err != nil {
+			t.Fatalf("PUBSUB SHARDNUMSUB on %s: %v", dst.Options().Addr, err)
+		}
+		return counts[ch] == 1
+	})
+	t.Logf("observed subscription on the new owner %s after topology convergence", time.Since(converged))
 	publishDelivery(ctx, &l, dst, "after", channels, 6)
 	checkDelivery(t, ctx, &l, ps, dst, "after", ch)
 	t.Logf("during: %+v; publications: %v", l.Report("during"), l.Trace("during"))
+	t.Logf("handoff: %+v; publications: %v", l.Report("handoff"), l.Trace("handoff"))
 }
 
 func testFailoverDelivery(t *testing.T, f *deliveryCluster) {
