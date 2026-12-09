@@ -274,9 +274,10 @@ func TestReAuthKeepsSubscribeErrorAttribution(t *testing.T) {
 }
 
 // A rejected in-place AUTH settles the AUTH's own ledger entry: a ping
-// written after it still gets its own pong. This pins only the reply
-// attribution; whether the connection is replaced on a rejected AUTH is
-// an open decision (#4429), so it is not asserted here.
+// written after it still gets its own pong. This relies on the current
+// behaviour that an error reply leaves the connection in place; if
+// #4429 decides to retire the connection on a rejected AUTH, the
+// replacement fails the in-flight ping and this test must change.
 func TestReAuthErrorReplySettlesAuthEntry(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -316,6 +317,10 @@ func TestReAuthErrorReplySettlesAuthEntry(t *testing.T) {
 			// Had the error settled the ping's entry, the pong would find
 			// no waiter and be dropped.
 			expectPong(t, h.Events(), "after-auth")
+
+			// Pinned until #4429 decides otherwise: no replacement was
+			// dialed.
+			expectNoDial(t, srv, 50*time.Millisecond)
 		})
 	}
 }
