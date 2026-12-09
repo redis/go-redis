@@ -1519,6 +1519,19 @@ func TestClusterCSCFixtureRequirement(t *testing.T) {
 // CI runs these fixtures inside the integration test stack's Redis image.
 func newClusterCSCLive(t *testing.T) (*ClusterClient, []*Client) {
 	t.Helper()
+	nodes := newPrivateClusterNodes(t, 3)
+	c := NewClusterClient(&ClusterOptions{
+		Addrs: []string{nodes[0].opt.Addr}, Protocol: 3, DisableIdentity: true,
+		PoolSize: 4, ClientSideCacheConfig: &ClientSideCacheConfig{MaxEntries: 128, DrainInterval: time.Millisecond},
+		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
+	})
+	t.Cleanup(func() { _ = c.Close() })
+	return c, nodes
+}
+
+// newPrivateClusterNodes starts three primary/replica pairs owned by the test.
+func newPrivateClusterNodes(t *testing.T, protocol int) []*Client {
+	t.Helper()
 	binary, err := exec.LookPath("redis-server")
 	if err != nil {
 		if os.Getenv("GOREDIS_CSC_LIVE") != "" {
@@ -1584,7 +1597,7 @@ func newClusterCSCLive(t *testing.T) (*ClusterClient, []*Client) {
 		go func() { done <- cmd.Wait() }()
 		t.Cleanup(func() { _ = cmd.Process.Kill(); <-done })
 		n := NewClient(&Options{
-			Addr: fmt.Sprintf("127.0.0.1:%d", port), Protocol: 3, DisableIdentity: true,
+			Addr: fmt.Sprintf("127.0.0.1:%d", port), Protocol: protocol, DisableIdentity: true,
 			DialTimeout: 100 * time.Millisecond, MaxRetries: -1, MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
 		})
 		nodes = append(nodes, n)
@@ -1636,13 +1649,7 @@ func newClusterCSCLive(t *testing.T) (*ClusterClient, []*Client) {
 			t.Log(strings.TrimSpace(line))
 		}
 	}
-	c := NewClusterClient(&ClusterOptions{
-		Addrs: []string{nodes[0].opt.Addr}, Protocol: 3, DisableIdentity: true,
-		PoolSize: 4, ClientSideCacheConfig: &ClientSideCacheConfig{MaxEntries: 128, DrainInterval: time.Millisecond},
-		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
-	})
-	t.Cleanup(func() { _ = c.Close() })
-	return c, nodes
+	return nodes
 }
 
 // Probe with a short-lived standalone process: new servers require an explicit

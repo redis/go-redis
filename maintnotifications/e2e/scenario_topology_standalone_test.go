@@ -5,12 +5,11 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/redis/go-redis/v9/maintnotifications"
 )
 
 // Matrix rows: topology_change_standalone / data_movement_conn_drop,
@@ -91,7 +90,7 @@ func plainVariant(tr StandaloneTrigger) int {
 }
 
 // standaloneClient dials the endpoint the fault injector returned for setup.
-func standaloneClient(t *testing.T, s *StandaloneSetup) *redis.Client {
+func standaloneClient(t *testing.T, s *StandaloneSetup, mode maintnotifications.Mode) *redis.Client {
 	t.Helper()
 	if len(s.Endpoints) == 0 {
 		t.Fatalf("setup returned no endpoints: %+v", s)
@@ -103,9 +102,9 @@ func standaloneClient(t *testing.T, s *StandaloneSetup) *redis.Client {
 	if s.Password != "" {
 		opts.Password = s.Password
 	}
-	// RESP3 with the default maintenance-notification config (Auto) is the SCH
-	// client: it handshakes the notifications and degrades if unsupported.
+	// Exercise both the default and explicitly disabled handoff on the same fault.
 	opts.Protocol = 3
+	opts.MaintNotificationsConfig = &maintnotifications.Config{Mode: mode}
 	c := redis.NewClient(opts)
 	t.Cleanup(func() { _ = c.Close() })
 	return c
@@ -138,7 +137,8 @@ var standaloneObserve func(effect StandaloneEffect, trigger string, r standalone
 // topology change and checks they recover on the same client.
 func runStandaloneScenario(t *testing.T, fic *FaultInjectorClient, effect StandaloneEffect, trigger string, variant int) {
 	t.Helper()
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Minute)
+	defer cancel()
 
 	setup, err := fic.SetupTopologyChangeStandalone(ctx, effect, trigger, 0, variant)
 	if err != nil {
@@ -157,44 +157,30 @@ func runStandaloneScenario(t *testing.T, fic *FaultInjectorClient, effect Standa
 	}
 	t.Logf("setup %s: bdb %s, config %q, endpoint %v", setup.SetupID, setup.BDBID, setup.Config, setup.Endpoints)
 
-	c := standaloneClient(t, setup)
-	pub := standaloneClient(t, setup)
+	c := standaloneClient(t, setup, maintnotifications.ModeAuto)
+	pub := standaloneClient(t, setup, maintnotifications.ModeAuto)
+	plain := standaloneClient(t, setup, maintnotifications.ModeDisabled)
 
 	key := fmt.Sprintf("e2e:tcs:%s:%d", setup.SetupID, time.Now().UnixNano())
 	channel := key + ":chan"
+	plainChannel := channel + ":without-handoff"
 	list := key + ":list"
 
 	// Baseline: all three workloads work before the fault.
 	if err := c.Set(ctx, key, "before", 0).Err(); err != nil {
 		t.Fatalf("baseline SET: %v", err)
 	}
-	sub := c.Subscribe(ctx, channel)
-	t.Cleanup(func() { _ = sub.Close() })
-	rctx, rcancel := context.WithTimeout(ctx, 15*time.Second)
-	_, err = sub.Receive(rctx)
-	rcancel()
-	if err != nil {
-		t.Fatalf("baseline subscribe: %v", err)
+	var deliveries []*deliveryRun
+	for _, subscriber := range []struct {
+		client  *redis.Client
+		channel string
+	}{{c, channel}, {plain, plainChannel}} {
+		sub := subscriber.client.Subscribe(ctx, subscriber.channel)
+		d := measureSubscription(t, ctx, sub, "subscribe", []string{subscriber.channel}, pub.Publish)
+		defer d.stop()
+		d.startLoad(ctx)
+		deliveries = append(deliveries, d)
 	}
-	msgs := sub.Channel()
-	publishUntilReceived := func(payload string, within time.Duration) {
-		t.Helper()
-		deadline := time.Now().Add(within)
-		for time.Now().Before(deadline) {
-			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_ = pub.Publish(pctx, channel, payload).Err()
-			cancel()
-			select {
-			case m := <-msgs:
-				if m.Payload == payload {
-					return
-				}
-			case <-time.After(500 * time.Millisecond):
-			}
-		}
-		t.Fatalf("message %q not received within %v", payload, within)
-	}
-	publishUntilReceived("before", 15*time.Second)
 	idBefore, err := c.ClientID(ctx).Result()
 	if err != nil {
 		t.Fatalf("baseline CLIENT ID: %v", err)
@@ -202,27 +188,27 @@ func runStandaloneScenario(t *testing.T, fic *FaultInjectorClient, effect Standa
 
 	// Regular traffic keeps running across the whole action; record how long
 	// it failed for, which is information, not an assertion.
-	var stop atomic.Bool
-	var okOps, failOps atomic.Int64
-	var mu sync.Mutex
-	var failStart time.Time
+	loadCtx, cancelLoad := context.WithCancel(ctx)
+	loadDone := make(chan struct{})
+	var okOps, failOps int
 	var longestFail time.Duration
-	var load sync.WaitGroup
-	load.Add(1)
 	go func() {
-		defer load.Done()
-		for !stop.Load() {
-			lctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer close(loadDone)
+		var failStart time.Time
+		for loadCtx.Err() == nil {
+			lctx, cancel := context.WithTimeout(loadCtx, 10*time.Second)
 			err := c.Set(lctx, key, "load", 0).Err()
 			cancel()
-			mu.Lock()
+			if loadCtx.Err() != nil {
+				return
+			}
 			if err != nil {
-				failOps.Add(1)
+				failOps++
 				if failStart.IsZero() {
 					failStart = time.Now()
 				}
 			} else {
-				okOps.Add(1)
+				okOps++
 				if !failStart.IsZero() {
 					if d := time.Since(failStart); d > longestFail {
 						longestFail = d
@@ -230,8 +216,17 @@ func runStandaloneScenario(t *testing.T, fic *FaultInjectorClient, effect Standa
 					failStart = time.Time{}
 				}
 			}
-			mu.Unlock()
 			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+
+	defer func() {
+		cancelLoad()
+		select {
+		case <-loadDone:
+			t.Logf("%s/%s: %d ok, %d failed ops, longest failure window %v", effect, trigger, okOps, failOps, longestFail)
+		case <-time.After(30 * time.Second):
+			t.Error("background load never stopped: a command is stuck")
 		}
 	}()
 
@@ -246,19 +241,13 @@ func runStandaloneScenario(t *testing.T, fic *FaultInjectorClient, effect Standa
 		Effect: effect, Trigger: trigger, SetupID: setup.SetupID, BDBID: setup.BDBID, ClusterIndex: setup.ClusterIndex,
 	})
 	if err != nil {
-		stop.Store(true)
-		load.Wait()
 		t.Fatalf("trigger %s/%s: %v", effect, trigger, err)
 	}
 	st, err := fic.WaitForAction(ctx, resp.ActionID, WithMaxWaitTime(10*time.Minute))
 	if err != nil {
-		stop.Store(true)
-		load.Wait()
 		t.Fatalf("waiting for action %s: %v", resp.ActionID, err)
 	}
 	if st.Status != StatusSuccess && st.Status != StatusFinished {
-		stop.Store(true)
-		load.Wait()
 		t.Fatalf("action %s ended %s: %v", resp.ActionID, st.Status, st.Error)
 	}
 
@@ -274,7 +263,10 @@ func runStandaloneScenario(t *testing.T, fic *FaultInjectorClient, effect Standa
 		defer cancel()
 		return c.Set(rctx, key, "after", 0).Err() == nil
 	})
-	publishUntilReceived("after", 90*time.Second)
+	waitForSubscriberCount(t, ctx, pub, 30*time.Second, 1, channel, plainChannel)
+	for _, d := range deliveries {
+		d.finish(t, ctx)
+	}
 	standaloneEventually(t, 90*time.Second, "BLPOP to work again", func() bool {
 		bctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
@@ -285,22 +277,11 @@ func runStandaloneScenario(t *testing.T, fic *FaultInjectorClient, effect Standa
 		return err == nil && len(vals) == 2 && vals[1] == "v"
 	})
 
-	stop.Store(true)
-	done := make(chan struct{})
-	go func() { load.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(30 * time.Second):
-		t.Fatal("background load never stopped: a command is stuck")
-	}
 	var res standaloneResult
 	if idAfter, err := c.ClientID(ctx).Result(); err == nil {
 		res.Reconnected = idAfter != idBefore
 	}
-	mu.Lock()
-	t.Logf("%s/%s: %d ok, %d failed ops, longest failure window %v, reconnected=%v",
-		effect, trigger, okOps.Load(), failOps.Load(), longestFail, res.Reconnected)
-	mu.Unlock()
+	t.Logf("%s/%s: reconnected=%v", effect, trigger, res.Reconnected)
 	if standaloneObserve != nil {
 		standaloneObserve(effect, trigger, res)
 	}
