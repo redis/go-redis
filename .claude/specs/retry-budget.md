@@ -1,5 +1,7 @@
 # Client-side retry budget
 
+> **Status: Proposed design** (implementation in #4467).
+
 Design for an optional, client-side retry budget (`RetryBudgetConfig`) that
 caps the fraction of requests go-redis may retry under overload, preventing
 retry storms while preserving fast retries for isolated tail errors.
@@ -121,6 +123,12 @@ ratio:
   that fail together as a unit, tokens are reserved atomically for the whole
   group — if a group cannot be fully funded, no tokens are deducted so
   unrelated requests are not starved.
+- **Batches larger than `MaxTokens`**: if a batch has more non-exempt commands
+  than `MaxTokens` (`N > MaxTokens`), the reservation is always denied and
+  that batch is never retried. This is deliberate: retrying an oversized batch
+  would violate the configured burst ceiling and risk overwhelming Redis.
+  Callers that want large pipelines to remain retryable should set `MaxTokens`
+  at least as large as the largest batch they expect to retry.
 
 ## Alternatives considered
 
