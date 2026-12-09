@@ -78,6 +78,10 @@ type UniversalOptions struct {
 	// default: 100 milliseconds
 	DialerRetryTimeout time.Duration
 
+	// DialerRetryBackoff controls the delay between dial retry attempts.
+	// See Options.DialerRetryBackoff for details.
+	DialerRetryBackoff func(attempt int) time.Duration
+
 	// ReadTimeout for socket reads. If reached, commands will fail
 	// with a timeout instead of blocking. Supported values:
 	//
@@ -311,6 +315,7 @@ func (o *UniversalOptions) Cluster() *ClusterOptions {
 		DialTimeout:        o.DialTimeout,
 		DialerRetries:      o.DialerRetries,
 		DialerRetryTimeout: o.DialerRetryTimeout,
+		DialerRetryBackoff: o.DialerRetryBackoff,
 		ReadTimeout:        o.ReadTimeout,
 		WriteTimeout:       o.WriteTimeout,
 
@@ -400,6 +405,7 @@ func (o *UniversalOptions) Failover() *FailoverOptions {
 		DialTimeout:        o.DialTimeout,
 		DialerRetries:      o.DialerRetries,
 		DialerRetryTimeout: o.DialerRetryTimeout,
+		DialerRetryBackoff: o.DialerRetryBackoff,
 		ReadTimeout:        o.ReadTimeout,
 		WriteTimeout:       o.WriteTimeout,
 
@@ -472,6 +478,7 @@ func (o *UniversalOptions) Simple() *Options {
 		DialTimeout:        o.DialTimeout,
 		DialerRetries:      o.DialerRetries,
 		DialerRetryTimeout: o.DialerRetryTimeout,
+		DialerRetryBackoff: o.DialerRetryBackoff,
 		ReadTimeout:        o.ReadTimeout,
 		WriteTimeout:       o.WriteTimeout,
 
