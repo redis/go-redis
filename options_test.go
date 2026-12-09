@@ -897,6 +897,22 @@ func TestFailoverOptionsDialerRetries(t *testing.T) {
 	}
 }
 
+func TestUniversalOptionsDialerRetryBackoff(t *testing.T) {
+	u := &UniversalOptions{
+		DialerRetryBackoff: func(int) time.Duration { return 42 * time.Millisecond },
+	}
+
+	for name, backoff := range map[string]func(int) time.Duration{
+		"Simple":   u.Simple().DialerRetryBackoff,
+		"Cluster":  u.Cluster().DialerRetryBackoff,
+		"Failover": u.Failover().DialerRetryBackoff,
+	} {
+		if backoff == nil || backoff(0) != 42*time.Millisecond {
+			t.Errorf("UniversalOptions.%s dropped DialerRetryBackoff", name)
+		}
+	}
+}
+
 // TestOptionsCloneMaintNotificationsRace verifies that cloning options via
 // baseClient is safe when initConn concurrently writes MaintNotificationsConfig.Mode.
 // Run with -race to detect the data race.
