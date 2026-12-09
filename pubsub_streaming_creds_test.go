@@ -149,31 +149,9 @@ func (s *mockRESP3Server) handleConn(c *mockPubSubSocket) {
 	rd := bufio.NewReader(c)
 
 	for {
-		line, err := rd.ReadString('\n')
-		if err != nil {
+		args, err := readCommand(rd)
+		if err != nil || len(args) == 0 {
 			return
-		}
-		line = strings.TrimRight(line, "\r\n")
-		if !strings.HasPrefix(line, "*") {
-			continue
-		}
-		n, err := strconv.Atoi(strings.TrimPrefix(line, "*"))
-		if err != nil || n <= 0 {
-			continue
-		}
-
-		args := make([]string, n)
-		for i := 0; i < n; i++ {
-			lenLine, err := rd.ReadString('\n')
-			if err != nil {
-				return
-			}
-			argLen, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(lenLine, "$")))
-			argBuf := make([]byte, argLen+2)
-			if _, err := io.ReadFull(rd, argBuf); err != nil {
-				return
-			}
-			args[i] = string(argBuf[:argLen])
 		}
 
 		if s.beforeReply != nil {
@@ -286,15 +264,7 @@ func TestPubSubRESP3StreamingCredsActiveReader(t *testing.T) {
 	ps := client.Subscribe(ctx, "alerts")
 	defer ps.Close()
 
-	// Wait for subscription confirmation
-	msg, err := ps.Receive(ctx)
-	if err != nil {
-		t.Fatalf("ps.Receive subscribe confirmation failed: %v", err)
-	}
-	sub, ok := msg.(*redis.Subscription)
-	if !ok || sub.Kind != "subscribe" || sub.Channel != "alerts" {
-		t.Fatalf("unexpected subscription confirmation: %v", msg)
-	}
+	expectStreamingSubscriptions(t, ctx, ps, "subscribe", "alerts")
 
 	// Active reader goroutine waiting on messages
 	msgCh := make(chan *redis.Message, 1)
@@ -364,14 +334,7 @@ func TestPubSubRESP3StreamingCredsIdleReader(t *testing.T) {
 	ps := client.Subscribe(ctx, "idle_channel")
 	defer ps.Close()
 
-	// Wait for subscription confirmation
-	msg, err := ps.Receive(ctx)
-	if err != nil {
-		t.Fatalf("ps.Receive failed: %v", err)
-	}
-	if sub, ok := msg.(*redis.Subscription); !ok || sub.Kind != "subscribe" {
-		t.Fatalf("expected subscribe confirmation, got %v", msg)
-	}
+	expectStreamingSubscriptions(t, ctx, ps, "subscribe", "idle_channel")
 
 	// Trigger credential rotation when reader is idle (no goroutine inside Receive)
 	provider.Update("idle_user", "idle_pass")
@@ -480,14 +443,7 @@ func TestPubSubRESP3StreamingCredsBufferedMessages(t *testing.T) {
 	ps := client.Subscribe(ctx, channel)
 	defer ps.Close()
 
-	// Wait for subscription confirmation
-	msg, err := ps.Receive(ctx)
-	if err != nil {
-		t.Fatalf("ps.Receive failed: %v", err)
-	}
-	if sub, ok := msg.(*redis.Subscription); !ok || sub.Kind != "subscribe" {
-		t.Fatalf("expected subscribe confirmation, got %v", msg)
-	}
+	expectStreamingSubscriptions(t, ctx, ps, "subscribe", channel)
 
 	// Publish 5 messages to the subscribed channel while no reader is active.
 	// These messages buffer on the subscriber socket.
@@ -617,31 +573,20 @@ func TestPubSubRESP2StreamingCredsReconnectOnRotation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	ps := client.Subscribe(ctx, "resp2_channel")
+	const channel = "resp2_channel"
+	ps := client.Subscribe(ctx, channel)
 	defer ps.Close()
 
-	_, err := ps.Receive(ctx)
-	if err != nil {
-		t.Fatalf("initial subscribe failed: %v", err)
-	}
+	expectStreamingSubscriptions(t, ctx, ps, "subscribe", channel)
 
-	// Trigger credential rotation under RESP2
+	before := srv.expectDelivery(t, ctx, ps, 2, channel, "init_user", "init_pass", "before")
 	provider.Update("resp2_new_user", "resp2_new_pass")
-
-	// Wait briefly and verify no in-place AUTH was sent over pubsub socket
-	time.Sleep(200 * time.Millisecond)
+	after := srv.expectDelivery(t, ctx, ps, 2, channel, "resp2_new_user", "resp2_new_pass", "after")
+	if before == after {
+		t.Fatal("RESP2 subscriber kept its connection on rotation")
+	}
 	if srv.HasCommand("AUTH", "resp2_new_user") {
 		t.Fatal("expected RESP2 Pub/Sub socket NOT to issue in-place AUTH")
-	}
-
-	// Verify subscriber reconnects on rotation and receives messages
-	srv.Publish("resp2_channel", "payload_after_reconnect")
-	m, err := ps.ReceiveMessage(ctx)
-	if err != nil {
-		t.Fatalf("failed to receive message after reconnect: %v", err)
-	}
-	if m.Channel != "resp2_channel" || m.Payload != "payload_after_reconnect" {
-		t.Fatalf("unexpected message: %v", m)
 	}
 }
 
@@ -762,37 +707,20 @@ func TestPubSubRESP2FallbackStreamingCredsReconnect(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	ps := client.Subscribe(ctx, "fallback_channel")
+	const channel = "fallback_channel"
+	ps := client.Subscribe(ctx, channel)
 	defer ps.Close()
 
-	msg, err := ps.Receive(ctx)
-	if err != nil {
-		t.Fatalf("initial subscribe failed: %v", err)
-	}
-	if sub, ok := msg.(*redis.Subscription); !ok || sub.Kind != "subscribe" {
-		t.Fatalf("expected subscribe confirmation, got %v", msg)
-	}
+	expectStreamingSubscriptions(t, ctx, ps, "subscribe", channel)
 
-	// Trigger credential rotation under RESP2 fallback
+	before := srv.expectDelivery(t, ctx, ps, 2, channel, "init_user", "init_pass", "before")
 	provider.Update("fallback_new_user", "fallback_new_pass")
-
-	// Wait for the reconnected connection to complete AUTH during handshake
-	deadline := time.Now().Add(2 * time.Second)
-	for !srv.HasCommand("AUTH", "fallback_new_user") && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
+	after := srv.expectDelivery(t, ctx, ps, 2, channel, "fallback_new_user", "fallback_new_pass", "after")
+	if before == after {
+		t.Fatal("RESP2 subscriber kept its connection on rotation after HELLO fallback")
 	}
 	if !srv.HasCommand("AUTH", "fallback_new_user") {
-		t.Fatal("expected server to receive AUTH fallback_new_user command after reconnect")
-	}
-
-	// Verify subscriber can receive messages on the reconnected connection
-	srv.Publish("fallback_channel", "payload_after_fallback_reauth")
-	m, err := ps.ReceiveMessage(ctx)
-	if err != nil {
-		t.Fatalf("failed to receive message after fallback reauth: %v", err)
-	}
-	if m.Channel != "fallback_channel" || m.Payload != "payload_after_fallback_reauth" {
-		t.Fatalf("unexpected message: %v", m)
+		t.Fatal("expected AUTH with refreshed credentials after HELLO fallback")
 	}
 }
 
@@ -946,11 +874,7 @@ func TestMultiDBPubSubStreamingCredsAfterFailover(t *testing.T) {
 			opts := baseOptions()
 			opts.Clients = []redis.MultiDBClientConfig{sourceDB.cfg, targetDB.cfg}
 			opts.HealthCheckInterval = 30 * time.Millisecond
-			opts.CircuitBreakerConfig = &redis.MultiDBCircuitBreakerConfig{
-				FailureThreshold: 1,
-				SuccessThreshold: 1,
-				GracePeriod:      time.Hour,
-			}
+			opts.CircuitBreakerConfig = fastBreaker()
 			client, err := redis.NewMultiDBClient(ctx, opts)
 			if err != nil {
 				t.Fatal(err)
