@@ -35,6 +35,8 @@ jobs:
         run: |
           echo "Waiting for Redis to be ready..."
           timeout 30 bash -c 'until docker exec redis-standalone redis-cli ping 2>/dev/null; do sleep 1; done'
+          echo "Waiting for the dedicated Pub/Sub Redis to be ready..."
+          timeout 30 bash -c 'until docker compose exec -T pubsub-redis redis-cli ping | grep -qx PONG; do sleep 1; done'
           echo "Waiting for cae-resp-proxy to be ready..."
           timeout 30 bash -c 'until curl -s http://localhost:18100/stats > /dev/null; do sleep 1; done'
           echo "All services are ready!"
@@ -42,8 +44,10 @@ jobs:
       - name: Run E2E tests with mock proxy
         env:
           E2E_SCENARIO_TESTS: "true"
+          E2E_FAKE_FI_DROP_CMD: docker compose exec -T pubsub-redis redis-cli CLIENT KILL USER default SKIPME yes
         run: |
-          go test -v ./maintnotifications/e2e/ -timeout 30m -race
+          pubsub_addr=$(docker compose port pubsub-redis 6379)
+          E2E_FAKE_FI_ENDPOINT="redis://$pubsub_addr" go test -v ./maintnotifications/e2e/ -timeout 30m -race -count=1
         continue-on-error: false
 
       - name: Stop Docker services

@@ -43,87 +43,6 @@ func startBackgroundTraffic(ctx context.Context, client redis.UniversalClient) (
 	}
 }
 
-// startPubSubConnections creates pubsub subscriptions on channels spread across different slots
-// to ensure pubsub connections are active during slot migrations. Returns a stop function.
-// The pubsub connections use sharded pubsub (SSUBSCRIBE) to ensure they're on specific shards.
-// Returns nil stop function if client is not a ClusterClient.
-// The stop function waits for all goroutines to finish before returning.
-func startPubSubConnections(ctx context.Context, t *testing.T, client redis.UniversalClient) (stop func()) {
-	clusterClient, ok := client.(*redis.ClusterClient)
-	if !ok {
-		t.Log("Skipping pubsub connections - client is not a ClusterClient")
-		return func() {}
-	}
-	stopChan := make(chan struct{})
-	var pubsubs []*redis.PubSub
-	var wg sync.WaitGroup
-
-	// Create pubsub subscriptions on channels in different slots
-	// Use channels that hash to slots spread across shards: 0, 1001, 2002, ...
-	for slot := 0; slot < 16384; slot += 1001 {
-		channelName := fmt.Sprintf("test-channel-%s", slotKeys[slot])
-
-		// Use sharded pubsub (SSUBSCRIBE) for cluster-aware subscriptions
-		pubsub := clusterClient.SSubscribe(ctx, channelName)
-		pubsubs = append(pubsubs, pubsub)
-
-		// Start a goroutine to receive messages (keeps connection active)
-		wg.Add(1)
-		go func(ps *redis.PubSub, ch string) {
-			defer wg.Done()
-			msgCh := ps.Channel()
-			for {
-				select {
-				case <-stopChan:
-					return
-				case msg, ok := <-msgCh:
-					if !ok {
-						return
-					}
-					if debugE2E() {
-						t.Logf("PubSub received message on %s: %v", ch, msg)
-					}
-				}
-			}
-		}(pubsub, channelName)
-	}
-
-	// Start a goroutine to publish messages periodically to keep connections active
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
-		msgCount := 0
-		for {
-			select {
-			case <-stopChan:
-				return
-			case <-ticker.C:
-				// Publish to channels in different slots
-				for slot := 0; slot < 16384; slot += 1001 {
-					channelName := fmt.Sprintf("test-channel-%s", slotKeys[slot])
-					// Use SPublish for sharded pubsub
-					_ = clusterClient.SPublish(ctx, channelName, fmt.Sprintf("msg-%d", msgCount)).Err()
-				}
-				msgCount++
-			}
-		}
-	}()
-
-	if debugE2E() {
-		t.Logf("✓ Started %d pubsub connections across different slots", len(pubsubs))
-	}
-
-	return func() {
-		close(stopChan)
-		for _, ps := range pubsubs {
-			_ = ps.Close()
-		}
-		wg.Wait() // Wait for all goroutines to finish
-	}
-}
-
 // waitForLogsToSettle waits for a fixed duration to allow the log collector
 // to collect all meaningful logs after notifications are received.
 func waitForLogsToSettle(t *testing.T, waitDuration time.Duration) {
@@ -326,8 +245,11 @@ func TestProxyFaultInjectorServer_ClusterExistingE2ETest(t *testing.T) {
 	defer stopTraffic()
 
 	// Start pubsub connections to test notifications on pubsub connections
-	stopPubSub := startPubSubConnections(ctx, t, redisClient)
-	defer stopPubSub()
+	delivery := startPubSubConnections(ctx, t, redisClient)
+	if delivery != nil {
+		delivery.startLoad(ctx)
+	}
+	defer delivery.stop()
 
 	// Give the background traffic and pubsub time to establish connections on all shards
 	time.Sleep(500 * time.Millisecond)
@@ -489,8 +411,11 @@ func TestProxyFaultInjectorServer_ClusterReshard(t *testing.T) {
 	defer stopTraffic()
 
 	// Start pubsub connections to test notifications on pubsub connections
-	stopPubSub := startPubSubConnections(ctx, t, clusterClient)
-	defer stopPubSub()
+	delivery := startPubSubConnections(ctx, t, clusterClient)
+	if delivery != nil {
+		delivery.startLoad(ctx)
+	}
+	defer delivery.stop()
 
 	// Give the background traffic and pubsub time to establish connections on all shards
 	time.Sleep(500 * time.Millisecond)
@@ -663,8 +588,11 @@ func TestProxyFaultInjectorServer_WithEnvironment(t *testing.T) {
 	defer stopTraffic()
 
 	// Start pubsub connections to test notifications on pubsub connections
-	stopPubSub := startPubSubConnections(ctx, t, redisClient)
-	defer stopPubSub()
+	delivery := startPubSubConnections(ctx, t, redisClient)
+	if delivery != nil {
+		delivery.startLoad(ctx)
+	}
+	defer delivery.stop()
 
 	// Give the background traffic and pubsub time to establish connections on all shards
 	time.Sleep(500 * time.Millisecond)
@@ -808,8 +736,11 @@ func TestProxyFaultInjectorServer_ClusterMultipleActions(t *testing.T) {
 	defer stopTraffic()
 
 	// Start pubsub connections to test notifications on pubsub connections
-	stopPubSub := startPubSubConnections(ctx, t, redisClient)
-	defer stopPubSub()
+	delivery := startPubSubConnections(ctx, t, redisClient)
+	if delivery != nil {
+		delivery.startLoad(ctx)
+	}
+	defer delivery.stop()
 
 	// Give the background traffic and pubsub time to establish connections on all shards
 	time.Sleep(500 * time.Millisecond)
@@ -1239,8 +1170,8 @@ func TestClusterSlotMigrate_AllEffects(t *testing.T) {
 				defer stopTraffic()
 
 				// Start pubsub connections to test notifications on pubsub connections
-				stopPubSub := startPubSubConnections(ctx, t, redisClient)
-				defer stopPubSub()
+				delivery := startPubSubConnections(ctx, t, redisClient)
+				defer delivery.stop()
 
 				// Give the background traffic and pubsub time to establish connections on all shards
 				time.Sleep(500 * time.Millisecond)
@@ -1249,6 +1180,8 @@ func TestClusterSlotMigrate_AllEffects(t *testing.T) {
 				// This ensures we only count notifications from the actual test action
 				clearAllTrackers(localLogCollector, tracker, shards)
 
+				// Start the fault-window publisher immediately before submitting the action.
+				delivery.startLoad(ctx)
 				// Trigger slot migration on the database we just created
 				bdbIDStr := fmt.Sprintf("%d", bdbID)
 				resp, err := fiClient.TriggerSlotMigrate(ctx, SlotMigrateRequest{
@@ -1275,6 +1208,13 @@ func TestClusterSlotMigrate_AllEffects(t *testing.T) {
 				if debugE2E() {
 					t.Logf("✓ Action completed: %s (status: %s)", status.ActionID, status.Status)
 				}
+
+				if status.Status != StatusFinished && status.Status != StatusSuccess {
+					t.Fatalf("migration action %s ended %s: %v", status.ActionID, status.Status, status.Error)
+				}
+				// The FI's completed action is independent of the subscriber.
+				// Start the strict post-cutover batch before waiting for pushes.
+				delivery.finish(t, ctx)
 
 				// Wait for appropriate notifications based on the effect/variant combination
 				// For all slot-migrate effects, expect SMIGRATING/SMIGRATED notifications

@@ -28,6 +28,19 @@ services:
       - e2e
       - multidb
 
+  # endpoint_rebind disconnects clients on this dedicated Redis.
+  pubsub-redis:
+    image: *default-image
+    platform: linux/amd64
+    environment:
+      - TLS_ENABLED=no
+      - REDIS_CLUSTER=no
+      - PORT=6379
+    ports:
+      - "127.0.0.1::6379"
+    profiles:
+      - e2e
+
   osscluster:
     image: *default-image
     platform: linux/amd64

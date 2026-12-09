@@ -73,7 +73,7 @@ runs:
         make docker.start
         sleep 5
       shell: bash
-    - name: Run live CSC tests in the Redis image
+    - name: Run live CSC and Pub/Sub tests in the Redis image
       # Private CSC fixtures exercise resharding/failover without mutating the
       # shared compose cluster. Use the matrix image's server, not the runner's
       # distro version, so atomic slot migration is covered on Redis 8.4+.
@@ -85,7 +85,7 @@ runs:
         docker run --rm --platform linux/amd64 --network none -e GOREDIS_CSC_LIVE=1 \
           --mount "type=bind,src=$RUNNER_TEMP/csc-cluster.test,dst=/csc-cluster.test,readonly" \
           --entrypoint /csc-cluster.test "$CLIENT_LIBS_TEST_IMAGE" \
-          -test.run '^(TestClusterCSCLive|TestCSCPolicy(Fanout)?Live)' -test.v -test.timeout=3m
+          -test.run '^(TestClusterCSCLive|TestCSCPolicy(Fanout)?Live|TestShardedPubSubDelivery)' -test.v -test.timeout=5m
     - name: Run tests
       env:
         RCE_DOCKER: "true"
@@ -95,5 +95,5 @@ runs:
         MAKE_TARGET: ${{ inputs.make-target }}
       run: |
         # The live fixtures already passed above against this matrix's Redis.
-        make -- "${MAKE_TARGET:?make-target must not be empty}" TEST_SKIP='Example|^(TestClusterCSCLive|TestCSCPolicy(Fanout)?Live)'
+        make -- "${MAKE_TARGET:?make-target must not be empty}" TEST_SKIP='Example|^(TestClusterCSCLive|TestCSCPolicy(Fanout)?Live|TestShardedPubSubDelivery)'
       shell: bash

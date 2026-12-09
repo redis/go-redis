@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Checks the standalone scenario harness itself against a fake fault injector,
@@ -19,7 +21,7 @@ import (
 // unless both variables are set:
 //
 //	E2E_FAKE_FI_ENDPOINT=redis://127.0.0.1:17100
-//	E2E_FAKE_FI_DROP_CMD='docker exec e2e-fm-redis redis-cli client kill type normal skipme yes'
+//	E2E_FAKE_FI_DROP_CMD='docker exec e2e-fm-redis redis-cli client kill user default skipme yes'
 func TestStandaloneScenarioHarnessAgainstFakeFI(t *testing.T) {
 	endpoint := os.Getenv("E2E_FAKE_FI_ENDPOINT")
 	dropCmd := os.Getenv("E2E_FAKE_FI_DROP_CMD")
@@ -50,10 +52,18 @@ func TestStandaloneScenarioHarnessAgainstFakeFI(t *testing.T) {
 			http.Error(w, "unknown setup", http.StatusNotFound)
 			return
 		}
-		go func() {
-			parts := strings.Fields(dropCmd)
-			_ = exec.Command(parts[0], parts[1:]...).Run()
-		}()
+		// The completed fake action is the boundary observed by the test.
+		parts := strings.Fields(dropCmd)
+		if len(parts) == 0 {
+			http.Error(w, "empty drop command", http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		if out, err := exec.CommandContext(ctx, parts[0], parts[1:]...).CombinedOutput(); err != nil {
+			http.Error(w, "drop command failed: "+err.Error()+": "+string(out), http.StatusInternalServerError)
+			return
+		}
 		_, _ = w.Write([]byte(`{"action_id":"act-1"}`))
 	})
 	mux.HandleFunc("/topology-change-standalone/setup", func(w http.ResponseWriter, r *http.Request) {
