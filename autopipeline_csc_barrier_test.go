@@ -609,3 +609,28 @@ func TestAPCSC_G3_FDPipelinedWriteThenRead(t *testing.T) {
 		})
 	}
 }
+
+// A nil batch member is rejected with ErrFDPipelineDiverts, as without CSC,
+// instead of panicking in the write barrier.
+func TestAPCSC_FDPipelinedNilMember(t *testing.T) {
+	for _, m := range apBarrierModes {
+		if !m.fd {
+			continue
+		}
+		t.Run(m.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := newCSCFaultServer(t)
+			c, _ := newBarrierTestClient(t, s)
+			ap := newBarrierTestAP(t, c, m, AutoPipelineOptions{})
+			primeCached(t, c, "k", "v1")
+			for _, batch := range [][]Cmder{
+				{nil},
+				{NewStatusCmd(ctx, "set", "k", "v2"), nil},
+			} {
+				if err := ap.FDPipelined(ctx, batch); !errors.Is(err, ErrFDPipelineDiverts) {
+					t.Fatalf("FDPipelined(%v): err=%v, want ErrFDPipelineDiverts", batch, err)
+				}
+			}
+		})
+	}
+}
