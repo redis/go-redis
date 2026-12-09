@@ -1207,9 +1207,10 @@ func (c *PubSub) rotateRESP2(target *pool.Conn) error {
 	// changed during the dial.
 	if err := c.resubscribe(ctx, newCn); err != nil {
 		_ = c.closeConn(newCn)
-		if fenceErr != nil {
-			c.reconnect(ctx, err)
-		}
+		// The old connection may already be unsubscribed, whether or not
+		// the fence write failed, so restore the subscriptions on a fresh
+		// connection.
+		c.reconnect(ctx, err)
 		return fmt.Errorf("redis: pubsub credentials rotation: %w", err)
 	}
 	target.SetPubSubReAuth(nil)

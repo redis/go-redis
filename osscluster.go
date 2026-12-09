@@ -4411,16 +4411,20 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...s
 
 // maintenance notifications won't work here for now
 func (c *ClusterClient) pubSub() *PubSub {
-	var node *clusterNode
+	// A credentials rotation dials the replacement connection while the old
+	// one is still open, so the node is tracked per connection.
+	var (
+		nodesMu sync.Mutex
+		nodes   = make(map[*pool.Conn]*clusterNode)
+	)
 	pubsub := &PubSub{
 		opt: c.opt.clientOptions(),
 		rec: c.rec,
 		newConn: func(ctx context.Context, addr string, channels []string, onInit ...func(*pool.Conn)) (*pool.Conn, error) {
-			if node != nil {
-				panic("node != nil")
-			}
-
-			var err error
+			var (
+				node *clusterNode
+				err  error
+			)
 
 			if len(channels) > 0 {
 				slot := clusterKeySlot(channels[0])
@@ -4451,17 +4455,23 @@ func (c *ClusterClient) pubSub() *PubSub {
 			}
 			cn, err := node.Client.newPubSubConn(ctx, node.Client.opt.Addr, channels, onInit...)
 			if err != nil {
-				node = nil
 				return nil, err
 			}
+			nodesMu.Lock()
+			nodes[cn] = node
+			nodesMu.Unlock()
 			return cn, nil
 		},
 		closeConn: func(cn *pool.Conn) error {
-			// Untrack connection from PubSubPool
-			node.Client.pubSubPool.UntrackConn(cn)
-			err := cn.Close()
-			node = nil
-			return err
+			nodesMu.Lock()
+			node := nodes[cn]
+			delete(nodes, cn)
+			nodesMu.Unlock()
+			if node != nil {
+				// Untrack connection from PubSubPool
+				node.Client.pubSubPool.UntrackConn(cn)
+			}
+			return cn.Close()
 		},
 	}
 	pubsub.init()

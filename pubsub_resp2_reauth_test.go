@@ -1,12 +1,16 @@
 package redis_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -473,6 +477,213 @@ func TestPubSubRESP2RotationKeepsUserUnsubscribeRealRedis(t *testing.T) {
 			t.Fatalf("internal unsubscribe of %s leaked to the caller", b)
 		}
 		if sub.Kind == "unsubscribe" && sub.Channel == a {
+			return
+		}
+	}
+}
+
+// failSubscribeConn fails every write that carries a subscribe command.
+type failSubscribeConn struct{ net.Conn }
+
+func (c failSubscribeConn) Write(b []byte) (int, error) {
+	if bytes.Contains(bytes.ToLower(b), []byte("subscribe")) {
+		return 0, errors.New("injected write failure")
+	}
+	return c.Conn.Write(b)
+}
+
+// When subscribing the replacement connection fails, the old connection is
+// already unsubscribed. The rotation must restore the subscriptions on a
+// fresh connection instead of leaving the handle without a subscription.
+func TestPubSubRESP2RotationRestoresSubscriptionOnReplacementFailureRealRedis(t *testing.T) {
+	admin, users := resp2ReauthUsers(t)
+	provider := newTestStreamingProvider(users[0][0], users[0][1])
+
+	var dials atomic.Int32
+	client := redis.NewClient(&redis.Options{
+		Addr:                         resp2ReauthAddr(),
+		Protocol:                     2,
+		StreamingCredentialsProvider: provider,
+		DisableIdentity:              true,
+		MaintNotificationsConfig: &maintnotifications.Config{
+			Mode: maintnotifications.ModeDisabled,
+		},
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			cn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			// The second connection is the rotation's replacement.
+			if dials.Add(1) == 2 {
+				return failSubscribeConn{cn}, nil
+			}
+			return cn, nil
+		},
+	})
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	channel := "resp2reauth_restore_" + users[0][0]
+	ps := client.Subscribe(ctx, channel)
+	defer ps.Close()
+	if _, err := ps.Receive(ctx); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+
+	provider.Update(users[1][0], users[1][1])
+
+	if !waitFor(t, 5*time.Second, func() bool {
+		c := subscribedConns(t, admin)
+		return c[users[1][0]] == 1 && c[users[0][0]] == 0
+	}) {
+		t.Fatalf("after failed rotation: subscribed conns = %v, want only %s",
+			subscribedConns(t, admin), users[1][0])
+	}
+	if got := dials.Load(); got < 3 {
+		t.Fatalf("dials = %d, want at least 3 (initial, failed replacement, restore)", got)
+	}
+
+	if err := admin.Publish(ctx, channel, "after").Err(); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		msg, err := ps.ReceiveMessage(ctx)
+		if err != nil {
+			t.Fatalf("ReceiveMessage after failed rotation: %v", err)
+		}
+		if msg.Payload == "after" {
+			return
+		}
+	}
+}
+
+// resp2ReauthClusterAddrs is the cluster of the docker-compose stack, or the
+// one that REDIS_CLUSTER_ADDRS (comma-separated) selects.
+func resp2ReauthClusterAddrs() []string {
+	if v := os.Getenv("REDIS_CLUSTER_ADDRS"); v != "" {
+		return strings.Split(v, ",")
+	}
+	return []string{"127.0.0.1:16600", "127.0.0.1:16601", "127.0.0.1:16602"}
+}
+
+// clusterSubscribedConns is subscribedConns across every master of the cluster.
+func clusterSubscribedConns(t *testing.T, admin *redis.ClusterClient) map[string]int {
+	t.Helper()
+	var mu sync.Mutex
+	out := map[string]int{}
+	err := admin.ForEachMaster(context.Background(), func(ctx context.Context, c *redis.Client) error {
+		list, err := c.ClientList(ctx).Result()
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, line := range strings.Split(list, "\n") {
+			var user string
+			var sub, ssub int
+			for _, f := range strings.Fields(line) {
+				k, v, ok := strings.Cut(f, "=")
+				if !ok {
+					continue
+				}
+				switch k {
+				case "user":
+					user = v
+				case "sub":
+					sub, _ = strconv.Atoi(v)
+				case "ssub":
+					ssub, _ = strconv.Atoi(v)
+				}
+			}
+			if sub+ssub > 0 {
+				out[user]++
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("CLIENT LIST: %v", err)
+	}
+	return out
+}
+
+// A RESP2 rotation on a ClusterClient subscription dials the replacement while
+// the old connection is open. The cluster connection factory must allow that.
+func TestPubSubRESP2RotationClusterRealRedis(t *testing.T) {
+	if re, _ := strconv.ParseBool(os.Getenv("RE_CLUSTER")); re {
+		t.Skip("needs ACL SETUSER on a standalone cluster")
+	}
+	addrs := resp2ReauthClusterAddrs()
+	admin := redis.NewClusterClient(&redis.ClusterOptions{Addrs: addrs, Protocol: 2})
+	defer admin.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := admin.Ping(ctx).Err(); err != nil {
+		t.Skipf("redis cluster not reachable at %v: %v", addrs, err)
+	}
+
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+	var users [2][2]string
+	for i := range users {
+		name := fmt.Sprintf("resp2reauth_cl_%d_%s", i, suffix)
+		pass := "pass_" + name
+		err := admin.ForEachMaster(ctx, func(ctx context.Context, c *redis.Client) error {
+			return c.Do(ctx, "ACL", "SETUSER", name, "on", ">"+pass, "~*", "&*", "+@all").Err()
+		})
+		if err != nil {
+			t.Skipf("ACL SETUSER failed: %v", err)
+		}
+		users[i] = [2]string{name, pass}
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		for _, u := range users {
+			_ = admin.ForEachMaster(ctx, func(ctx context.Context, c *redis.Client) error {
+				return c.Do(ctx, "ACL", "DELUSER", u[0]).Err()
+			})
+		}
+	})
+
+	provider := newTestStreamingProvider(users[0][0], users[0][1])
+	client := redis.NewClusterClient(&redis.ClusterOptions{
+		Addrs:                        addrs,
+		Protocol:                     2,
+		StreamingCredentialsProvider: provider,
+		DisableIdentity:              true,
+		MaintNotificationsConfig: &maintnotifications.Config{
+			Mode: maintnotifications.ModeDisabled,
+		},
+	})
+	defer client.Close()
+
+	channel := "resp2reauth_cluster_" + suffix
+	ps := client.Subscribe(ctx, channel)
+	defer ps.Close()
+	if _, err := ps.Receive(ctx); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+
+	provider.Update(users[1][0], users[1][1])
+
+	if !waitFor(t, 5*time.Second, func() bool {
+		c := clusterSubscribedConns(t, admin)
+		return c[users[1][0]] == 1 && c[users[0][0]] == 0
+	}) {
+		t.Fatalf("after rotation: subscribed conns = %v, want only %s",
+			clusterSubscribedConns(t, admin), users[1][0])
+	}
+
+	if err := admin.Publish(ctx, channel, "after").Err(); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		msg, err := ps.ReceiveMessage(ctx)
+		if err != nil {
+			t.Fatalf("ReceiveMessage after rotation: %v", err)
+		}
+		if msg.Payload == "after" {
 			return
 		}
 	}
