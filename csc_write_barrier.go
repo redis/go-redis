@@ -280,7 +280,11 @@ func cscWriteOutcomeUnknown(err error) bool {
 	}
 	return !errors.Is(err, ErrAutoPipelineQueueFull) &&
 		!errors.Is(err, errDoNoArgs) &&
-		!errors.Is(err, ErrSubmitBlockingFace)
+		!errors.Is(err, ErrSubmitBlockingFace) &&
+		!errors.Is(err, ErrFDPipelineUnavailable) &&
+		!errors.Is(err, ErrFDPipelineDiverts) &&
+		!errors.Is(err, ErrFDPipelineSpansEngines) &&
+		!errors.Is(err, ErrFDPipelineTooLarge)
 }
 
 // writeBegin registers a write to keys (raw Redis keys in the keyPrefix
@@ -491,6 +495,10 @@ func (r *cscWriteRegistrar) registerBatch(cmds []Cmder) *cscWriteTicket {
 	keys := buf[:0]
 	global := false
 	for _, cmd := range cmds {
+		// A nil member is left to the executor, which rejects the batch.
+		if cmd == nil {
+			continue
+		}
 		var class cscWriteClass
 		keys, class = cscWriteKeys(view, cmd, keys)
 		if class == cscWriteGlobal {
@@ -584,6 +592,9 @@ func cscBatchOutcome(err error, cmds []Cmder) error {
 		return err
 	}
 	for _, cmd := range cmds {
+		if cmd == nil {
+			continue
+		}
 		if e := cmd.rawErr(); cscWriteOutcomeUnknown(e) {
 			return e
 		}
