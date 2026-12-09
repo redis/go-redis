@@ -1123,7 +1123,10 @@ func IsConnInit(ctx context.Context) bool {
 func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 	// Dial paths such as PubSub do not pass through command submission.
 	// Handshake commands and OnConnect must not inherit application cache intent.
-	ctx = context.WithValue(cscUnmarkedContext(ctx), connInitKey{}, true)
+	// Credential providers get the caller's context as is; the init marker is
+	// for the handshake commands and the hooks that see them.
+	credCtx := cscUnmarkedContext(ctx)
+	ctx = context.WithValue(credCtx, connInitKey{}, true)
 	// This function is called in two scenarios:
 	// 1. First-time init: Connection is in CREATED state (from pool.Get())
 	//    - We need to transition CREATED → INITIALIZING and do the initialization
@@ -1228,7 +1231,7 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 		}
 
 		credentials, unsubscribeFromCredentialsProvider, initErr := subscribeStreamingCredentials(
-			ctx, c.opt.StreamingCredentialsProvider, credListener,
+			credCtx, c.opt.StreamingCredentialsProvider, credListener,
 		)
 		if initErr != nil {
 			cn.GetStateMachine().Transition(pool.StateClosed)
@@ -1275,7 +1278,7 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 
 		username, password = credentials.BasicAuth()
 	} else {
-		username, password, initErr = c.opt.resolveCredentials(ctx)
+		username, password, initErr = c.opt.resolveCredentials(credCtx)
 		if initErr != nil {
 			cn.GetStateMachine().Transition(pool.StateClosed)
 			return fmt.Errorf("failed to resolve credentials: %w", initErr)
