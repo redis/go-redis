@@ -386,7 +386,7 @@ func (cmd *IntPointerSliceCmd) readReply(rd *proto.Reader) error {
 		if err != nil && err != Nil {
 			return err
 		}
-		if err == Nil {
+		if err == nil {
 			cmd.val = append(cmd.val, &val)
 		} else {
 			cmd.val = append(cmd.val, nil)

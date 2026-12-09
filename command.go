@@ -5217,20 +5217,20 @@ func (cmd *ClusterSlotsCmd) String() string {
 }
 
 func (cmd *ClusterSlotsCmd) readReply(rd *proto.Reader) error {
-	n, err := rd.ReadArrayLen()
+	slotCount, err := rd.ReadArrayLen()
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]ClusterSlot, 0, arrayReplyPrealloc(n))
+	cmd.val = make([]ClusterSlot, 0, arrayReplyPrealloc(slotCount))
 
-	for i := 0; i < n; i++ {
+	for i := 0; i < slotCount; i++ {
 		cmd.val = append(cmd.val, ClusterSlot{})
-		n, err = rd.ReadArrayLen()
+		slotLen, err := rd.ReadArrayLen()
 		if err != nil {
 			return err
 		}
-		if n < 2 {
-			return fmt.Errorf("redis: got %d elements in cluster info, expected at least 2", n)
+		if slotLen < 2 {
+			return fmt.Errorf("redis: got %d elements in cluster info, expected at least 2", slotLen)
 		}
 
 		start, err := rd.ReadInt()
@@ -5244,7 +5244,7 @@ func (cmd *ClusterSlotsCmd) readReply(rd *proto.Reader) error {
 		}
 
 		// subtract start and end.
-		nodeCount := n - 2
+		nodeCount := slotLen - 2
 		nodes := make([]ClusterNode, 0, arrayReplyPrealloc(nodeCount))
 
 		for j := 0; j < nodeCount; j++ {
@@ -5253,7 +5253,7 @@ func (cmd *ClusterSlotsCmd) readReply(rd *proto.Reader) error {
 				return err
 			}
 			if nn < 2 || nn > 4 {
-				return fmt.Errorf("got %d elements in cluster info address, expected 2, 3, or 4", n)
+				return fmt.Errorf("got %d elements in cluster info address, expected 2, 3, or 4", nn)
 			}
 
 			nodes = append(nodes, ClusterNode{})
