@@ -617,9 +617,12 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 
 		if err != nil {
 			c.mu.Lock()
-			if cn == c.rotatedFrom && c.cn != nil {
+			if cn == c.rotatedFrom && c.cn != nil && !isRedisError(err) {
 				// A credentials rotation replaced the connection under this
-				// read. Continue on the replacement.
+				// read. Continue on the replacement. A command error reply
+				// (for example NOPERM) leaves the old connection usable and
+				// it may still have messages queued, so it is returned below
+				// and the next read continues the drain.
 				c.endDrain()
 				cn = c.cn
 				c.mu.Unlock()
