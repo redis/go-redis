@@ -1169,7 +1169,16 @@ func (fd *fdEngine) hostHook(ctx context.Context, cmd Cmder, b *apBatch, hookDon
 	if outer := fd.ap.config.fdOuterHooks; outer != nil {
 		// Cluster child: the ClusterClient's hooks wrap the node client's.
 		err = outer.withProcessHook(ctx, cmd, func(ctx context.Context, cmd Cmder) error {
-			return fd.ap.pipeliner.withProcessHook(ctx, cmd, wait)
+			nodeErr := fd.ap.pipeliner.withProcessHook(ctx, cmd, wait)
+			// A node hook that short-circuited left the reader writing into
+			// cmd. Wait for it, and publish the node chain's result, so an
+			// outer hook that reads cmd.Err() sees a settled command.
+			if !awaited {
+				<-hookDone
+				awaited = true
+				fdSetErrSafe(cmd, nodeErr)
+			}
+			return nodeErr
 		})
 	} else {
 		err = fd.ap.pipeliner.withProcessHook(ctx, cmd, wait)

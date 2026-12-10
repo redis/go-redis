@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 )
@@ -92,5 +93,94 @@ func TestClusterFDRunsClusterProcessHooks(t *testing.T) {
 			t.Errorf("blocking=%t: a node hook ran outside the cluster hook", blocking)
 		}
 		mu.Unlock()
+	}
+}
+
+var errFDNodeHookBlocked = errors.New("blocked by the node hook")
+
+// fdNodeBlockHook returns an error for GET without calling next.
+type fdNodeBlockHook struct{}
+
+func (fdNodeBlockHook) DialHook(next DialHook) DialHook { return next }
+
+func (fdNodeBlockHook) ProcessHook(next ProcessHook) ProcessHook {
+	return func(ctx context.Context, cmd Cmder) error {
+		if cmd.Name() == "get" {
+			return errFDNodeHookBlocked
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (fdNodeBlockHook) ProcessPipelineHook(next ProcessPipelineHook) ProcessPipelineHook {
+	return next
+}
+
+// fdReadErrHook reads cmd.Err() after next, as a tracing hook does.
+type fdReadErrHook struct {
+	mu   *sync.Mutex
+	seen *[]error
+}
+
+func (fdReadErrHook) DialHook(next DialHook) DialHook { return next }
+
+func (h fdReadErrHook) ProcessHook(next ProcessHook) ProcessHook {
+	return func(ctx context.Context, cmd Cmder) error {
+		err := next(ctx, cmd)
+		if cmd.Name() == "get" {
+			h.mu.Lock()
+			*h.seen = append(*h.seen, cmd.Err())
+			h.mu.Unlock()
+		}
+		return err
+	}
+}
+
+func (fdReadErrHook) ProcessPipelineHook(next ProcessPipelineHook) ProcessPipelineHook {
+	return next
+}
+
+// A cluster hook that reads cmd.Err() after a node hook short-circuited must
+// see the node hook's error. The command is already on the wire, so the reply
+// reader writes into cmd until the command completes. Run with -race.
+func TestClusterFDNodeHookShortCircuitIsVisibleToClusterHook(t *testing.T) {
+	_ = dialClusterFDTest(t).Close() // skips when no cluster is reachable
+	cc := NewClusterClient(&ClusterOptions{Addrs: clusterFDTestAddrs})
+	t.Cleanup(func() { _ = cc.Close() })
+
+	var mu sync.Mutex
+	var seen []error
+	cc.AddHook(fdReadErrHook{mu: &mu, seen: &seen})
+	cc.OnNewNode(func(node *Client) {
+		node.AddHook(fdNodeBlockHook{})
+	})
+
+	ap, err := cc.AutoPipelineWithOptions(&AutoPipelineOptions{FullDuplex: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ap.clusterFD == nil {
+		t.Fatal("full duplex did not engage on the cluster")
+	}
+
+	ctx := context.Background()
+	if err := ap.Set(ctx, "fd:hooks:short", "v", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200; i++ {
+		if err := ap.Get(ctx, "fd:hooks:short").Err(); !errors.Is(err, errFDNodeHookBlocked) {
+			t.Fatalf("Get err = %v, want the node hook's error", err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 200 {
+		t.Fatalf("cluster hook ran %d times, want 200", len(seen))
+	}
+	for i, err := range seen {
+		if !errors.Is(err, errFDNodeHookBlocked) {
+			t.Fatalf("cluster hook call %d read cmd.Err() = %v, want the node hook's error", i, err)
+		}
 	}
 }
