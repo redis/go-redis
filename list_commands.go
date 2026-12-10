@@ -44,7 +44,7 @@ func (c cmdable) BLPop(ctx context.Context, timeout time.Duration, keys ...strin
 	for i, key := range keys {
 		args[1+i] = key
 	}
-	args[len(args)-1] = formatSec(ctx, timeout)
+	args[len(args)-1] = timeout.Seconds()
 	cmd := NewStringSliceCmd(ctx, args...)
 	cmd.setReadTimeout(timeout)
 	_ = c(ctx, cmd)
@@ -76,7 +76,7 @@ func (c cmdable) BRPop(ctx context.Context, timeout time.Duration, keys ...strin
 	for i, key := range keys {
 		args[1+i] = key
 	}
-	args[len(keys)+1] = formatSec(ctx, timeout)
+	args[len(keys)+1] = timeout.Seconds()
 	cmd := NewStringSliceCmd(ctx, args...)
 	cmd.setReadTimeout(timeout)
 	_ = c(ctx, cmd)
@@ -93,7 +93,7 @@ func (c cmdable) BRPopLPush(ctx context.Context, source, destination string, tim
 		"brpoplpush",
 		source,
 		destination,
-		formatSec(ctx, timeout),
+		timeout.Seconds(),
 	)
 	cmd.setReadTimeout(timeout)
 	_ = c(ctx, cmd)
@@ -339,7 +339,7 @@ func (c cmdable) LMove(ctx context.Context, source, destination, srcpos, destpos
 func (c cmdable) BLMove(
 	ctx context.Context, source, destination, srcpos, destpos string, timeout time.Duration,
 ) *StringCmd {
-	cmd := NewStringCmd(ctx, "blmove", source, destination, srcpos, destpos, formatSec(ctx, timeout))
+	cmd := NewStringCmd(ctx, "blmove", source, destination, srcpos, destpos, timeout.Seconds())
 	cmd.setReadTimeout(timeout)
 	_ = c(ctx, cmd)
 	return cmd
@@ -361,7 +361,7 @@ func (c cmdable) LMoveM(ctx context.Context, source, destination, srcpos, destpo
 func (c cmdable) BLMoveM(ctx context.Context, source, destination, srcpos, destpos string, timeout time.Duration, a LMoveMArgs) *StringSliceCmd {
 	args := make([]interface{}, 6, 9)
 	args[0], args[1], args[2], args[3], args[4] = "blmovem", source, destination, srcpos, destpos
-	args[5] = formatSec(ctx, timeout)
+	args[5] = timeout.Seconds()
 	args = a.appendArgs(args)
 	cmd := NewStringSliceCmd(ctx, args...)
 	cmd.setReadTimeout(timeout)
