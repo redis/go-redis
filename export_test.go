@@ -217,4 +217,3 @@ func (c *sentinelFailover) Sentinel() *SentinelClient {
 	defer c.mu.RUnlock()
 	return c.sentinel
 }
-

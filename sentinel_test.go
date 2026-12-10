@@ -1396,7 +1396,12 @@ func TestSentinelFailover_MasterAddr_ContextDeadlineExceededClearsCachedSentinel
 		t.Fatal("expected error on silent sentinel with expired context, got nil")
 	}
 
-	// The cached sentinel MUST be closed and cleared despite context deadline expiration.
+	// Teardown runs in the background after the singleflight caller returns,
+	// so poll until the cached sentinel is cleared and the address rotated.
+	deadline := time.Now().Add(2 * time.Second)
+	for failover.HasSentinel() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if failover.HasSentinel() {
 		t.Fatal("expected cached sentinel to be cleared after query failure")
 	}
@@ -1417,6 +1422,69 @@ func TestSentinelFailover_MasterAddr_ContextDeadlineExceededClearsCachedSentinel
 	}
 	if masterAddr != "127.0.0.1:6379" {
 		t.Fatalf("want 127.0.0.1:6379, got %s", masterAddr)
+	}
+	if !failover.HasSentinel() {
+		t.Fatal("expected healthy sentinel to be established as cached sentinel")
+	}
+}
+
+// TestSentinelFailover_ReplicaAddrs_ContextDeadlineExceededClearsCachedSentinel
+// tests issue #4065 for ReplicaAddrs: when querying the cached sentinel exceeds
+// the caller's context deadline, the background teardown closes and clears the
+// cached sentinel and rotates its address so the next call fails over.
+func TestSentinelFailover_ReplicaAddrs_ContextDeadlineExceededClearsCachedSentinel(t *testing.T) {
+	silentLn := newTestSilentSentinelServer(t)
+	defer silentLn.Close()
+
+	healthyServer := newTestMockSentinelServer(t, "127.0.0.1:6379")
+	defer healthyServer.Close()
+
+	sentinelAddrs := []string{silentLn.Addr().String(), healthyServer.Addr()}
+	failover := redis.NewTestSentinelFailover(&redis.FailoverOptions{
+		MasterName:    "mymaster",
+		SentinelAddrs: sentinelAddrs,
+		DialTimeout:   150 * time.Millisecond,
+		ReadTimeout:   150 * time.Millisecond,
+	}, sentinelAddrs)
+	defer failover.Close()
+
+	silentCli := redis.NewSentinelClient(&redis.Options{
+		Addr:        silentLn.Addr().String(),
+		DialTimeout: 150 * time.Millisecond,
+		ReadTimeout: 150 * time.Millisecond,
+	})
+	failover.SetSentinel(silentCli)
+
+	callCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	_, err := failover.ReplicaAddrs(callCtx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want context.DeadlineExceeded, got %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for failover.HasSentinel() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if failover.HasSentinel() {
+		t.Fatal("expected cached sentinel to be cleared after query failure")
+	}
+
+	addrs := failover.SentinelAddrs()
+	if len(addrs) > 0 && addrs[0] == silentLn.Addr().String() {
+		t.Fatalf("expected failed sentinel to be rotated from index 0, got %v", addrs)
+	}
+
+	freshCtx, freshCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer freshCancel()
+
+	replicas, err := failover.ReplicaAddrs(freshCtx)
+	if err != nil {
+		t.Fatalf("ReplicaAddrs with fresh context failed: %v", err)
+	}
+	if len(replicas) != 1 || replicas[0] != "127.0.0.1:6380" {
+		t.Fatalf("want [127.0.0.1:6380], got %v", replicas)
 	}
 	if !failover.HasSentinel() {
 		t.Fatal("expected healthy sentinel to be established as cached sentinel")
@@ -1940,4 +2008,3 @@ func TestSentinelFailover_CanceledContextPreservesCachedSentinel(t *testing.T) {
 		}
 	})
 }
-

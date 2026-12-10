@@ -1211,7 +1211,7 @@ func (c *sentinelFailover) masterAddrOnce(ctx context.Context) (string, error) {
 
 	if c.sentinel != nil {
 		if c.sentinel == sentinel {
-			if errors.Is(ctx.Err(), context.Canceled) {
+			if errors.Is(context.Cause(ctx), context.Canceled) {
 				return "", ctx.Err()
 			}
 			addr := c.sentinel.opt.Addr
@@ -1344,7 +1344,7 @@ func (c *sentinelFailover) replicaAddrsOnce(ctx context.Context, useDisconnected
 
 	if c.sentinel != nil {
 		if c.sentinel == sentinel {
-			if errors.Is(ctx.Err(), context.Canceled) {
+			if errors.Is(context.Cause(ctx), context.Canceled) {
 				return nil, ctx.Err()
 			}
 			if queryErr != nil {
