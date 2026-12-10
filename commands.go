@@ -145,7 +145,7 @@ func appendStructField(dst []interface{}, v reflect.Value) []interface{} {
 	emit := 0
 	for i := range fields {
 		f := &fields[i]
-		if field := v.Field(f.index); !(f.omitEmpty && isEmptyValue(field)) && field.CanInterface() {
+		if field := v.Field(f.index); (!f.omitEmpty || !isEmptyValue(field)) && field.CanInterface() {
 			emit++
 		}
 	}
