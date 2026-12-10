@@ -1441,3 +1441,132 @@ func TestHandoffClosesTransportOnFailureAndSuccess(t *testing.T) {
 		}
 	})
 }
+
+func TestOnPutQueueFailureUntracksMovingOperation(t *testing.T) {
+	manager := createTestManager("127.0.0.1:6379")
+	processor := NewPoolHook(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return &mockNetConn{addr: addr}, nil
+	}, "tcp", DefaultConfig(), manager)
+
+	if err := processor.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	conn := createMockPoolConnection()
+	handler := &NotificationHandler{manager: manager, operationsManager: manager}
+	if err := handler.markConnForHandoff(conn, "new-endpoint:6379", 101, time.Now().Add(time.Minute)); err != nil {
+		t.Fatalf("markConnForHandoff: %v", err)
+	}
+	if got := manager.GetActiveOperationCount(); got != 1 {
+		t.Fatalf("active operations after MOVING: got %d, want 1", got)
+	}
+
+	shouldPool, shouldRemove, err := processor.OnPut(context.Background(), conn)
+	if err != nil {
+		t.Fatalf("OnPut: %v", err)
+	}
+	if shouldPool || !shouldRemove {
+		t.Fatalf("OnPut returned shouldPool=%v shouldRemove=%v, want false, true", shouldPool, shouldRemove)
+	}
+	if got := manager.GetActiveOperationCount(); got != 0 {
+		t.Fatalf("active operations after OnPut queue failure: got %d, want 0", got)
+	}
+	if manager.IsHandoffInProgress() {
+		t.Fatal("IsHandoffInProgress is true after OnPut queue failure")
+	}
+}
+
+func TestOnRemoveUntracksMovingOperation(t *testing.T) {
+	manager := createTestManager("127.0.0.1:6379")
+	processor := NewPoolHook(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return &mockNetConn{addr: addr}, nil
+	}, "tcp", DefaultConfig(), manager)
+	defer processor.Shutdown(context.Background())
+
+	conn := createMockPoolConnection()
+	handler := &NotificationHandler{manager: manager, operationsManager: manager}
+	if err := handler.markConnForHandoff(conn, "new-endpoint:6379", 202, time.Now().Add(time.Minute)); err != nil {
+		t.Fatalf("markConnForHandoff: %v", err)
+	}
+	if got := manager.GetActiveOperationCount(); got != 1 {
+		t.Fatalf("active operations after MOVING: got %d, want 1", got)
+	}
+
+	// Simulate pool removal (e.g. command error or pool.Close) before OnPut queues handoff.
+	processor.OnRemove(context.Background(), conn, errors.New("connection closed"))
+
+	if got := manager.GetActiveOperationCount(); got != 0 {
+		t.Fatalf("active operations after OnRemove: got %d, want 0", got)
+	}
+	if manager.IsHandoffInProgress() {
+		t.Fatal("IsHandoffInProgress is true after OnRemove")
+	}
+}
+
+func TestShutdownDrainsQueuedHandoffAndUntracksMovingOperation(t *testing.T) {
+	manager := createTestManager("127.0.0.1:6379")
+	dialStarted := make(chan struct{})
+	releaseDial := make(chan struct{})
+
+	processor := NewPoolHook(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		select {
+		case <-dialStarted:
+		default:
+			close(dialStarted)
+		}
+		<-releaseDial
+		return &mockNetConn{addr: addr}, nil
+	}, "tcp", &Config{
+		Mode:              ModeAuto,
+		EndpointType:      EndpointTypeAuto,
+		MaxWorkers:        1,
+		HandoffQueueSize:  4,
+		MaxHandoffRetries: 1,
+	}, manager)
+
+	conn1 := createMockPoolConnection()
+	conn1.SetInitConnFunc(func(ctx context.Context, cn *pool.Conn) error { return nil })
+	conn2 := createMockPoolConnection()
+	conn2.SetInitConnFunc(func(ctx context.Context, cn *pool.Conn) error { return nil })
+
+	handler := &NotificationHandler{manager: manager, operationsManager: manager}
+	if err := handler.markConnForHandoff(conn1, "new-endpoint:6379", 301, time.Now().Add(time.Minute)); err != nil {
+		t.Fatalf("markConnForHandoff conn1: %v", err)
+	}
+	if err := handler.markConnForHandoff(conn2, "new-endpoint:6379", 302, time.Now().Add(time.Minute)); err != nil {
+		t.Fatalf("markConnForHandoff conn2: %v", err)
+	}
+
+	// Queue conn1 so the single worker blocks in dial.
+	if _, _, err := processor.OnPut(context.Background(), conn1); err != nil {
+		t.Fatalf("OnPut conn1: %v", err)
+	}
+	<-dialStarted
+
+	// Queue conn2 while the single worker is busy so conn2 sits in handoffQueue.
+	if _, _, err := processor.OnPut(context.Background(), conn2); err != nil {
+		t.Fatalf("OnPut conn2: %v", err)
+	}
+	if got := manager.GetActiveOperationCount(); got != 2 {
+		t.Fatalf("active operations before shutdown: got %d, want 2", got)
+	}
+
+	shutdownDone := make(chan error, 1)
+	go func() {
+		shutdownDone <- processor.Shutdown(context.Background())
+	}()
+
+	// Wait until shutdown has closed the signal channel, then release conn1's dial.
+	<-processor.workerManager.shutdown
+	close(releaseDial)
+
+	if err := <-shutdownDone; err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if got := manager.GetActiveOperationCount(); got != 0 {
+		t.Fatalf("active operations after Shutdown: got %d, want 0", got)
+	}
+	if processor.IsHandoffPending(conn2) {
+		t.Fatal("conn2 still marked pending after Shutdown drained handoffQueue")
+	}
+}
