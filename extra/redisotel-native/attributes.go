@@ -28,12 +28,14 @@ const (
 	AttrErrorType = "error.type"
 
 	// Redis-specific attributes
-	AttrRedisClientLibrary                = "redis.client.library"
-	AttrRedisClientConnectionPubSub       = "redis.client.connection.pubsub"
-	AttrRedisClientConnectionCloseReason  = "redis.client.connection.close.reason"
-	AttrRedisClientErrorsCategory         = "redis.client.errors.category"
-	AttrRedisClientErrorsInternal         = "redis.client.errors.internal"
-	AttrRedisClientOperationRetryAttempts = "redis.client.operation.retry_attempts"
+	AttrRedisClientLibrary                 = "redis.client.library"
+	AttrRedisClientConnectionPubSub        = "redis.client.connection.pubsub"
+	AttrRedisClientConnectionCloseReason   = "redis.client.connection.close.reason"
+	AttrRedisClientConnectionKind          = "connection_kind"
+	AttrRedisClientConnectionReAuthOutcome = "outcome"
+	AttrRedisClientErrorsCategory          = "redis.client.errors.category"
+	AttrRedisClientErrorsInternal          = "redis.client.errors.internal"
+	AttrRedisClientOperationRetryAttempts  = "redis.client.operation.retry_attempts"
 
 	// PubSub attributes
 	AttrRedisClientPubSubDirection = "redis.client.pubsub.direction"

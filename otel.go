@@ -90,6 +90,32 @@ type OTelRecorder interface {
 	RecordStreamLag(ctx context.Context, lag time.Duration, cn ConnInfo, streamName, consumerGroup, consumerName string)
 }
 
+// Re-authentication connection kinds and outcomes reported to
+// OTelReAuthRecorder.
+const (
+	ReAuthConnectionKindPooled = "pooled"
+	ReAuthConnectionKindPubSub = "pubsub"
+
+	ReAuthOutcomeAccepted       = "accepted"
+	ReAuthOutcomeRejected       = "rejected"
+	ReAuthOutcomeTransportError = "transport_error"
+)
+
+// OTelReAuthRecorder is an optional capability interface for recording the
+// outcome of an in-place re-authentication performed when a
+// StreamingCredentialsProvider rotates credentials. Initial connection
+// handshakes, RESP2 Pub/Sub reconnects, and provider errors are not reported.
+// Implementations of OTelRecorder can optionally implement this interface.
+// This is kept separate from OTelRecorder to avoid breaking existing
+// third-party implementations when new methods are added.
+type OTelReAuthRecorder interface {
+	// RecordReAuth records one in-place AUTH attempt.
+	// connectionKind is ReAuthConnectionKindPooled or ReAuthConnectionKindPubSub.
+	// outcome is ReAuthOutcomeAccepted, ReAuthOutcomeRejected or
+	// ReAuthOutcomeTransportError.
+	RecordReAuth(ctx context.Context, cn ConnInfo, connectionKind, outcome string)
+}
+
 // OTelConnectionCounter is an optional capability interface for recording
 // pending request changes via an UpDownCounter.
 // Implementations of OTelRecorder can optionally implement this interface
@@ -264,6 +290,12 @@ func (a *otelRecorderAdapter) RecordPubSubMessage(ctx context.Context, cn *pool.
 
 func (a *otelRecorderAdapter) RecordStreamLag(ctx context.Context, lag time.Duration, cn *pool.Conn, streamName, consumerGroup, consumerName string) {
 	a.recorder.RecordStreamLag(ctx, lag, toConnInfo(cn), streamName, consumerGroup, consumerName)
+}
+
+func (a *otelRecorderAdapter) RecordReAuth(ctx context.Context, cn *pool.Conn, connectionKind, outcome string) {
+	if r, ok := a.recorder.(OTelReAuthRecorder); ok {
+		r.RecordReAuth(ctx, toConnInfo(cn), connectionKind, outcome)
+	}
 }
 
 func (a *otelRecorderAdapter) RecordMultiDBFailover(ctx context.Context, fromFQDN, toFQDN, reason string, duration time.Duration) {

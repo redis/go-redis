@@ -79,6 +79,11 @@ func (c *PubSub) recorder() otel.Recorder {
 	return c.rec
 }
 
+// recordReAuth reports one in-place AUTH outcome for this Pub/Sub connection.
+func (c *PubSub) recordReAuth(ctx context.Context, cn *pool.Conn, outcome string) {
+	otel.RecordReAuth(c.recorder(), ctx, cn, ReAuthConnectionKindPubSub, outcome)
+}
+
 func (c *PubSub) String() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -261,6 +266,11 @@ func (c *PubSub) closeTheCn(reason error) error {
 		return nil
 	}
 	c.cn.SetPubSubReAuth(nil)
+	// Any AUTH still awaiting a reply will never get one: report a transport
+	// error for each once, before the pending count is cleared.
+	for i := 0; i < c.authPending; i++ {
+		c.recordReAuth(context.Background(), c.cn, ReAuthOutcomeTransportError)
+	}
 	c.authPending = 0
 	c.cmd = nil
 	err := c.closeConn(c.cn)
@@ -599,6 +609,7 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 				// fails with NOPERM.
 				if c.authPending > 0 && isAuthReplyError(err) {
 					c.authPending--
+					c.recordReAuth(ctx, cn, ReAuthOutcomeRejected)
 					c.reconnect(ctx, err)
 					c.mu.Unlock()
 					return nil, err
@@ -613,6 +624,7 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 		if c.authPending > 0 {
 			if val, ok := cmd.Val().(string); ok && strings.EqualFold(val, "OK") {
 				c.authPending--
+				c.recordReAuth(ctx, cn, ReAuthOutcomeAccepted)
 				c.mu.Unlock()
 				continue
 			}
@@ -1071,6 +1083,9 @@ func (c *PubSub) reauth(target *pool.Conn, username, password string) error {
 	}
 
 	err := c.writeCmd(ctx, cn, cmd)
+	if err != nil {
+		c.recordReAuth(ctx, cn, ReAuthOutcomeTransportError)
+	}
 	c.releaseConn(ctx, cn, err, false)
 	if err != nil {
 		return err
