@@ -61,6 +61,8 @@ type UniversalOptions struct {
 	SentinelDialer func(ctx context.Context, network, addr string) (net.Conn, error)
 	// SentinelTLSConfig: see FailoverOptions.SentinelTLSConfig.
 	SentinelTLSConfig *tls.Config
+	// SentinelOnConnect: see FailoverOptions.SentinelOnConnect.
+	SentinelOnConnect func(ctx context.Context, cn *Conn) error
 
 	MaxRetries      int
 	MinRetryBackoff time.Duration
@@ -393,6 +395,7 @@ func (o *UniversalOptions) Failover() *FailoverOptions {
 		SentinelAuthEmptyPassword: o.SentinelAuthEmptyPassword,
 		SentinelDialer:            o.SentinelDialer,
 		SentinelTLSConfig:         o.SentinelTLSConfig,
+		SentinelOnConnect:         o.SentinelOnConnect,
 
 		RouteByLatency:          o.RouteByLatency,
 		RouteByLatencyTolerance: o.RouteByLatencyTolerance,
