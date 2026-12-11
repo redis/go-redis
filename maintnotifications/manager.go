@@ -175,11 +175,10 @@ func (hm *Manager) InitPoolHookForPool(p pool.Pooler, baseDialer func(context.Co
 		poolSize = hm.options.GetPoolSize()
 		network = hm.options.GetNetwork()
 	}
-	hook := NewPoolHookWithPoolSize(baseDialer, network, hm.config, hm, poolSize)
-	hook.SetPool(p)
-	// The closed check, the append, AND the AddPoolHook must all be atomic with
-	// respect to Close's snapshot: hold the lock across all three so either Close
-	// runs first (closed==true here, so we neither register nor attach) or we
+	// The closed check, hook construction, append, AND AddPoolHook must all be
+	// atomic with respect to Close's snapshot: hold the lock across them so
+	// either Close runs first (closed==true here, so we neither spawn the hook's
+	// background circuit-breaker cleanup goroutine nor register/attach it) or we
 	// register+attach first (Close's snapshot then includes this hook and tears
 	// it down). Attaching outside the lock left a window where Close could
 	// snapshot/tear-down between the append and the attach, then AddPoolHook
@@ -191,6 +190,8 @@ func (hm *Manager) InitPoolHookForPool(p pool.Pooler, baseDialer func(context.Co
 	if hm.closed.Load() {
 		return
 	}
+	hook := NewPoolHookWithPoolSize(baseDialer, network, hm.config, hm, poolSize)
+	hook.SetPool(p)
 	hm.additionalPoolHooks = append(hm.additionalPoolHooks, additionalPoolHook{pool: p, hook: hook})
 	p.AddPoolHook(hook)
 }
@@ -385,11 +386,11 @@ func (hm *Manager) retireMaintNotificationsConns(ctx context.Context) {
 	// Missing the additional pools left pipeline connections in service with
 	// maintnotifications enabled but no hook attached after a runtime
 	// downgrade — pushes on them were silently dropped.
+	hm.hooksMu.RLock()
 	pools := make([]pool.Pooler, 0, 1+len(hm.additionalPoolHooks))
 	if hm.pool != nil {
 		pools = append(pools, hm.pool)
 	}
-	hm.hooksMu.RLock()
 	for _, ah := range hm.additionalPoolHooks {
 		if ah.pool != nil {
 			pools = append(pools, ah.pool)

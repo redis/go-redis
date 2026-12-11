@@ -3,6 +3,10 @@ package maintnotifications
 import (
 	"context"
 	"net"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -129,5 +133,111 @@ func TestCloseRetriesAdditionalHookAfterShutdownError(t *testing.T) {
 	}
 	if pipelinePool.removed != 1 {
 		t.Fatalf("retried Close must detach the hook from its pool, removals=%d", pipelinePool.removed)
+	}
+}
+
+type concurrentRetiringPool struct {
+	pool.Pooler
+	added   atomic.Int32
+	removed atomic.Int32
+}
+
+func (p *concurrentRetiringPool) AddPoolHook(pool.PoolHook)    { p.added.Add(1) }
+func (p *concurrentRetiringPool) RemovePoolHook(pool.PoolHook) { p.removed.Add(1) }
+func (p *concurrentRetiringPool) RetireConns(context.Context, []*pool.Conn, string) {
+}
+
+func countCircuitBreakerCleanupGoroutines() int {
+	buf := make([]byte, 64<<10)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Count(string(buf[:n]), "(*CircuitBreakerManager).cleanupLoop(")
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+}
+
+// TestInitPoolHookForPoolConcurrentWithCloseRetire guards against a data race
+// in retireMaintNotificationsConns reading len(additionalPoolHooks) outside
+// hooksMu while InitPoolHookForPool appends under hooksMu, and verifies every
+// attached hook is detached when Close finishes.
+func TestInitPoolHookForPoolConcurrentWithCloseRetire(t *testing.T) {
+	dialer := func(context.Context, string, string) (net.Conn, error) { return nil, nil }
+
+	for i := 0; i < 64; i++ {
+		client := &MockClient{options: &MockOptions{}}
+		primary := &concurrentRetiringPool{}
+		pipelinePool := &concurrentRetiringPool{}
+
+		manager, err := NewManager(client, primary, DefaultConfig())
+		if err != nil {
+			t.Fatalf("failed to create manager: %v", err)
+		}
+		// Ensure retireMaintNotificationsConns does not early-return on an empty set.
+		c1, c2 := net.Pipe()
+		cn := pool.NewConn(c1)
+		manager.TrackMaintNotificationsConn(cn)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			manager.InitPoolHookForPool(pipelinePool, dialer)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := manager.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}()
+
+		close(start)
+		wg.Wait()
+
+		_ = c1.Close()
+		_ = c2.Close()
+
+		if added, removed := pipelinePool.added.Load(), pipelinePool.removed.Load(); added != removed {
+			t.Fatalf("iteration %d: pipelinePool hooks leaked (added=%d, removed=%d)", i, added, removed)
+		}
+	}
+}
+
+// TestInitPoolHookForPoolClosedDoesNotLeakCleanupLoop verifies that calling
+// InitPoolHookForPool on a closed Manager does not construct a PoolHook and
+// leak its CircuitBreakerManager cleanupLoop goroutine.
+func TestInitPoolHookForPoolClosedDoesNotLeakCleanupLoop(t *testing.T) {
+	client := &MockClient{options: &MockOptions{}}
+	primary := &concurrentRetiringPool{}
+	pipelinePool := &concurrentRetiringPool{}
+
+	manager, err := NewManager(client, primary, DefaultConfig())
+	if err != nil {
+		t.Fatalf("failed to create manager: %v", err)
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	before := countCircuitBreakerCleanupGoroutines()
+	dialer := func(context.Context, string, string) (net.Conn, error) { return nil, nil }
+	for i := 0; i < 5; i++ {
+		manager.InitPoolHookForPool(pipelinePool, dialer)
+	}
+	// Let any newly spawned goroutines enter cleanupLoop so the stack count reflects them.
+	for i := 0; i < 10; i++ {
+		runtime.Gosched()
+	}
+	after := countCircuitBreakerCleanupGoroutines()
+
+	if pipelinePool.added.Load() != 0 {
+		t.Fatalf("closed manager must not attach hooks, added=%d", pipelinePool.added.Load())
+	}
+	if after > before {
+		t.Fatalf("InitPoolHookForPool on closed manager leaked %d CircuitBreakerManager.cleanupLoop goroutines (before=%d, after=%d)", after-before, before, after)
 	}
 }
