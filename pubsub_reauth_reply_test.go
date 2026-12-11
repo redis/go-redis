@@ -76,7 +76,10 @@ func authPendingPubSub(t *testing.T) (ps *PubSub, cn *pool.Conn, server net.Conn
 func pubSubAuthPending(ps *PubSub) int {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
-	return ps.authPending
+	if ps.authPending == nil {
+		return 0
+	}
+	return int(max(0, ps.authPending.count.Load()))
 }
 
 // writeFrames writes the given RESP frames to the fake server end in the
