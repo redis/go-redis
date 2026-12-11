@@ -70,7 +70,9 @@ type PubSub struct {
 	// rotatedFrom is the connection that a RESP2 credentials rotation
 	// replaced. It is unsubscribed and the reader drains it until the
 	// rotationFence pong, then continues on c.cn. A reader that fails on it
-	// also continues on c.cn instead of returning the error.
+	// also continues on c.cn instead of returning the error. It stays set,
+	// with rotatedFromClosed, after the drain ends, so a read still blocked
+	// on it is recognized.
 	rotatedFrom       *pool.Conn
 	rotationFence     string
 	rotatedFromClosed bool
@@ -614,16 +616,14 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 			}
 			return cmd.readReply(rd)
 		})
-
 		if err != nil {
 			c.mu.Lock()
-			if cn == c.rotatedFrom && c.cn != nil && !isRedisError(err) {
+			if cn == c.rotatedFrom && c.cn != nil && c.rotationErrReply(err) {
 				// A credentials rotation replaced the connection under this
-				// read. Continue on the replacement. A command error reply
-				// (for example NOPERM) leaves the old connection usable and
-				// it may still have messages queued, so it is returned below
-				// and the next read continues the drain.
-				c.endDrain()
+				// read. Continue on the replacement.
+				if c.drainPending() {
+					c.endDrain()
+				}
 				cn = c.cn
 				c.mu.Unlock()
 				continue
@@ -649,7 +649,7 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 		}
 
 		c.mu.Lock()
-		if cn == c.rotatedFrom && c.cn != nil {
+		if cn == c.rotatedFrom && c.cn != nil && c.drainPending() {
 			if internal, done := c.rotationReply(cmd.Val()); internal {
 				if done {
 					c.endDrain()
@@ -1230,7 +1230,7 @@ func (c *PubSub) rotateRESP2(target *pool.Conn) error {
 	time.AfterFunc(rotationDrainTimeout, func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if c.rotatedFrom == target {
+		if c.rotatedFrom == target && !c.rotatedFromClosed {
 			c.endDrain()
 		}
 	})
@@ -1243,11 +1243,26 @@ func (c *PubSub) drainPending() bool {
 	return c.rotatedFrom != nil && !c.rotatedFromClosed
 }
 
+// rotationErrReply reports whether err, read from the connection being
+// drained after a rotation, ends the drain. A non-Redis error means the
+// connection failed or the drain closed it. A Redis error after every
+// rotation unsubscribe reply is the fence's reply (for example NOPERM when
+// the old user may not run PING), since replies come in write order. Any
+// other Redis error belongs to the caller's own command and leaves the old
+// connection usable, with messages possibly still queued. c.mu must be held.
+func (c *PubSub) rotationErrReply(err error) bool {
+	if !isRedisError(err) {
+		return true
+	}
+	return c.drainPending() && len(c.rotationUnsubs) == 0
+}
+
 // endDrain closes the replaced connection and starts a rotation that was
-// requested while the drain was pending. c.mu must be held.
+// requested while the drain was pending. It keeps rotatedFrom, marked
+// closed, so a read still blocked on it sees the close error as part of the
+// rotation and continues on c.cn. c.mu must be held.
 func (c *PubSub) endDrain() {
 	c.closeRotatedFrom()
-	c.rotatedFrom = nil
 	c.rotationUnsubs = nil
 	if c.rotateAgain && c.cn != nil && !c.closed {
 		c.rotateAgain = false

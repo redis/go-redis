@@ -751,3 +751,139 @@ func TestPubSubRESP2RotationErrorReplyKeepsDrainingRealRedis(t *testing.T) {
 		}
 	}
 }
+
+// receiveUntilLast runs a ReceiveMessage loop, as a caller that stops on the
+// first error would, until it gets the "last" payload. wait returns the
+// errors the loop saw, or fails the test if "last" does not arrive.
+func receiveUntilLast(t *testing.T, ctx context.Context, ps *redis.PubSub) (wait func() []error) {
+	t.Helper()
+	var errs []error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			msg, err := ps.ReceiveMessage(ctx)
+			if err != nil {
+				errs = append(errs, err)
+				if ctx.Err() != nil {
+					return
+				}
+				continue
+			}
+			if msg.Payload == "last" {
+				return
+			}
+		}
+	}()
+	return func() []error {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("receiver did not get the message published after the rotation")
+		}
+		return errs
+	}
+}
+
+// failPingConn fails writes that carry PING once failing is set.
+type failPingConn struct {
+	net.Conn
+	failing *atomic.Bool
+}
+
+func (c failPingConn) Write(b []byte) (int, error) {
+	if c.failing.Load() && bytes.Contains(bytes.ToLower(b), []byte("ping")) {
+		return 0, errors.New("injected write failure")
+	}
+	return c.Conn.Write(b)
+}
+
+// When the fence write fails, the rotation closes the old connection at once.
+// A receiver blocked on that connection must continue on the replacement
+// instead of returning the close error.
+func TestPubSubRESP2RotationFenceWriteFailureBlockedReceiverRealRedis(t *testing.T) {
+	admin, users := resp2ReauthUsers(t)
+	provider := newTestStreamingProvider(users[0][0], users[0][1])
+
+	var dials atomic.Int32
+	var failing atomic.Bool
+	client := redis.NewClient(&redis.Options{
+		Addr:                         resp2ReauthAddr(),
+		Protocol:                     2,
+		StreamingCredentialsProvider: provider,
+		DisableIdentity:              true,
+		MaintNotificationsConfig: &maintnotifications.Config{
+			Mode: maintnotifications.ModeDisabled,
+		},
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			cn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if dials.Add(1) == 1 {
+				return failPingConn{Conn: cn, failing: &failing}, nil
+			}
+			return cn, nil
+		},
+	})
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	channel := "resp2reauth_fencefail_" + users[0][0]
+	ps := client.Subscribe(ctx, channel)
+	defer ps.Close()
+	if _, err := ps.Receive(ctx); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+
+	wait := receiveUntilLast(t, ctx, ps)
+	time.Sleep(100 * time.Millisecond) // let the receiver block in the read
+	failing.Store(true)
+	provider.Update(users[1][0], users[1][1])
+	if !waitFor(t, 3*time.Second, func() bool { return subscribedConns(t, admin)[users[1][0]] == 1 }) {
+		t.Fatalf("no subscribed connection for the new user: %v", subscribedConns(t, admin))
+	}
+	if err := admin.Publish(ctx, channel, "last").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if errs := wait(); len(errs) > 0 {
+		t.Fatalf("ReceiveMessage returned %d error(s) during rotation, first: %v", len(errs), errs[0])
+	}
+}
+
+// An old user that may subscribe but not run PING gets NOPERM for the
+// rotation's fence. That reply is internal: a receiver must not see it.
+func TestPubSubRESP2RotationFenceDeniedByACLRealRedis(t *testing.T) {
+	admin, users := resp2ReauthUsers(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := admin.Do(ctx, "ACL", "SETUSER", users[0][0], "-ping").Err(); err != nil {
+		t.Fatalf("ACL SETUSER: %v", err)
+	}
+
+	provider := newTestStreamingProvider(users[0][0], users[0][1])
+	client := resp2ReauthClient(provider)
+	defer client.Close()
+
+	channel := "resp2reauth_fenceacl_" + users[0][0]
+	ps := client.Subscribe(ctx, channel)
+	defer ps.Close()
+	if _, err := ps.Receive(ctx); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+
+	wait := receiveUntilLast(t, ctx, ps)
+	time.Sleep(100 * time.Millisecond) // let the receiver block in the read
+	provider.Update(users[1][0], users[1][1])
+	if !waitFor(t, 3*time.Second, func() bool { return subscribedConns(t, admin)[users[1][0]] == 1 }) {
+		t.Fatalf("no subscribed connection for the new user: %v", subscribedConns(t, admin))
+	}
+	if err := admin.Publish(ctx, channel, "last").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if errs := wait(); len(errs) > 0 {
+		t.Fatalf("ReceiveMessage returned %d error(s) during rotation, first: %v", len(errs), errs[0])
+	}
+}
