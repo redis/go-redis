@@ -284,6 +284,14 @@ func (hs *hooksMixin) hookCount() int {
 }
 
 func (hs *hooksMixin) processHook(ctx context.Context, cmd Cmder) error {
+	// A command rejected client-side before it could be sent (for example by
+	// argument validation in a command builder) is reported without a round
+	// trip; the builders still call the process hook so a pipeline records the
+	// failure. Only the explicit marker counts: an error left on a command by
+	// an earlier execution or hook call must not suppress a later real run.
+	if cmd.base().preFailed && cmd.rawErr() != nil {
+		return cmd.rawErr()
+	}
 	if hs.captureCacheIntent && cscBegin(ctx, cmd) {
 		defer cscLeave(cmd)
 	}
@@ -3832,6 +3840,7 @@ func (c *Client) TxPipelined(ctx context.Context, fn func(Pipeliner) error) ([]C
 // TxPipeline acts like Pipeline, but wraps queued commands with MULTI/EXEC.
 func (c *Client) TxPipeline() Pipeliner {
 	pipe := Pipeline{
+		tx: true,
 		exec: func(ctx context.Context, cmds []Cmder) error {
 			cmds = wrapMultiExec(ctx, cmds)
 			return c.processTxPipelineHook(ctx, cmds)
@@ -4009,6 +4018,7 @@ func (c *Conn) TxPipelined(ctx context.Context, fn func(Pipeliner) error) ([]Cmd
 // TxPipeline acts like Pipeline, but wraps queued commands with MULTI/EXEC.
 func (c *Conn) TxPipeline() Pipeliner {
 	pipe := Pipeline{
+		tx: true,
 		exec: func(ctx context.Context, cmds []Cmder) error {
 			cmds = wrapMultiExec(ctx, cmds)
 			return c.processTxPipelineHook(ctx, cmds)

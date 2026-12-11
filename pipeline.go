@@ -56,6 +56,7 @@ type Pipeline struct {
 	statefulCmdable
 
 	exec pipelineExecer
+	tx   bool
 	cmds []Cmder
 }
 
@@ -74,6 +75,8 @@ func (c *Pipeline) Do(ctx context.Context, args ...interface{}) *Cmd {
 	cmd := NewCmd(ctx, args...)
 	if len(args) == 0 {
 		cmd.SetErr(errors.New("redis: please enter the command to be executed"))
+		cmd.base().preFailed = true
+		_ = c.Process(ctx, cmd)
 		return cmd
 	}
 	_ = c.Process(ctx, cmd)
@@ -118,9 +121,59 @@ func (c *Pipeline) Exec(ctx context.Context) ([]Cmder, error) {
 	cmds := c.cmds
 	c.cmds = nil
 
+	// Separate commands that failed client-side validation before they were
+	// queued. They must not be written to the server, but they stay in the
+	// returned slice so the caller still sees the failure. Build the runnable
+	// slice lazily so an ordinary pipeline keeps its old allocation-free path.
+	var runnable []Cmder
+	preFailedAt := -1
+	var preFailedErr error
+	for i, cmd := range cmds {
+		if cmd.base().preFailed && cmd.rawErr() != nil {
+			if preFailedAt == -1 {
+				preFailedAt = i
+				preFailedErr = cmd.rawErr()
+				runnable = make([]Cmder, 0, len(cmds))
+				runnable = append(runnable, cmds[:i]...)
+			}
+			continue
+		}
+		if runnable != nil {
+			runnable = append(runnable, cmd)
+		}
+	}
+
+	if preFailedAt == -1 {
+		// Public pipeline commands are uncached. Do not pass an Exec mark to
+		// internal connection initialization or Cluster topology queries.
+		return cmds, c.exec(cscUnmarkedContext(ctx), cmds)
+	}
+
+	if c.tx || len(runnable) == 0 {
+		// A transaction containing a command rejected client-side must not be
+		// sent at all: EXEC would otherwise commit the remaining commands even
+		// though one of them was invalid. A plain pipeline (and a batch with
+		// nothing runnable) simply reports the error.
+		return cmds, preFailedErr
+	}
+
 	// Public pipeline commands are uncached. Do not pass an Exec mark to
 	// internal connection initialization or Cluster topology queries.
-	return cmds, c.exec(cscUnmarkedContext(ctx), cmds)
+	err := c.exec(cscUnmarkedContext(ctx), runnable)
+
+	// Report the first error in queue order. A command rejected client-side was
+	// never sent, but it still precedes any later server-side failure; when a
+	// sent command failed first, keep the error exec returned (it may carry
+	// serving-endpoint metadata that the raw command error lacks).
+	for i, cmd := range cmds {
+		if cmd.rawErr() != nil {
+			if i == preFailedAt {
+				return cmds, preFailedErr
+			}
+			break
+		}
+	}
+	return cmds, err
 }
 
 func (c *Pipeline) Pipelined(ctx context.Context, fn func(Pipeliner) error) ([]Cmder, error) {

@@ -378,8 +378,8 @@ func TestXRead_IDsLengthMismatch(t *testing.T) {
 			if err := cmd.Err(); err == nil || err.Error() != want {
 				t.Errorf("error mismatch: got %v, want %q", err, want)
 			}
-			if captured != nil {
-				t.Errorf("command was sent: %#v", captured.Args())
+			if captured == nil {
+				t.Errorf("failed command was not reported to the process hook")
 			}
 		})
 	}

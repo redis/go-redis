@@ -254,6 +254,8 @@ func (c cmdable) XRead(ctx context.Context, a *XReadArgs) *XStreamSliceCmd {
 	if len(a.IDs) > 0 && len(a.IDs) != len(a.Streams) {
 		cmd := NewXStreamSliceCmd(ctx)
 		cmd.SetErr(errors.New("redis: XRead IDs length must match Streams length"))
+		cmd.base().preFailed = true
+		_ = c(ctx, cmd)
 		return cmd
 	}
 
