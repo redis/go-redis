@@ -72,13 +72,15 @@ func (c *baseClient) readCSCAck(ctx context.Context, cn *pool.Conn, rd *proto.Re
 }
 
 // cscPipelineFlags disables tracking for uncached reads when a pipeline uses
-// a tracked main-pool connection. Dedicated pipeline connections are untracked.
-// Capture the flags once so metadata refresh cannot change the reply count.
+// a tracked OPTOUT main-pool connection. Dedicated pipeline connections track
+// in OPTIN mode, where CLIENT CACHING NO is an error and an unprefixed read
+// is not tracked, so they get no flags. Capture the flags once so metadata
+// refresh cannot change the reply count.
 func (c *baseClient) cscPipelineFlags(cn *pool.Conn, cmds []Cmder) []byte {
 	// Gate on the connection's init generation, not live client-level CSC: a
 	// mid-life disable must still prefix uncached OPTOUT commands on sockets
 	// that were initialized with TRACKING ON (#4236 item 1).
-	if c.cscPolicy.mode != TrackingModeOptOut || c.cscConnInitGen(cn.GetID()) == 0 {
+	if c.cscPolicy.mode != TrackingModeOptOut || cn.CscOptInOnly() || c.cscConnInitGen(cn.GetID()) == 0 {
 		return nil
 	}
 	var flags []byte

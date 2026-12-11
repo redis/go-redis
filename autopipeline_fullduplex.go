@@ -1857,31 +1857,32 @@ func (fd *fdEngine) attempt(bg context.Context, carry []fdReq) (unacked []fdReq,
 	// out PoolTimeout; init and session I/O stay on bg so accepted commands still
 	// complete during Close.
 	if ref := fd.client.loadPipelinePool(); ref != nil {
-		// Native FD never uses the cache. Keep it on untracked connections,
-		// instead of borrowing a tracked main connection and toggling caching
-		// before every read. The pool bounds this wait and Close cancels it.
-		// Keep this restriction after CSC serving stops: existing main-pool
-		// connections may still have tracking enabled.
-		untracked := fd.client.cscActive != nil
+		// With CSC, stay on the pipeline pool: its conns track in OPTIN mode
+		// (nothing is tracked without CLIENT CACHING YES), while main-pool
+		// conns track in the client's mode, which the FD writer does not
+		// speak. The pool bounds this wait and Close cancels it. Keep this
+		// restriction after CSC serving stops: existing main-pool connections
+		// may still have tracking enabled.
+		pipeOnly := fd.client.cscActive != nil
 		spill := false
-		if untracked {
+		if pipeOnly {
 			cn, aerr = ref.pool.Get(fd.ap.ctx)
 		} else {
 			cn, aerr = ref.pool.TryGet(fd.ap.ctx)
 		}
 		if aerr != nil {
 			cn = nil
-			if untracked || errors.Is(aerr, pool.ErrClosed) ||
+			if pipeOnly || errors.Is(aerr, pool.ErrClosed) ||
 				errors.Is(aerr, context.Canceled) ||
 				errors.Is(aerr, context.DeadlineExceeded) {
-				// CSC sessions must stay untracked. A closed pool or cancelled
+				// CSC sessions must stay on the pipeline pool. A closed pool or cancelled
 				// acquire context also stops the attempt without spilling.
 				return carry, fdLeaseErr, aerr
 			}
 			spill = true
 		} else if limited, e := fd.client.initPooledConnLimited(initCtx, ref.pool, cn); e != nil {
 			cn = nil // initPooledConn already Removed it from the pipeline pool
-			if untracked || limited {
+			if pipeOnly || limited {
 				return carry, fdLeaseErr, e
 			}
 			spill = true
