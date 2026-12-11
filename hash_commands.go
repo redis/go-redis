@@ -13,6 +13,8 @@ type HashCmdable interface {
 	HGetDel(ctx context.Context, key string, fields ...string) *StringSliceCmd
 	HGetEX(ctx context.Context, key string, fields ...string) *StringSliceCmd
 	HGetEXWithArgs(ctx context.Context, key string, options *HGetEXOptions, fields ...string) *StringSliceCmd
+	HGetDelSlice(ctx context.Context, key string, fields ...string) *SliceCmd
+	HGetEXWithArgsSlice(ctx context.Context, key string, options *HGetEXOptions, fields ...string) *SliceCmd
 	HIncrBy(ctx context.Context, key, field string, incr int64) *IntCmd
 	HIncrByFloat(ctx context.Context, key, field string, incr float64) *FloatCmd
 	HKeys(ctx context.Context, key string) *StringSliceCmd
@@ -517,22 +519,37 @@ func (c cmdable) HPTTL(ctx context.Context, key string, fields ...string) *IntSl
 	return cmd
 }
 
+// HGetDel returns the values of the given fields and deletes them from the hash.
+// A field that does not exist is returned as "", the same as a field holding an
+// empty string. Use HGetDelSlice to tell the two apart.
 func (c cmdable) HGetDel(ctx context.Context, key string, fields ...string) *StringSliceCmd {
-	args := []interface{}{"HGETDEL", key, "FIELDS", len(fields)}
-	for _, field := range fields {
-		args = append(args, field)
-	}
-	cmd := NewStringSliceCmd(ctx, args...)
+	cmd := NewStringSliceCmd(ctx, hgetdelArgs(key, fields)...)
 	_ = c(ctx, cmd)
 	return cmd
 }
 
-func (c cmdable) HGetEX(ctx context.Context, key string, fields ...string) *StringSliceCmd {
-	args := []interface{}{"HGETEX", key, "FIELDS", len(fields)}
+// HGetDelSlice is like HGetDel, but a field that does not exist is returned as
+// nil, as in HMGet.
+func (c cmdable) HGetDelSlice(ctx context.Context, key string, fields ...string) *SliceCmd {
+	cmd := NewSliceCmd(ctx, hgetdelArgs(key, fields)...)
+	_ = c(ctx, cmd)
+	return cmd
+}
+
+func hgetdelArgs(key string, fields []string) []interface{} {
+	args := make([]interface{}, 0, 4+len(fields))
+	args = append(args, "HGETDEL", key, "FIELDS", len(fields))
 	for _, field := range fields {
 		args = append(args, field)
 	}
-	cmd := NewStringSliceCmd(ctx, args...)
+	return args
+}
+
+// HGetEX returns the values of the given fields. A field that does not exist is
+// returned as "", the same as a field holding an empty string. Use
+// HGetEXWithArgsSlice with nil options to tell the two apart.
+func (c cmdable) HGetEX(ctx context.Context, key string, fields ...string) *StringSliceCmd {
+	cmd := NewStringSliceCmd(ctx, hgetexArgs(key, nil, fields)...)
 	_ = c(ctx, cmd)
 	return cmd
 }
@@ -553,11 +570,30 @@ type HGetEXOptions struct {
 	ExpirationVal  int64
 }
 
+// HGetEXWithArgs returns the values of the given fields and optionally sets or
+// removes their expiration. A field that does not exist is returned as "", the
+// same as a field holding an empty string. Use HGetEXWithArgsSlice to tell the
+// two apart.
 func (c cmdable) HGetEXWithArgs(ctx context.Context, key string, options *HGetEXOptions, fields ...string) *StringSliceCmd {
+	cmd := NewStringSliceCmd(ctx, hgetexArgs(key, options, fields)...)
+	_ = c(ctx, cmd)
+	return cmd
+}
+
+// HGetEXWithArgsSlice is like HGetEXWithArgs, but a field that does not exist is
+// returned as nil, as in HMGet. Nil options send a plain HGETEX.
+func (c cmdable) HGetEXWithArgsSlice(ctx context.Context, key string, options *HGetEXOptions, fields ...string) *SliceCmd {
+	cmd := NewSliceCmd(ctx, hgetexArgs(key, options, fields)...)
+	_ = c(ctx, cmd)
+	return cmd
+}
+
+func hgetexArgs(key string, options *HGetEXOptions, fields []string) []interface{} {
 	if options == nil {
 		options = &HGetEXOptions{}
 	}
-	args := []interface{}{"HGETEX", key}
+	args := make([]interface{}, 0, 6+len(fields))
+	args = append(args, "HGETEX", key)
 	if options.ExpirationType != "" {
 		args = append(args, string(options.ExpirationType))
 		if options.ExpirationType != HGetEXExpirationPERSIST {
@@ -569,10 +605,7 @@ func (c cmdable) HGetEXWithArgs(ctx context.Context, key string, options *HGetEX
 	for _, field := range fields {
 		args = append(args, field)
 	}
-
-	cmd := NewStringSliceCmd(ctx, args...)
-	_ = c(ctx, cmd)
-	return cmd
+	return args
 }
 
 type HSetEXCondition string
