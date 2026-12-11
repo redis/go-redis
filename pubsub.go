@@ -66,7 +66,27 @@ type PubSub struct {
 
 	// In-place re-authentication pending reply count (RESP3)
 	authPending int
+
+	// rotatedFrom is the connection that a RESP2 credentials rotation
+	// replaced. It is unsubscribed and the reader drains it until the
+	// rotationFence pong, then continues on c.cn. A reader that fails on it
+	// also continues on c.cn instead of returning the error. It stays set,
+	// with rotatedFromClosed, after the drain ends, so a read still blocked
+	// on it is recognized.
+	rotatedFrom       *pool.Conn
+	rotationFence     string
+	rotatedFromClosed bool
+	rotationSeq       uint64
+	rotationUnsubs    map[string]struct{}
+	// rotatingTo is the connection a rotation is dialing. A re-auth for it
+	// before the swap sets rotateAgain, so that rotation is not lost.
+	rotatingTo  *pool.Conn
+	rotateAgain bool
 }
+
+// rotationDrainTimeout bounds how long the replaced connection stays open
+// when no reader drains it.
+const rotationDrainTimeout = 30 * time.Second
 
 func (c *PubSub) init() {
 	c.exit = make(chan struct{})
@@ -262,6 +282,10 @@ func (c *PubSub) closeTheCn(reason error) error {
 	}
 	c.cn.SetPubSubReAuth(nil)
 	c.authPending = 0
+	c.closeRotatedFrom()
+	c.rotatedFrom = nil
+	c.rotationUnsubs = nil
+	c.rotateAgain = false
 	c.cmd = nil
 	err := c.closeConn(c.cn)
 	c.cn = nil
@@ -575,6 +599,10 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 		c.cmd = NewCmd(ctx)
 	}
 	cmd := c.cmd
+	if c.drainPending() {
+		// Drain the connection a rotation replaced before reading the new one.
+		cn = c.rotatedFrom
+	}
 	c.mu.Unlock()
 
 	for {
@@ -588,8 +616,19 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 			}
 			return cmd.readReply(rd)
 		})
-
 		if err != nil {
+			c.mu.Lock()
+			if cn == c.rotatedFrom && c.cn != nil && c.rotationErrReply(err) {
+				// A credentials rotation replaced the connection under this
+				// read. Continue on the replacement.
+				if c.drainPending() {
+					c.endDrain()
+				}
+				cn = c.cn
+				c.mu.Unlock()
+				continue
+			}
+			c.mu.Unlock()
 			if isRedisError(err) {
 				c.mu.Lock()
 				// Only an error that AUTH alone returns is taken as the
@@ -610,6 +649,16 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 		}
 
 		c.mu.Lock()
+		if cn == c.rotatedFrom && c.cn != nil && c.drainPending() {
+			if internal, done := c.rotationReply(cmd.Val()); internal {
+				if done {
+					c.endDrain()
+					cn = c.cn
+				}
+				c.mu.Unlock()
+				continue
+			}
+		}
 		if c.authPending > 0 {
 			if val, ok := cmd.Val().(string); ok && strings.EqualFold(val, "OK") {
 				c.authPending--
@@ -1036,30 +1085,44 @@ func (c *channel) initAllChan() {
 // reauth re-authenticates target, the connection the credentials update was
 // scheduled for.
 func (c *PubSub) reauth(target *pool.Conn, username, password string) error {
+	rotate, err := c.reauthLocked(target, username, password)
+	if rotate {
+		// On RESP2 a subscribed connection rejects AUTH. Move the
+		// subscriptions to a new connection that authenticates with the new
+		// credentials. The dial runs without c.mu.
+		return c.rotateRESP2(target)
+	}
+	return err
+}
+
+// reauthLocked sends AUTH on a RESP3 connection, or reports that a RESP2
+// connection must be rotated.
+func (c *PubSub) reauthLocked(target *pool.Conn, username, password string) (rotate bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if c.closed {
-		return pool.ErrClosed
+		return false, pool.ErrClosed
 	}
 	if c.cn == nil {
-		return errors.New("redis: pubsub connection is not ready for re-authentication")
+		return false, errors.New("redis: pubsub connection is not ready for re-authentication")
+	}
+	if c.cn != target && target == c.rotatingTo {
+		// A rotation is dialing target and has not swapped it in yet.
+		c.rotateAgain = true
+		return false, nil
 	}
 	if c.cn != target {
 		// The connection was replaced (reconnect, handoff) after the re-auth
 		// was scheduled. The replacement authenticated with the provider's
 		// current credentials when it was dialed, so sending AUTH to it here
 		// could only apply credentials that are older than that.
-		return nil
+		return false, nil
 	}
 	cn := c.cn
 
 	if !cn.IsResp3() {
-		// When the negotiated protocol is RESP2 (either configured or negotiated
-		// as fallback), a subscribed pub/sub connection cannot execute in-place
-		// AUTH commands. Safely trigger reconnect rather than in-place AUTH.
-		c.reconnect(context.Background(), nil)
-		return nil
+		return true, nil
 	}
 
 	ctx := context.Background()
@@ -1070,13 +1133,219 @@ func (c *PubSub) reauth(target *pool.Conn, username, password string) error {
 		cmd = NewStatusCmd(ctx, "AUTH", password)
 	}
 
-	err := c.writeCmd(ctx, cn, cmd)
+	err = c.writeCmd(ctx, cn, cmd)
 	c.releaseConn(ctx, cn, err, false)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if c.cn == cn {
 		c.authPending++
 	}
+	return false, nil
+}
+
+// rotateRESP2 replaces target with a new connection that authenticated with
+// the current credentials and is subscribed to the same channels. The old
+// connection is unsubscribed and drained by the reader; see ReceiveTimeout.
+func (c *PubSub) rotateRESP2(target *pool.Conn) error {
+	c.mu.Lock()
+	if c.closed || c.cn != target {
+		c.mu.Unlock()
+		return nil
+	}
+	if c.drainPending() {
+		// One drain at a time. The rotation runs when the drain ends.
+		c.rotateAgain = true
+		c.mu.Unlock()
+		return nil
+	}
+	addr := c.opt.Addr
+	channels := slices.Collect(maps.Keys(c.channels))
+	channels = append(channels, slices.Collect(maps.Keys(c.schannels))...)
+	c.mu.Unlock()
+
+	timeout := c.opt.DialTimeout + c.opt.ReadTimeout + c.opt.WriteTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	var dialing *pool.Conn
+	newCn, err := c.newConn(ctx, addr, channels, func(cn *pool.Conn) {
+		c.mu.Lock()
+		dialing = cn
+		c.rotatingTo = cn
+		c.mu.Unlock()
+		cn.SetPubSubReAuth(func(username, password string) error {
+			return c.reauth(cn, username, password)
+		})
+	})
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if dialing != nil && c.rotatingTo == dialing {
+		c.rotatingTo = nil
+	}
+	if err != nil {
+		// Keep the old connection. It stays authenticated until the server
+		// closes it, and the normal reconnect then uses the current
+		// credentials.
+		c.rotateAgain = false
+		return fmt.Errorf("redis: pubsub credentials rotation: %w", err)
+	}
+	if c.closed || c.cn != target {
+		_ = c.closeConn(newCn)
+		return nil
+	}
+
+	// Unsubscribe the old connection before subscribing the new one, so no
+	// message is delivered on both. The fence PING is answered after every
+	// message the server queued on the old connection.
+	c.rotationSeq++
+	fence := fmt.Sprintf("go-redis-rotation-%d-%d", target.GetID(), c.rotationSeq)
+	unsubs, fenceErr := c.writeRotationFence(ctx, target, fence)
+
+	// Subscribe with the channel sets as they are now; they may have
+	// changed during the dial.
+	if err := c.resubscribe(ctx, newCn); err != nil {
+		_ = c.closeConn(newCn)
+		// The old connection may already be unsubscribed, whether or not
+		// the fence write failed, so restore the subscriptions on a fresh
+		// connection.
+		c.reconnect(ctx, err)
+		return fmt.Errorf("redis: pubsub credentials rotation: %w", err)
+	}
+	target.SetPubSubReAuth(nil)
+	c.authPending = 0
+	c.cn = newCn
+	c.rotatedFrom = target
+	c.rotatedFromClosed = false
+	c.rotationFence = fence
+	c.rotationUnsubs = unsubs
+	if fenceErr != nil {
+		c.endDrain()
+		return nil
+	}
+	time.AfterFunc(rotationDrainTimeout, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.rotatedFrom == target && !c.rotatedFromClosed {
+			c.endDrain()
+		}
+	})
 	return nil
+}
+
+// drainPending reports whether a replaced connection is still being
+// drained. c.mu must be held.
+func (c *PubSub) drainPending() bool {
+	return c.rotatedFrom != nil && !c.rotatedFromClosed
+}
+
+// rotationErrReply reports whether err, read from the connection being
+// drained after a rotation, ends the drain. A non-Redis error means the
+// connection failed or the drain closed it. A Redis error after every
+// rotation unsubscribe reply is the fence's reply (for example NOPERM when
+// the old user may not run PING), since replies come in write order. Any
+// other Redis error belongs to the caller's own command and leaves the old
+// connection usable, with messages possibly still queued. c.mu must be held.
+func (c *PubSub) rotationErrReply(err error) bool {
+	if !isRedisError(err) {
+		return true
+	}
+	return c.drainPending() && len(c.rotationUnsubs) == 0
+}
+
+// endDrain closes the replaced connection and starts a rotation that was
+// requested while the drain was pending. It keeps rotatedFrom, marked
+// closed, so a read still blocked on it sees the close error as part of the
+// rotation and continues on c.cn. c.mu must be held.
+func (c *PubSub) endDrain() {
+	c.closeRotatedFrom()
+	c.rotationUnsubs = nil
+	if c.rotateAgain && c.cn != nil && !c.closed {
+		c.rotateAgain = false
+		cn := c.cn
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					internal.Logger.Printf(context.Background(), "redis: pubsub credentials rotation panic: %v", r)
+				}
+			}()
+			if err := c.rotateRESP2(cn); err != nil {
+				internal.Logger.Printf(context.Background(), "%v", err)
+			}
+		}()
+	}
+}
+
+// writeRotationFence unsubscribes cn from everything and writes the fence
+// PING after it. It returns the unsubscribe replies to expect, keyed by
+// kind and name.
+func (c *PubSub) writeRotationFence(ctx context.Context, cn *pool.Conn, fence string) (map[string]struct{}, error) {
+	kinds := []struct {
+		cmd string
+		set map[string]struct{}
+	}{
+		{"unsubscribe", c.channels},
+		{"punsubscribe", c.patterns},
+		{"sunsubscribe", c.schannels},
+	}
+	unsubs := make(map[string]struct{})
+	for _, k := range kinds {
+		if len(k.set) == 0 {
+			continue
+		}
+		for name := range k.set {
+			unsubs[k.cmd+":"+name] = struct{}{}
+		}
+		if err := c.writeCmd(ctx, cn, NewSliceCmd(ctx, k.cmd)); err != nil {
+			return nil, err
+		}
+	}
+	return unsubs, c.writeCmd(ctx, cn, NewCmd(ctx, "ping", fence))
+}
+
+// closeRotatedFrom closes the connection replaced by a rotation, once.
+// c.mu must be held.
+func (c *PubSub) closeRotatedFrom() {
+	if c.rotatedFrom == nil || c.rotatedFromClosed {
+		return
+	}
+	c.rotatedFromClosed = true
+	_ = c.closeConn(c.rotatedFrom)
+}
+
+// rotationReply reports whether reply, read from the connection being
+// drained after a rotation, is internal to the rotation, and whether it is
+// the fence pong that ends the drain. Unsubscribe replies for the user's
+// own Unsubscribe calls are not internal. c.mu must be held.
+func (c *PubSub) rotationReply(reply interface{}) (internal, done bool) {
+	// Once every subscription is gone the connection leaves subscribed mode
+	// and PING returns the payload as a plain bulk string.
+	if str, ok := reply.(string); ok && str == c.rotationFence {
+		return true, true
+	}
+	arr, ok := reply.([]interface{})
+	if !ok || len(arr) < 2 {
+		return false, false
+	}
+	kind, _ := arr[0].(string)
+	kind = strings.ToLower(kind)
+	switch kind {
+	case "unsubscribe", "punsubscribe", "sunsubscribe":
+		name, _ := arr[1].(string)
+		key := kind + ":" + name
+		if _, ok := c.rotationUnsubs[key]; ok {
+			delete(c.rotationUnsubs, key)
+			return true, false
+		}
+	case "pong":
+		payload, _ := arr[1].(string)
+		if payload == c.rotationFence {
+			return true, true
+		}
+	}
+	return false, false
 }
