@@ -82,6 +82,13 @@ type UniversalOptions struct {
 	// See Options.DialerRetryBackoff for details.
 	DialerRetryBackoff func(attempt int) time.Duration
 
+	// DialBudget caps the total time of one dial sequence, including all
+	// DialerRetries attempts and the backoff between them.
+	// See Options.DialBudget for details.
+	//
+	// default: 0 (no total cap)
+	DialBudget time.Duration
+
 	// ReadTimeout for socket reads. If reached, commands will fail
 	// with a timeout instead of blocking. Supported values:
 	//
@@ -313,6 +320,7 @@ func (o *UniversalOptions) Cluster() *ClusterOptions {
 		MaxRetryBackoff: o.MaxRetryBackoff,
 
 		DialTimeout:        o.DialTimeout,
+		DialBudget:         o.DialBudget,
 		DialerRetries:      o.DialerRetries,
 		DialerRetryTimeout: o.DialerRetryTimeout,
 		DialerRetryBackoff: o.DialerRetryBackoff,
@@ -403,6 +411,7 @@ func (o *UniversalOptions) Failover() *FailoverOptions {
 		MaxRetryBackoff: o.MaxRetryBackoff,
 
 		DialTimeout:        o.DialTimeout,
+		DialBudget:         o.DialBudget,
 		DialerRetries:      o.DialerRetries,
 		DialerRetryTimeout: o.DialerRetryTimeout,
 		DialerRetryBackoff: o.DialerRetryBackoff,
@@ -476,6 +485,7 @@ func (o *UniversalOptions) Simple() *Options {
 		MaxRetryBackoff: o.MaxRetryBackoff,
 
 		DialTimeout:        o.DialTimeout,
+		DialBudget:         o.DialBudget,
 		DialerRetries:      o.DialerRetries,
 		DialerRetryTimeout: o.DialerRetryTimeout,
 		DialerRetryBackoff: o.DialerRetryBackoff,
