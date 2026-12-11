@@ -654,6 +654,14 @@ func fdAccumMinFor(window int) int {
 }
 
 type fdEngine struct {
+	// Client-side cache read path (autopipeline_csc.go). cscOn and cscPipeID
+	// are fixed at construction; cscRaw and cscSess belong to the current
+	// session (the reader and the writer).
+	cscOn     bool
+	cscPipeID uint64
+	cscRaw    []byte
+	cscSess   fdCSCSession
+
 	ap       *AutoPipeliner
 	client   *Client
 	pool     pool.Pooler
@@ -829,14 +837,16 @@ func newFDEngine(ap *AutoPipeliner, client *Client) *fdEngine {
 		// clock is ~2000 years past it, far beyond a Duration's ~292-year range)
 		// and time.Since would fall back to the wall clock, which is exactly the
 		// property the offset exists to preserve.
-		epoch:    time.Now(),
-		q:        newFDQueue(qCap),
-		maxBatch: mb,
-		window:   w,
-		accumMin: fdAccumMinFor(w),
-		idle:     idle,
-		maxHold:  maxHold,
-		retrySem: make(chan struct{}, retryCap),
+		epoch:     time.Now(),
+		cscPipeID: cscPipeIDs.Add(1),
+		cscOn:     ap.cscFD,
+		q:         newFDQueue(qCap),
+		maxBatch:  mb,
+		window:    w,
+		accumMin:  fdAccumMinFor(w),
+		idle:      idle,
+		maxHold:   maxHold,
+		retrySem:  make(chan struct{}, retryCap),
 	}
 	// Redirect/retry reprocess target. Default: the standalone client's own retry
 	// path (cannot follow a redirect). Cluster mode injects a redirect-aware
@@ -1937,6 +1947,10 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 	// default client keeps its 5s, which bounds each read). A genuinely stuck read
 	// is still unblocked by the conn Close on the fdConnErr path.
 	readTimeout := fd.client.opt.ReadTimeout
+	// Set before the reader starts and before the first write; read-only
+	// for the rest of the session.
+	fd.cscSess = fd.cscSessionFor(bg, cn)
+	sess := &fd.cscSess
 	var errOnce sync.Once
 	var sharedErr error
 	failOnce := func(e error) { errOnce.Do(func() { sharedErr = e }) }
@@ -2008,13 +2022,18 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 						// desyncs the stream, so it is fatal for the session rather than
 						// logged and skipped. A push handler panic is one too
 						// (fdPushDrainSafe), so the replies read before it complete.
-						if perr := fd.fdPushDrainSafe(bg, cn, rd); perr != nil {
+						if perr := fd.fdPushDrainSafe(sess.pctx, cn, rd); perr != nil {
 							internal.Logger.Printf(bg, "autopipeline: full-duplex push drain: %v", perr)
 							readErrs = append(readErrs, fmt.Errorf("%w: %w", errFDPushDrainFailed, perr))
 							grp++
 							return nil
 						}
-						err := fdReadReplySafe(buf[i+grp].cmd, rd)
+						var err error
+						if fd.cscOn {
+							err = fd.cscReadReply(buf[i+grp].cmd, rd, cn, sess)
+						} else {
+							err = fdReadReplySafe(buf[i+grp].cmd, rd)
+						}
 						readErrs = append(readErrs, err)
 						grp++
 						if err != nil {
@@ -2235,6 +2254,14 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 		maxT = time.NewTimer(fd.maxHold)
 		maxC = maxT.C
 		defer maxT.Stop()
+	}
+	// Idle push drain of a tracked session conn (see cscIdleDrain). A nil
+	// channel when the session is untracked (never selected).
+	var cscProbeC <-chan time.Time
+	if sess.tracked {
+		probe := time.NewTicker(cscFDIdleProbe)
+		defer probe.Stop()
+		cscProbeC = probe.C
 	}
 	resetIdle := func() {
 		if idleT == nil {
@@ -2538,6 +2565,16 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 					break serve
 				}
 				resetIdle()
+			case <-cscProbeC:
+				// Only while nothing is in flight: the reader then does not touch
+				// the conn until the next batch is published, which this goroutine
+				// does. A drain error fails the session like a reader push error.
+				if inflight.empty() {
+					if e := fd.cscIdleDrain(sess, cn); e != nil {
+						writeErr = fmt.Errorf("%w: %w", errFDPushDrainFailed, e)
+						break serve
+					}
+				}
 			case <-maxC:
 				// Max-hold reached. With the pipe drained (nothing in-flight, nothing
 				// queued) return fdIdle so run() blocks for the next command: otherwise a
@@ -2816,6 +2853,11 @@ func (fd *fdEngine) writeBatch(bg context.Context, cn *pool.Conn, inflight *fdIn
 			}
 			reqs[i].sent = true
 			written = i + 1 // reached this command this call (attempt-local; see refund defer)
+			if fd.cscOn && !reqs[i].pipelined {
+				if e := fd.cscWritePrefix(wr, reqs[i].cmd, fd.cscSess.tracked); e != nil {
+					return e
+				}
+			}
 			if e := writeCmd(wr, reqs[i].cmd); e != nil {
 				return e
 			}
