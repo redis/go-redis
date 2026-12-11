@@ -343,6 +343,11 @@ type AutoPipelineOptions struct {
 	fdOwnerRetries bool
 	fdRetryBudget  int
 
+	// noCSCWrites is set internally for a MultiDB member child: MultiDB keeps
+	// its existing cache behavior, so the child does not register writes with
+	// the member's write barrier.
+	noCSCWrites bool
+
 	// NumShards is the number of independent queue+flusher shards the
 	// autopipeliner runs. 0 (the default) means auto: a single shard, which
 	// funnels every caller into one queue so batches stay deep — measured
@@ -1029,6 +1034,9 @@ type AutoPipeliner struct {
 	// cscEligibleFn checks eligibility under the client's current metadata view
 	// so live refreshes and application overrides take effect at dispatch.
 	cscEligibleFn func(Cmder) bool
+	// cscWrites registers own writes with the cache's write barrier. Set only
+	// for a standalone *Client with the built-in cache (no cluster, no MultiDB).
+	cscWrites *cscWriteRegistrar
 	// blocking selects how the typed command surface (Set, Get, ...) behaves:
 	// when true the command call itself blocks until the command has executed
 	// (drop-in, synchronous shape); when false the call returns immediately and
@@ -1636,6 +1644,11 @@ func newAutoPipeliner(pipeliner cmdableClient, config *AutoPipelineOptions, bloc
 	if mdbFDOn {
 		ap.mdbFD = newMultiDBFDRouter(ap, mdbFDClient, config, blocking)
 	}
+	if ap.clusterFD == nil && ap.mdbFD == nil && !config.noCSCWrites {
+		if c, ok := pipeliner.(*Client); ok {
+			ap.cscWrites = newCSCWriteRegistrar(c)
+		}
+	}
 
 	return ap, nil
 }
@@ -1663,11 +1676,16 @@ func (ap *AutoPipeliner) Do(ctx context.Context, args ...interface{}) *Cmd {
 		cmd.SetErr(ErrClosed)
 		return cmd
 	}
+	if err := ctx.Err(); err != nil {
+		cmd.SetErr(err) // not sent, as Client.Do
+		return cmd
+	}
 
 	// Both faces go through runOutsidePipeline: it applies the divert
 	// registration gate, so Close cannot conclude "nothing in flight" while an
 	// accepted raw command — a blocking one on the blocking face runs inline on
 	// the caller's goroutine — is still holding a pooled connection.
+	ap.cscRegisterWrite(cmd)
 	_ = ap.runOutsidePipeline(ctx, cmd)
 	return cmd
 }
@@ -1695,6 +1713,7 @@ func (ap *AutoPipeliner) runOutsidePipeline(ctx context.Context, cmd Cmder) *apB
 		if ap.isClosed() {
 			ap.divertMu.Unlock()
 			cmd.SetErr(ErrClosed)
+			releaseUnsentCSCTicket(cmd)
 			return completedBatch
 		}
 		// Counts against MaxQueuedCommands too: it holds a pooled connection
@@ -1702,6 +1721,7 @@ func (ap *AutoPipeliner) runOutsidePipeline(ctx context.Context, cmd Cmder) *apB
 		if !ap.admitQueued() {
 			ap.divertMu.Unlock()
 			cmd.SetErr(ErrAutoPipelineQueueFull)
+			releaseUnsentCSCTicket(cmd)
 			return completedBatch
 		}
 		ap.divertWg.Add(1)
@@ -1722,7 +1742,7 @@ func (ap *AutoPipeliner) runOutsidePipeline(ctx context.Context, cmd Cmder) *apB
 		ap.divertMu.Unlock()
 		cmd.SetErr(ErrClosed)
 		cmd.setReady(completedBatch)
-		resetAutoPipelineCommand(cmd)
+		resetAutoPipelineUnsent(cmd)
 		return completedBatch
 	}
 	// Each diverted command holds a goroutine until it completes, so it counts
@@ -1731,7 +1751,7 @@ func (ap *AutoPipeliner) runOutsidePipeline(ctx context.Context, cmd Cmder) *apB
 		ap.divertMu.Unlock()
 		cmd.SetErr(ErrAutoPipelineQueueFull)
 		cmd.setReady(completedBatch)
-		resetAutoPipelineCommand(cmd)
+		resetAutoPipelineUnsent(cmd)
 		return completedBatch
 	}
 	b := newAPBatch()
@@ -1776,6 +1796,11 @@ func (ap *AutoPipeliner) DoRaw(ctx context.Context, args ...interface{}) *RawCmd
 		cmd.SetErr(ErrClosed)
 		return cmd
 	}
+	if err := ctx.Err(); err != nil {
+		cmd.SetErr(err) // not sent, as Client.Do
+		return cmd
+	}
+	ap.cscRegisterWrite(cmd)
 	_ = ap.runOutsidePipeline(ctx, cmd)
 	return cmd
 }
@@ -1793,6 +1818,11 @@ func (ap *AutoPipeliner) DoRawWriteTo(ctx context.Context, w io.Writer, args ...
 		cmd.SetErr(ErrClosed)
 		return cmd
 	}
+	if err := ctx.Err(); err != nil {
+		cmd.SetErr(err) // not sent, as Client.Do
+		return cmd
+	}
+	ap.cscRegisterWrite(cmd)
 	_ = ap.runOutsidePipeline(ctx, cmd)
 	return cmd
 }
@@ -1896,6 +1926,14 @@ func (ap *AutoPipeliner) HImportDiscardAll(ctx context.Context) *IntCmd {
 
 // Watch runs a transactional function on the underlying client (not batched).
 func (ap *AutoPipeliner) Watch(ctx context.Context, fn func(*Tx) error, keys ...string) error {
+	if r := ap.cscWrites; r != nil {
+		inner := fn
+		fn = func(tx *Tx) error {
+			// The Tx has its own hook chain; this hook is the innermost.
+			tx.AddHook(cscTxWriteHook{r: r})
+			return inner(tx)
+		}
+	}
 	return ap.pipeliner.Watch(ctx, fn, keys...)
 }
 
@@ -2170,9 +2208,19 @@ func blockingArgString(arg interface{}) string {
 }
 
 // resetAutoPipelineCommand releases request state before completion is published.
+// It runs once at every final completion, so it also settles the command's
+// write-barrier ticket.
 func resetAutoPipelineCommand(cmd Cmder) {
+	settleCSCTicket(cmd)
 	cmd.setClusterRoutingDecision(nil)
 	resetCSCCommand(cmd)
+}
+
+// resetAutoPipelineUnsent is resetAutoPipelineCommand for a command rejected
+// before it was sent: its ticket is released without the D4 hold.
+func resetAutoPipelineUnsent(cmd Cmder) {
+	releaseUnsentCSCTicket(cmd)
+	resetAutoPipelineCommand(cmd)
 }
 
 // submit queues a command without blocking and returns its completion future.
@@ -2204,6 +2252,13 @@ func (ap *AutoPipeliner) submitToken(ctx context.Context, cmd Cmder, token fdOut
 		}
 		return f
 	}
+	// A context that is already done fails the command before it is queued,
+	// registered or sent, as Client.Process does.
+	if err := ctx.Err(); err != nil {
+		cmd.SetErr(err)
+		resetAutoPipelineCommand(cmd)
+		return finish(AutoFuture{cmd: cmd, batch: completedBatch})
+	}
 	// Validate routing even for commands that independently require diversion.
 	// A blocking command must not bypass the cluster's fan-out ordering check.
 	diverted := false
@@ -2231,6 +2286,9 @@ func (ap *AutoPipeliner) submitToken(ctx context.Context, cmd Cmder, token fdOut
 		// (clusterFD) routes to per-node FD children whose engines have the same
 		// limitation, so divert there too.
 		((ap.fd != nil || ap.clusterFD != nil || ap.mdbFD != nil) && isHImportCmd(cmd))
+	// Register an own write before it is queued or diverted. Every path below
+	// that returns completedBatch rejected the command before sending it.
+	ap.cscRegisterWrite(cmd)
 	if diverted {
 		// Blocking commands (and the conn-hostile ones above) are executed
 		// directly, outside the pipeline — via runOutsidePipeline, which
@@ -2243,7 +2301,7 @@ func (ap *AutoPipeliner) submitToken(ctx context.Context, cmd Cmder, token fdOut
 		// of running after Close().
 		if ap.isClosed() {
 			cmd.SetErr(ErrClosed)
-			resetAutoPipelineCommand(cmd)
+			resetAutoPipelineUnsent(cmd)
 			return finish(AutoFuture{cmd: cmd, batch: completedBatch})
 		}
 		// runOutsidePipeline sets the command ready itself on the deferred
@@ -2279,7 +2337,7 @@ func (ap *AutoPipeliner) submitToken(ctx context.Context, cmd Cmder, token fdOut
 		// per-command process-hook host can parent its span correctly.
 		b := ap.fdFor(cmd).submitToken(ctx, cmd, token)
 		if b == completedBatch {
-			resetAutoPipelineCommand(cmd)
+			resetAutoPipelineUnsent(cmd)
 		}
 		if !ap.blocking {
 			cmd.setReady(b)
@@ -2288,7 +2346,7 @@ func (ap *AutoPipeliner) submitToken(ctx context.Context, cmd Cmder, token fdOut
 	}
 	batch := ap.enqueue(cmd)
 	if batch == completedBatch {
-		resetAutoPipelineCommand(cmd)
+		resetAutoPipelineUnsent(cmd)
 	}
 	return AutoFuture{cmd: cmd, batch: batch}
 }
@@ -3925,11 +3983,23 @@ func (ap *AutoPipeliner) calculateDelay(queueLen int) time.Duration {
 // throughput of the same commands submitted through the engine.
 func (ap *AutoPipeliner) Pipeline() Pipeliner {
 	if ap.fd != nil {
-		pipe := Pipeline{exec: pipelineExecer(ap.fdPipelineHooked)}
+		pipe := Pipeline{exec: ap.cscWrapExec(ap.fdPipelineHooked)}
 		pipe.init()
 		return &pipe
 	}
-	return ap.pipeliner.Pipeline()
+	return ap.cscWrapPipeline(ap.pipeliner.Pipeline())
+}
+
+// cscWrapPipeline wraps pipe's exec with write-barrier registration when the
+// autopipeliner registers writes.
+func (ap *AutoPipeliner) cscWrapPipeline(pipe Pipeliner) Pipeliner {
+	if ap.cscWrites == nil {
+		return pipe
+	}
+	if p, ok := pipe.(*Pipeline); ok {
+		p.exec = ap.cscWrapExec(p.exec)
+	}
+	return pipe
 }
 
 // fdPipelineExec runs a whole pipeline through the full-duplex engine as one
@@ -4068,14 +4138,14 @@ func (ap *AutoPipeliner) Pipelined(ctx context.Context, fn func(Pipeliner) error
 // This is a convenience method that creates a transaction pipeline, executes the function,
 // and returns the results. It delegates to the underlying client's TxPipeline.
 func (ap *AutoPipeliner) TxPipelined(ctx context.Context, fn func(Pipeliner) error) ([]Cmder, error) {
-	return ap.pipeliner.TxPipeline().Pipelined(ctx, fn)
+	return ap.TxPipeline().Pipelined(ctx, fn)
 }
 
 // TxPipeline returns a new transaction pipeline that uses the underlying pipeliner.
 // This allows you to create a traditional transaction pipeline from an autopipeliner.
 // It delegates to the underlying client's TxPipeline.
 func (ap *AutoPipeliner) TxPipeline() Pipeliner {
-	return ap.pipeliner.TxPipeline()
+	return ap.cscWrapPipeline(ap.pipeliner.TxPipeline())
 }
 
 // validate AutoPipeliner implements Cmdable

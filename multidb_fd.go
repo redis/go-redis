@@ -81,6 +81,7 @@ func newMultiDBFDRouter(parent *AutoPipeliner, c *MultiDBClient, cfg *AutoPipeli
 	child.MaxConcurrentBatches = 1
 	child.NumShards = 1
 	child.FullDuplexPipes = 1 // ordered single engine per member
+	child.noCSCWrites = true  // keep MultiDB's cache behavior on the members
 	child.contentSharded = false
 	child.clusterReprocess = nil
 	child.clusterRetryBudget = 0
