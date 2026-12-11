@@ -2,7 +2,9 @@ package redis
 
 import (
 	"context"
+	"reflect"
 	"testing"
+	"time"
 )
 
 // pairsFromArgs turns flat HSET-style args after the key into a string→value map.
@@ -112,5 +114,133 @@ func TestAppendArgNonStringKeyMapUnchanged(t *testing.T) {
 	}
 	if args[2] == nil {
 		t.Fatal("expected map arg to be present")
+	}
+}
+
+type structArgsModel struct {
+	Name     string    `redis:"name"`
+	Age      int       `redis:"age,omitempty"`
+	Tags     []string  `redis:"tags,omitempty"`
+	Seen     time.Time `redis:"seen,omitempty"`
+	Untagged string
+	Skipped  string `redis:"-"`
+	NoName   string `redis:",omitempty"`
+	hidden   string `redis:"hidden"`
+}
+
+func TestAppendArgStructFields(t *testing.T) {
+	ctx := context.Background()
+	seen := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	tests := []struct {
+		name string
+		arg  interface{}
+		want []interface{}
+	}{
+		{
+			name: "all_set",
+			arg:  structArgsModel{Name: "a", Age: 3, Tags: []string{"x"}, Seen: seen, Untagged: "u", Skipped: "s", NoName: "n", hidden: "h"},
+			want: []interface{}{"name", "a", "age", 3, "tags", []string{"x"}, "seen", seen},
+		},
+		{
+			name: "omitempty_skips_zero_values",
+			arg:  structArgsModel{Name: ""},
+			want: []interface{}{"name", ""},
+		},
+		{
+			name: "pointer",
+			arg:  &structArgsModel{Name: "b", Age: 7},
+			want: []interface{}{"name", "b", "age", 7},
+		},
+		{
+			name: "nil_pointer",
+			arg:  (*structArgsModel)(nil),
+			want: []interface{}{},
+		},
+	}
+
+	// Run the cases twice: the second pass reads the field list of the type
+	// from the cache filled by the first.
+	for pass := 0; pass < 2; pass++ {
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				var captured Cmder
+				args := captureCmdable(&captured).HSet(ctx, "key", tt.arg).Args()
+				want := append([]interface{}{"hset", "key"}, tt.want...)
+				if !reflect.DeepEqual(args, want) {
+					t.Fatalf("pass %d: got %#v, want %#v", pass, args, want)
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkAppendArgStruct(b *testing.B) {
+	ctx := context.Background()
+	var captured Cmder
+	c := captureCmdable(&captured)
+	v := &structArgsModel{Name: "alice", Age: 30, Tags: []string{"admin"}, Seen: time.Unix(1700000000, 0)}
+	b.ReportAllocs()
+	for b.Loop() {
+		c.HSet(ctx, "user:1", v)
+	}
+}
+
+// sparseArgsModel is a partial update: many omitempty fields, few of them set.
+type sparseArgsModel struct {
+	F00 string `redis:"f00,omitempty"`
+	F01 string `redis:"f01,omitempty"`
+	F02 string `redis:"f02,omitempty"`
+	F03 string `redis:"f03,omitempty"`
+	F04 string `redis:"f04,omitempty"`
+	F05 string `redis:"f05,omitempty"`
+	F06 string `redis:"f06,omitempty"`
+	F07 string `redis:"f07,omitempty"`
+	F08 string `redis:"f08,omitempty"`
+	F09 string `redis:"f09,omitempty"`
+	F10 string `redis:"f10,omitempty"`
+	F11 string `redis:"f11,omitempty"`
+	F12 string `redis:"f12,omitempty"`
+	F13 string `redis:"f13,omitempty"`
+	F14 string `redis:"f14,omitempty"`
+	F15 string `redis:"f15,omitempty"`
+	F16 string `redis:"f16,omitempty"`
+	F17 string `redis:"f17,omitempty"`
+	F18 string `redis:"f18,omitempty"`
+	F19 string `redis:"f19,omitempty"`
+	F20 string `redis:"f20,omitempty"`
+	F21 string `redis:"f21,omitempty"`
+	F22 string `redis:"f22,omitempty"`
+	F23 string `redis:"f23,omitempty"`
+	F24 string `redis:"f24,omitempty"`
+	F25 string `redis:"f25,omitempty"`
+	F26 string `redis:"f26,omitempty"`
+	F27 string `redis:"f27,omitempty"`
+	F28 string `redis:"f28,omitempty"`
+	F29 string `redis:"f29,omitempty"`
+	F30 string `redis:"f30,omitempty"`
+	F31 string `redis:"f31,omitempty"`
+}
+
+func BenchmarkAppendArgStructSparse(b *testing.B) {
+	ctx := context.Background()
+	var captured Cmder
+	c := captureCmdable(&captured)
+	v := &sparseArgsModel{F03: "a", F17: "b"}
+	b.ReportAllocs()
+	for b.Loop() {
+		c.HSet(ctx, "user:1", v)
+	}
+}
+
+func TestAppendArgStructSparseCapacity(t *testing.T) {
+	var captured Cmder
+	args := captureCmdable(&captured).HSet(context.Background(), "key", &sparseArgsModel{F03: "a", F17: "b"}).Args()
+	if len(args) != 6 {
+		t.Fatalf("got %d args, want 6: %#v", len(args), args)
+	}
+	// Only the two set fields may be reserved, not one pair per tagged field.
+	if cap(args) > 8 {
+		t.Fatalf("cap(args) = %d, want at most 8", cap(args))
 	}
 }
