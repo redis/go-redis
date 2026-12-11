@@ -1036,7 +1036,22 @@ func (c *baseClient) reAuthConnection() func(poolCn *pool.Conn, credentials auth
 			err = cn.Auth(ctx, password).Err()
 		}
 
+		otel.RecordReAuth(c.recorder(), ctx, poolCn, ReAuthConnectionKindPooled, reAuthOutcome(err))
 		return err
+	}
+}
+
+// reAuthOutcome classifies the result of an in-place AUTH. A server reply means
+// Redis rejected the credentials; any non-Redis error means the write or read
+// failed before an answer was received.
+func reAuthOutcome(err error) string {
+	switch {
+	case err == nil:
+		return ReAuthOutcomeAccepted
+	case isRedisError(err):
+		return ReAuthOutcomeRejected
+	default:
+		return ReAuthOutcomeTransportError
 	}
 }
 

@@ -208,9 +208,9 @@ type Conn struct {
 	// server-side tracking coverage belongs to the old socket.
 	onCscReinit func()
 
-	// pubSubReAuth is the callback invoked when a Pub/Sub connection needs to
-	// re-authenticate in-place with new credentials from a streaming credentials provider.
-	pubSubReAuth atomic.Pointer[func(username, password string) error]
+	// Pub/Sub re-authentication callbacks for this connection, including
+	// retirement of pending outcomes on all close paths.
+	pubSubReAuth atomic.Pointer[pubSubReAuthCallbacks]
 
 	// isResp3 indicates whether the connection successfully negotiated RESP3.
 	isResp3 atomic.Bool
@@ -854,22 +854,22 @@ func (cn *Conn) SetOnCscReinit(fn func()) {
 	cn.onCscReinit = fn
 }
 
-// SetPubSubReAuth installs fn as the re-authentication callback for a Pub/Sub connection.
-func (cn *Conn) SetPubSubReAuth(fn func(username, password string) error) {
-	if fn == nil {
-		cn.pubSubReAuth.Store(nil)
-		return
-	}
-	cn.pubSubReAuth.Store(&fn)
+type pubSubReAuthCallbacks struct {
+	reauth  func(username, password string) error
+	onClose func()
+}
+
+// SetPubSubReAuth installs callbacks before the Pub/Sub connection is tracked.
+func (cn *Conn) SetPubSubReAuth(reauth func(username, password string) error, onClose func()) {
+	cn.pubSubReAuth.Store(&pubSubReAuthCallbacks{reauth: reauth, onClose: onClose})
 }
 
 // GetPubSubReAuth returns the currently installed Pub/Sub re-authentication callback, if any.
 func (cn *Conn) GetPubSubReAuth() func(username, password string) error {
-	fnPtr := cn.pubSubReAuth.Load()
-	if fnPtr == nil {
-		return nil
+	if callbacks := cn.pubSubReAuth.Load(); callbacks != nil {
+		return callbacks.reauth
 	}
-	return *fnPtr
+	return nil
 }
 
 // SetResp3 records whether the connection successfully negotiated RESP3.
@@ -1445,6 +1445,9 @@ func (cn *Conn) Close() error {
 	// across concurrent or repeated Close calls, and independently of the state
 	// machine — the CLOSED state may have been set by a failed initialization
 	// rather than here.
+	if callbacks := cn.pubSubReAuth.Swap(nil); callbacks != nil && callbacks.onClose != nil {
+		callbacks.onClose()
+	}
 	if fn := cn.onClose.Swap(nil); fn != nil {
 		// ignore error
 		_ = (*fn)()

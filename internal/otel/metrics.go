@@ -101,6 +101,22 @@ type Recorder interface {
 	RecordPendingRequests(ctx context.Context, delta int, cn *pool.Conn, poolName string)
 }
 
+// ReAuthRecorder is implemented by recorders that record the outcome of an
+// in-place streaming-credentials re-authentication. It is optional so adding
+// the metric does not break existing Recorder implementations.
+type ReAuthRecorder interface {
+	RecordReAuth(ctx context.Context, cn *pool.Conn, connectionKind, outcome string)
+}
+
+// RecordReAuth forwards an in-place re-authentication outcome to r when r
+// implements ReAuthRecorder. resolve makes a scoped view reach the global
+// recorder installed at call time.
+func RecordReAuth(r Recorder, ctx context.Context, cn *pool.Conn, connectionKind, outcome string) {
+	if rr, ok := resolve(r).(ReAuthRecorder); ok {
+		rr.RecordReAuth(ctx, cn, connectionKind, outcome)
+	}
+}
+
 // PoolRegistrar is implemented by recorders that read pool state at collection
 // time (connection count, pending requests). Register may be called more than
 // once for the same pool and must be idempotent.

@@ -95,9 +95,7 @@ func TestPubSubReAuthSkipsReplacedConnection(t *testing.T) {
 		t.Fatalf("stale re-auth: %v", err)
 	}
 
-	ps.mu.Lock()
-	pending := ps.authPending
-	ps.mu.Unlock()
+	pending := pubSubAuthPending(ps)
 	if pending != 0 {
 		t.Fatalf("authPending = %d, want 0", pending)
 	}
@@ -118,9 +116,7 @@ func TestPubSubReAuthSkipsReplacedConnection(t *testing.T) {
 	if strings.Contains(got, "old-pass") {
 		t.Fatalf("stale AUTH was sent to the replacement connection: %q", got)
 	}
-	ps.mu.Lock()
-	pending = ps.authPending
-	ps.mu.Unlock()
+	pending = pubSubAuthPending(ps)
 	if pending != 1 {
 		t.Fatalf("authPending = %d, want 1", pending)
 	}
