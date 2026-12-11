@@ -169,6 +169,67 @@ func TestSingleflightGroupLeaderCancelReturnsEarly(t *testing.T) {
 	}
 }
 
+func TestSingleflightGroupLastWaiterCausePropagated(t *testing.T) {
+	t.Run("deadline exceeded", func(t *testing.T) {
+		var g singleflightGroup
+		started := make(chan struct{})
+		sharedCause := make(chan error, 1)
+
+		leaderCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+
+		_, err := g.Do(leaderCtx, "k", func(shared context.Context) (interface{}, error) {
+			close(started)
+			<-shared.Done()
+			sharedCause <- context.Cause(shared)
+			return nil, shared.Err()
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("leader err = %v, want context.DeadlineExceeded", err)
+		}
+
+		select {
+		case cause := <-sharedCause:
+			if !errors.Is(cause, context.DeadlineExceeded) {
+				t.Fatalf("shared cause = %v, want context.DeadlineExceeded", cause)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("shared lookup did not observe cancellation")
+		}
+	})
+
+	t.Run("canceled", func(t *testing.T) {
+		var g singleflightGroup
+		started := make(chan struct{})
+		sharedCause := make(chan error, 1)
+
+		leaderCtx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-started
+			cancel()
+		}()
+
+		_, err := g.Do(leaderCtx, "k", func(shared context.Context) (interface{}, error) {
+			close(started)
+			<-shared.Done()
+			sharedCause <- context.Cause(shared)
+			return nil, shared.Err()
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("leader err = %v, want context.Canceled", err)
+		}
+
+		select {
+		case cause := <-sharedCause:
+			if !errors.Is(cause, context.Canceled) {
+				t.Fatalf("shared cause = %v, want context.Canceled", cause)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("shared lookup did not observe cancellation")
+		}
+	})
+}
+
 func TestSingleflightGroupAbandonedCallNotReused(t *testing.T) {
 	var g singleflightGroup
 	started := make(chan struct{})
