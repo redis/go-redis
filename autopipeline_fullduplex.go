@@ -1630,8 +1630,12 @@ func (fd *fdEngine) run() {
 				// failed those).
 				fd.rerouteReqs(bg, append(carry, fd.q.drainAll(nil)...), aerr)
 			} else {
+				// Take the backlog before failing the carry: failing it wakes
+				// those callers, and a command one of them submits next must
+				// wait for the next lease, not fail with this stale error.
+				backlog := fd.q.drainAll(nil)
 				fd.failReqs(carry, aerr)
-				fd.failQueue(aerr)
+				fd.failQueue(backlog, aerr)
 			}
 			carry = nil
 			leaseAttempts++
@@ -3698,24 +3702,21 @@ func (fd *fdEngine) flushReqsVia(bg context.Context, reqs []fdReq, maxRetries in
 	return nil
 }
 
-// failQueue fails every command currently buffered in fd.q with err WITHOUT
+// failQueue fails backlog, the commands drained from fd.q, with err WITHOUT
 // closing the engine (unlike takeQueue, the shutdown drain, which sets closed).
-// Used on fdLeaseErr, where the carry goes through failReqs and this drains the
-// accepted backlog — both halves emit the native error metric. The engine stays
-// alive, so a command submitted after this returns is served once the
-// server/pool recovers, or failed when the next lease exhausts its retries.
-// drainAll takes the whole backlog under the queue's lock, so a submit racing
-// this drain either lands before it (failed here) or after it (queued).
-func (fd *fdEngine) failQueue(err error) {
+// Used on fdLeaseErr, where the carry goes through failReqs and this fails the
+// accepted backlog — both halves emit the native error metric. The caller
+// drains fd.q BEFORE failing the carry, so a command submitted after that drain
+// (e.g. by a caller the carry's failure just woke) stays queued. The engine
+// stays alive, so such a command is served once the server/pool recovers, or
+// failed when the next lease exhausts its retries.
+func (fd *fdEngine) failQueue(backlog []fdReq, err error) {
 	rec := fd.recorder()
 	recordErrors := otel.Enabled(rec)
 	var errorType, statusCode string
 	var isInternal bool
 	classified := false
-	// drainAll takes the whole backlog under one lock, replacing the old
-	// drain-until-empty receive loop. The engine stays open, so a command
-	// submitted after this returns is queued normally.
-	for _, r := range fd.q.drainAll(nil) {
+	for _, r := range backlog {
 		// fdSetErrSafe: same hazard as failReqs — a panicking custom Cmder must
 		// not escape on the sole fd.run goroutine with no outer recover.
 		fdSetErrSafe(r.cmd, err)
