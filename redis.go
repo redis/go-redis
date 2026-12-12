@@ -1531,6 +1531,9 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 			cn.GetStateMachine().Transition(pool.StateClosed)
 			return initErr
 		}
+		if cn.IsClosed() {
+			return pool.ErrClosed
+		}
 	}
 
 	if c.cmdMeta.wantsServerHello() {
@@ -1561,7 +1564,7 @@ var errConnUnusable = errors.New("redis: connection unusable (reply stream desyn
 
 func (c *baseClient) releaseConn(ctx context.Context, cn *pool.Conn, err error) {
 	if limiter := c.limiter(); limiter != nil {
-		limiter.ReportResult(unwrapPendingReply(err))
+		limiter.ReportResult(unwrapReleaseErr(err))
 	}
 	c.releaseConnToPool(ctx, c.connPool, cn, err)
 }
@@ -1619,12 +1622,41 @@ func (e *errPendingReply) Error() string { return e.err.Error() }
 
 func (e *errPendingReply) Unwrap() error { return e.err }
 
-func unwrapPendingReply(err error) error {
-	if e, ok := err.(*errPendingReply); ok {
-		return e.err
-	}
-	return err
+// errDiscardConn wraps a command's real result (which may be nil or a valid
+// Redis reply error such as redis.Nil) when the connection itself must be
+// removed from the pool even though the reply completed — for example, when a
+// blocking command's context cancellation raced with reply completion and its
+// AfterFunc callback has set or may still set an expired read deadline on the
+// socket. It only travels from _process to releaseConn/withConn, which unwrap
+// it so callers, retry logic, hooks, and limiters see the bare command result.
+type errDiscardConn struct {
+	err    error
+	reason error
 }
+
+func (e *errDiscardConn) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return e.reason.Error()
+}
+
+func (e *errDiscardConn) Unwrap() error { return e.err }
+
+func unwrapReleaseErr(err error) error {
+	switch e := err.(type) {
+	case *errPendingReply:
+		return e.err
+	case *errDiscardConn:
+		return e.err
+	default:
+		return err
+	}
+}
+
+// aLongTimeAgo is a non-zero time in the past passed to net.Conn.SetReadDeadline
+// to interrupt an in-flight blocking read when its context is canceled.
+var aLongTimeAgo = time.Unix(1, 0)
 
 // releaseConnToPool returns a conn to p after a command or pipeline ran on
 // it: bad conns are Removed, pending push notifications are drained (a
@@ -1641,6 +1673,17 @@ func (c *baseClient) releaseConnToPool(ctx context.Context, p pool.Pooler, cn *p
 	connAddr := c.opt.Addr
 	if ep := cn.ServingEndpoint(); ep != "" {
 		connAddr = ep
+	}
+	if discard, ok := err.(*errDiscardConn); ok {
+		if _, isSingle := p.(*pool.SingleConnPool); isSingle {
+			// SingleConnPool.Remove only detaches the wrapper and restores the
+			// owner's state without closing the transport. Close cn first so a
+			// parent caller (e.g. initConn after OnConnect) cannot reuse a
+			// socket whose read deadline may still be poisoned by AfterFunc.
+			_ = cn.Close()
+		}
+		p.Remove(ctx, cn, discard.reason)
+		return
 	}
 	if pending, ok := err.(*errPendingReply); ok {
 		err = pending.err
@@ -1847,9 +1890,10 @@ func (c *baseClient) withConn(
 
 	fnErr = fn(ctx, cn)
 
-	// releaseConn (deferred above) still sees an errPendingReply; callers,
-	// retry logic and hooks get the read error itself.
-	return unwrapPendingReply(fnErr)
+	// releaseConn (deferred above) still sees internal release wrappers
+	// (errPendingReply / errDiscardConn); callers, retry logic and hooks get
+	// the bare command error.
+	return unwrapReleaseErr(fnErr)
 }
 
 // withPipelineConn executes fn with a connection from the pipeline pool when
@@ -2400,6 +2444,7 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 	}
 
 	var usedConn *pool.Conn
+	var cancelTriggered bool
 	var retryTimeout atomic.Uint32
 	// forceRetry marks the returned error as retryable regardless of its type, AND
 	// (surfaced as the _process "forced" return) lets the retry bypass a NoRetry
@@ -2459,6 +2504,17 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 			injected = c.himportInjectedCmds(ctx, cn, []Cmder{cmd})
 		}
 
+		// Only watch pure context cancellation on blocking commands (those that
+		// set a command-specific readTimeout) when ContextTimeoutEnabled is on
+		// and the context is actually cancelable. Ordinary commands, pipelines,
+		// ContextTimeoutEnabled=false, and context.Background() pay no overhead.
+		watchCancel := c.opt.ContextTimeoutEnabled && cmd.readTimeout() != nil && ctx.Done() != nil
+		if watchCancel {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+
 		if err := cn.WithWriter(c.context(ctx), c.opt.WriteTimeout, func(wr *proto.Writer) error {
 			for _, ic := range injected {
 				if err := writeCmd(wr, ic); err != nil {
@@ -2507,68 +2563,55 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 				return origRead(proto.NewReaderSize(bytes.NewReader(raw), len(raw)+1))
 			}
 		}
-		readErr := cn.WithReader(c.context(ctx), c.cmdTimeout(cmd), func(rd *proto.Reader) error {
-			// To be sure there are no buffered push notifications, we process them before reading the reply
-			if err := c.processPendingPushNotificationWithReader(ctx, cn, rd); err != nil {
-				if flag != 0 {
-					_ = cn.Close()
+		var readErr error
+		if watchCancel {
+			readErr = cn.WithReader(c.context(ctx), c.cmdTimeout(cmd), func(rd *proto.Reader) error {
+				if err := ctx.Err(); err != nil {
 					return err
 				}
-				internal.Logger.Printf(ctx, "push: error processing pending notifications before reading reply: %v", err)
-			}
-			if len(injected) > 0 {
-				if err := c.himportReadInjectedReplies(ctx, cn, rd, injected); err != nil {
-					return err
-				}
-				// A push notification can arrive between the injected
-				// replies and the command reply; drain again so the
-				// reply read below does not consume it as the command's.
-				if err := c.processPendingPushNotificationWithReader(ctx, cn, rd); err != nil {
-					internal.Logger.Printf(ctx, "push: error processing pending notifications before reading reply: %v", err)
-				}
-			}
-			if flag != 0 {
-				ok, err := c.readCSCAck(ctx, cn, rd)
-				if err != nil {
-					_ = cn.Close()
-					return err
-				}
-				if capture != nil && !ok {
-					capture.noStore = true
-				}
-				if err := c.drainPushFrames(ctx, cn, rd, true); err != nil {
-					_ = cn.Close()
-					return err
-				}
-			}
-			err := readReplyFunc(rd)
-			// Assert the command type before touching the error: the
-			// errors.As chain inside himportNoSuchFieldset allocates, and
-			// this is the per-command hot path.
-			if set, ok := cmd.(*HImportSetCmd); ok && himportNoSuchFieldset(err) {
-				// A failed injected PREPARE is the root cause of the
-				// command's "no such fieldset" reply (drained above).
-				for _, ic := range injected {
-					if prep, ok := ic.(*HImportPrepareCmd); ok &&
-						prep.fieldsetName == set.fieldsetName && prep.Err() != nil {
-						err = prep.Err()
-						break
+				netConn := cn.GetNetConn()
+				stop := context.AfterFunc(ctx, func() {
+					if netConn != nil {
+						_ = netConn.SetReadDeadline(aLongTimeAgo)
 					}
-				}
-				// The session lost a registered fieldset the flags claim is
-				// prepared — and the same event (failover, cross-region
-				// switch, reset storm) may have wiped other sessions whose
-				// flags also still look current. Bump the fieldset version
-				// so every connection re-prepares before its next use,
-				// wherever the retry granted by process() lands.
-				if himportNoSuchFieldset(err) {
-					if fs, registered := c.himport.lookup(set.fieldsetName); registered {
-						c.himport.refreshVersion(set.fieldsetName, fs.version)
+				})
+				defer func() {
+					if !stop() {
+						cancelTriggered = true
 					}
+				}()
+				return c.readCmdReply(ctx, cn, rd, cmd, injected, flag, capture, readReplyFunc)
+			})
+		} else {
+			readErr = cn.WithReader(c.context(ctx), c.cmdTimeout(cmd), func(rd *proto.Reader) error {
+				return c.readCmdReply(ctx, cn, rd, cmd, injected, flag, capture, readReplyFunc)
+			})
+		}
+		if cancelTriggered {
+			ctxErr := ctx.Err()
+			if readErr != nil && !isRedisError(readErr) {
+				// Preserve *pool.ContextDeadlineError when a context deadline expired
+				// naturally; otherwise surface ctx.Err() (e.g. context.Canceled when
+				// cancel() interrupted the blocked read).
+				if ctxErr != nil && (ctxErr != context.DeadlineExceeded || !isContextDeadlineError(readErr)) {
+					readErr = ctxErr
 				}
+			} else {
+				// The reply was completely read (readErr == nil or a Redis reply error
+				// such as redis.Nil), but stop() returned false: the AfterFunc callback
+				// has set or is concurrently setting an expired read deadline on this
+				// socket. Keep the reply for the caller, and remove the poisoned conn
+				// instead of returning it to the pool.
+				reason := ctxErr
+				if reason == nil {
+					reason = errConnUnusable
+				}
+				if readErr != nil {
+					readErr = wrapServingEndpoint(cn, readErr)
+				}
+				return &errDiscardConn{err: readErr, reason: reason}
 			}
-			return err
-		})
+		}
 		// redis.Nil is a complete, valid negative reply. For a CSC fetch, retain
 		// its connection attribution before returning Nil to the caller so the
 		// raw reply can be cached and invalidated like any other read result.
@@ -2600,11 +2643,83 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 		}
 		return readErr
 	}); err != nil {
-		retry := forceRetry.Load() || ((dialExhausted == nil || !dialExhausted.Load()) && shouldRetry(err, retryTimeout.Load() == 1))
+		retry := forceRetry.Load() || (!cancelTriggered && (dialExhausted == nil || !dialExhausted.Load()) && shouldRetry(err, retryTimeout.Load() == 1))
 		return retry, forceRetry.Load(), usedConn, err
 	}
 
 	return false, false, usedConn, nil
+}
+
+func (c *baseClient) readCmdReply(
+	ctx context.Context,
+	cn *pool.Conn,
+	rd *proto.Reader,
+	cmd Cmder,
+	injected []Cmder,
+	flag byte,
+	capture *cscFetchCapture,
+	readReplyFunc func(*proto.Reader) error,
+) error {
+	// To be sure there are no buffered push notifications, we process them before reading the reply
+	if err := c.processPendingPushNotificationWithReader(ctx, cn, rd); err != nil {
+		if flag != 0 {
+			_ = cn.Close()
+			return err
+		}
+		internal.Logger.Printf(ctx, "push: error processing pending notifications before reading reply: %v", err)
+	}
+	if len(injected) > 0 {
+		if err := c.himportReadInjectedReplies(ctx, cn, rd, injected); err != nil {
+			return err
+		}
+		// A push notification can arrive between the injected
+		// replies and the command reply; drain again so the
+		// reply read below does not consume it as the command's.
+		if err := c.processPendingPushNotificationWithReader(ctx, cn, rd); err != nil {
+			internal.Logger.Printf(ctx, "push: error processing pending notifications before reading reply: %v", err)
+		}
+	}
+	if flag != 0 {
+		ok, err := c.readCSCAck(ctx, cn, rd)
+		if err != nil {
+			_ = cn.Close()
+			return err
+		}
+		if capture != nil && !ok {
+			capture.noStore = true
+		}
+		if err := c.drainPushFrames(ctx, cn, rd, true); err != nil {
+			_ = cn.Close()
+			return err
+		}
+	}
+	err := readReplyFunc(rd)
+	// Assert the command type before touching the error: the
+	// errors.As chain inside himportNoSuchFieldset allocates, and
+	// this is the per-command hot path.
+	if set, ok := cmd.(*HImportSetCmd); ok && himportNoSuchFieldset(err) {
+		// A failed injected PREPARE is the root cause of the
+		// command's "no such fieldset" reply (drained above).
+		for _, ic := range injected {
+			if prep, ok := ic.(*HImportPrepareCmd); ok &&
+				prep.fieldsetName == set.fieldsetName && prep.Err() != nil {
+				err = prep.Err()
+				break
+			}
+		}
+		// The session lost a registered fieldset the flags claim is
+		// prepared — and the same event (failover, cross-region
+		// switch, reset storm) may have wiped other sessions whose
+		// flags also still look current. Bump the fieldset version
+		// so every connection re-prepares before its next use,
+		// wherever the retry granted by process() lands.
+		if himportNoSuchFieldset(err) {
+			if fs, registered := c.himport.lookup(set.fieldsetName); registered {
+				c.himport.refreshVersion(set.fieldsetName, fs.version)
+			}
+		}
+	}
+	return err
 }
 
 func (c *baseClient) retryBackoff(attempt int) time.Duration {
