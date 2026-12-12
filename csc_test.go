@@ -641,6 +641,9 @@ func TestCSCExtractionOverridesValid(t *testing.T) {
 			t.Errorf("override[%d]: duplicate command %q", i, override.command)
 		}
 		seen[override.command] = struct{}{}
+		if len(override.extraKeySpecs) > 0 && !override.guard.active() {
+			t.Errorf("override[%d]: extraKeySpecs need an active guard", i)
+		}
 		for j, spec := range override.extraKeySpecs {
 			if spec.beginSearch == "" || spec.findKeys == "" {
 				t.Errorf("override[%d].extraKeySpecs[%d]: beginSearch and findKeys must be non-empty", i, j)
