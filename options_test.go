@@ -913,6 +913,39 @@ func TestUniversalOptionsDialerRetryBackoff(t *testing.T) {
 	}
 }
 
+func TestDialBudgetOptionPlumbing(t *testing.T) {
+	const budget = 250 * time.Millisecond
+
+	ringOpt := (&RingOptions{DialBudget: budget}).clientOptions()
+	if ringOpt.DialBudget != budget {
+		t.Errorf("RingOptions dropped DialBudget: %v", ringOpt.DialBudget)
+	}
+
+	failoverOpt := &FailoverOptions{DialBudget: budget}
+	if got := failoverOpt.clientOptions().DialBudget; got != budget {
+		t.Errorf("FailoverOptions dropped DialBudget: %v", got)
+	}
+	if got := failoverOpt.sentinelOptions("localhost:26379").DialBudget; got != budget {
+		t.Errorf("FailoverOptions.sentinelOptions dropped DialBudget: %v", got)
+	}
+
+	clusterOpt := &ClusterOptions{DialBudget: budget}
+	if got := clusterOpt.clientOptions().DialBudget; got != budget {
+		t.Errorf("ClusterOptions dropped DialBudget: %v", got)
+	}
+
+	u := &UniversalOptions{DialBudget: budget}
+	for name, opt := range map[string]*Options{
+		"Simple":   u.Simple(),
+		"Cluster":  u.Cluster().clientOptions(),
+		"Failover": u.Failover().clientOptions(),
+	} {
+		if opt.DialBudget != budget {
+			t.Errorf("UniversalOptions.%s dropped DialBudget: %v", name, opt.DialBudget)
+		}
+	}
+}
+
 // TestOptionsCloneMaintNotificationsRace verifies that cloning options via
 // baseClient is safe when initConn concurrently writes MaintNotificationsConfig.Mode.
 // Run with -race to detect the data race.

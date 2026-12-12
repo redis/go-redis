@@ -174,6 +174,13 @@ type ClusterOptions struct {
 	// See Options.DialerRetryBackoff for details.
 	DialerRetryBackoff func(attempt int) time.Duration
 
+	// DialBudget caps the total time of one dial sequence, including all
+	// DialerRetries attempts and the backoff between them.
+	// See Options.DialBudget for details.
+	//
+	// default: 0 (no total cap)
+	DialBudget time.Duration
+
 	ReadTimeout                time.Duration
 	WriteTimeout               time.Duration
 	ContextTimeoutEnabled      bool
@@ -592,6 +599,7 @@ func (opt *ClusterOptions) clientOptions() *Options {
 		MaxRetryBackoff: opt.MaxRetryBackoff,
 
 		DialTimeout:        opt.DialTimeout,
+		DialBudget:         opt.DialBudget,
 		DialerRetries:      opt.DialerRetries,
 		DialerRetryTimeout: opt.DialerRetryTimeout,
 		DialerRetryBackoff: opt.DialerRetryBackoff,

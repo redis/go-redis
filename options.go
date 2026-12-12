@@ -157,7 +157,8 @@ type Options struct {
 
 	// DialTimeout is the timeout for one attempt to establish a connection.
 	// With the default dialer, a failed dial sequence can take up to
-	// DialTimeout * DialerRetries plus the backoff between attempts. A command
+	// DialTimeout * DialerRetries plus the backoff between attempts. Set
+	// DialBudget to cap the whole sequence. A command
 	// context deadline limits the caller's wait for a pooled connection, but the
 	// background dial sequence can continue after that deadline.
 	//
@@ -184,6 +185,18 @@ type Options struct {
 	//
 	// If nil, dial retry backoff is constant and equals DialerRetryTimeout (default: 100ms).
 	DialerRetryBackoff func(attempt int) time.Duration
+
+	// DialBudget limits the total time of one dial sequence, including all
+	// DialerRetries attempts and the backoff between them. When it runs out,
+	// the last dial error is returned. DialTimeout still applies to each
+	// attempt, and an attempt cannot outlive the remaining budget.
+	//
+	// Zero (the default) disables the total cap, so a failed sequence can take
+	// DialTimeout * DialerRetries plus the backoff between attempts.
+	//
+	// For a standalone client one command makes one dial sequence, so this caps
+	// the dial time per command. Cluster nodes each get their own budget.
+	DialBudget time.Duration
 
 	// ReadTimeout for socket reads. If reached, commands will fail
 	// with a timeout instead of blocking. Supported values:
@@ -826,6 +839,9 @@ func (opt *Options) init() {
 	// deadline) must see the same count the pool will actually use.
 	if opt.DialerRetries <= 0 {
 		opt.DialerRetries = 5
+	}
+	if opt.DialBudget < 0 {
+		opt.DialBudget = 0
 	}
 	if opt.DialerRetryTimeout == 0 {
 		opt.DialerRetryTimeout = 100 * time.Millisecond
@@ -1532,6 +1548,7 @@ func newConnPool(
 		MaxConcurrentDials:          opt.MaxConcurrentDials,
 		PoolTimeout:                 opt.PoolTimeout,
 		DialTimeout:                 opt.DialTimeout,
+		DialBudget:                  opt.DialBudget,
 		DialerRetries:               opt.DialerRetries,
 		DialerRetryTimeout:          opt.DialerRetryTimeout,
 		DialerRetryBackoff:          opt.DialerRetryBackoff,
@@ -1582,6 +1599,7 @@ func newPubSubPool(
 		MaxConcurrentDials:          opt.MaxConcurrentDials,
 		PoolTimeout:                 opt.PoolTimeout,
 		DialTimeout:                 opt.DialTimeout,
+		DialBudget:                  opt.DialBudget,
 		DialerRetries:               opt.DialerRetries,
 		DialerRetryTimeout:          opt.DialerRetryTimeout,
 		DialerRetryBackoff:          opt.DialerRetryBackoff,

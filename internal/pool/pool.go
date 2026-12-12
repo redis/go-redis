@@ -287,6 +287,10 @@ type Options struct {
 	// Default: 5
 	DialerRetries int
 
+	// DialBudget caps the total time of one dial sequence, including all
+	// attempts and the backoff between them. Zero means no total cap.
+	DialBudget time.Duration
+
 	// DialerRetryTimeout is the backoff duration between retry attempts.
 	// Default: 100ms
 	DialerRetryTimeout time.Duration
@@ -856,6 +860,14 @@ func (p *ConnPool) dialConn(ctx context.Context, pooled bool) (*Conn, error) {
 	// Retry dialing with backoff
 	// Dial timeout is applied per attempt (so retries/backoff don't eat into the next
 	// attempt's dial budget), while still honoring caller cancellation via ctx.
+	// DialBudget, when set, caps the whole sequence, attempts and backoff included.
+	dialCtx := ctx
+	if p.cfg.DialBudget > 0 {
+		var cancelBudget context.CancelFunc
+		dialCtx, cancelBudget = context.WithTimeout(ctx, p.cfg.DialBudget)
+		defer cancelBudget()
+	}
+
 	maxRetries := p.cfg.DialerRetries
 	if maxRetries <= 0 {
 		maxRetries = 5 // Default value
@@ -868,12 +880,17 @@ func (p *ConnPool) dialConn(ctx context.Context, pooled bool) (*Conn, error) {
 	// instead of a generic context deadline exceeded error
 	attempt := 0
 	for attempt = 0; (attempt < maxRetries) && shouldLoop; attempt++ {
-		attemptCtx := ctx
+		// The budget may already be spent, in which case another attempt can
+		// only report the last dial error.
+		if dialCtx.Err() != nil {
+			break
+		}
+		attemptCtx := dialCtx
 		var cancel context.CancelFunc
 		if p.cfg.DialTimeout > 0 {
 			// Apply DialTimeout per attempt, but never extend an existing earlier deadline.
-			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > p.cfg.DialTimeout {
-				attemptCtx, cancel = context.WithTimeout(ctx, p.cfg.DialTimeout)
+			if deadline, ok := attemptCtx.Deadline(); !ok || time.Until(deadline) > p.cfg.DialTimeout {
+				attemptCtx, cancel = context.WithTimeout(attemptCtx, p.cfg.DialTimeout)
 			}
 		}
 
@@ -889,7 +906,7 @@ func (p *ConnPool) dialConn(ctx context.Context, pooled bool) (*Conn, error) {
 			if attempt+1 < maxRetries {
 				backoffDuration := p.dialRetryBackoff(attempt)
 				select {
-				case <-ctx.Done():
+				case <-dialCtx.Done():
 					shouldLoop = false
 				case <-time.After(backoffDuration):
 					// Continue with retry
@@ -912,6 +929,11 @@ func (p *ConnPool) dialConn(ctx context.Context, pooled bool) (*Conn, error) {
 		return cn, nil
 	}
 
+	if lastErr == nil {
+		// The budget ran out before the first attempt. Report the budget
+		// expiry rather than a nil error.
+		lastErr = dialCtx.Err()
+	}
 	internal.Logger.Printf(ctx, "redis: connection pool: failed to dial after %d attempts: %v", attempt, lastErr)
 	// All retries failed - handle error tracking
 	p.setLastDialError(lastErr)
@@ -964,11 +986,15 @@ func (p *ConnPool) tryDial() {
 		}
 
 		// Probe dialing even when dialErrorsNum is saturated. Apply DialTimeout per probe
-		// attempt so custom dialers can't hang indefinitely.
+		// attempt so custom dialers can't hang indefinitely, and respect DialBudget.
 		ctx := context.Background()
 		var cancel context.CancelFunc
-		if p.cfg.DialTimeout > 0 {
-			ctx, cancel = context.WithTimeout(ctx, p.cfg.DialTimeout)
+		timeout := p.cfg.DialTimeout
+		if p.cfg.DialBudget > 0 && (timeout <= 0 || p.cfg.DialBudget < timeout) {
+			timeout = p.cfg.DialBudget
+		}
+		if timeout > 0 {
+			ctx, cancel = context.WithTimeout(ctx, timeout)
 		}
 
 		conn, err := p.cfg.Dialer(ctx)

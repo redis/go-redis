@@ -286,6 +286,121 @@ func TestDialConn_NoBackoffAfterLastAttempt(t *testing.T) {
 	}
 }
 
+func TestDialConn_DialBudgetCapsSequence(t *testing.T) {
+	dialErr := errors.New("dial refused")
+	var calls atomic.Int32
+
+	const (
+		budget  = 150 * time.Millisecond
+		backoff = 50 * time.Millisecond
+	)
+
+	p := NewConnPool(&Options{
+		Dialer: func(context.Context) (net.Conn, error) {
+			calls.Add(1)
+			return nil, dialErr
+		},
+		PoolSize:           100,
+		MaxConcurrentDials: 1,
+		DialTimeout:        5 * time.Second,
+		DialBudget:         budget,
+		DialerRetries:      5,
+		DialerRetryTimeout: backoff,
+	})
+	defer p.Close()
+
+	start := time.Now()
+	_, err := p.dialConn(context.Background(), true)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, dialErr) {
+		t.Fatalf("expected the dialer's error, got %v", err)
+	}
+	if got := calls.Load(); got < 2 {
+		t.Fatalf("expected at least 2 attempts within a %v budget (proves budget exceeds a single attempt), got %d", budget, got)
+	}
+	// The sequence must stop near the budget instead of running all 5 attempts
+	// and their backoff (5*50ms would already be 250ms). The exact attempt
+	// count is machine-speed dependent (4 on slow 386 CI runners), so we only
+	// assert a generous elapsed ceiling and that the error surfaced.
+	if elapsed < budget/2 {
+		t.Fatalf("dialConn returned too quickly (%v), budget may not be applied", elapsed)
+	}
+	if elapsed > budget+2*time.Second {
+		t.Fatalf("dialConn took %v, DialBudget=%v was not enforced", elapsed, budget)
+	}
+}
+
+func TestDialConn_DialBudgetCapsHangingDial(t *testing.T) {
+	var calls atomic.Int32
+
+	const budget = 100 * time.Millisecond
+
+	p := NewConnPool(&Options{
+		Dialer: func(ctx context.Context) (net.Conn, error) {
+			calls.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		PoolSize:           100,
+		MaxConcurrentDials: 1,
+		DialTimeout:        5 * time.Second,
+		DialBudget:         budget,
+		DialerRetries:      5,
+		DialerRetryTimeout: 10 * time.Millisecond,
+	})
+	defer p.Close()
+
+	start := time.Now()
+	_, err := p.dialConn(context.Background(), true)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected the budget to stop further attempts, got %d attempts", got)
+	}
+	if elapsed < budget/2 {
+		t.Fatalf("dialConn returned too quickly (%v), budget may not be applied", elapsed)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("dialConn took %v, DialBudget=%v did not cap a hanging dial", elapsed, budget)
+	}
+}
+
+func TestDialConn_DialBudgetDisabledKeepsRetries(t *testing.T) {
+	dialErr := errors.New("dial refused")
+	var calls atomic.Int32
+
+	const (
+		backoff = 20 * time.Millisecond
+		retries = 3
+	)
+
+	p := NewConnPool(&Options{
+		Dialer: func(context.Context) (net.Conn, error) {
+			calls.Add(1)
+			return nil, dialErr
+		},
+		PoolSize:           100,
+		MaxConcurrentDials: 1,
+		DialTimeout:        5 * time.Second,
+		DialerRetries:      retries,
+		DialerRetryTimeout: backoff,
+	})
+	defer p.Close()
+
+	_, err := p.dialConn(context.Background(), true)
+
+	if !errors.Is(err, dialErr) {
+		t.Fatalf("expected the dialer's error, got %v", err)
+	}
+	if got := calls.Load(); got != retries {
+		t.Fatalf("expected %d attempts with no budget, got %d", retries, got)
+	}
+}
+
 func TestOpenDialBreakerDoesNotMarkThisAttemptExhausted(t *testing.T) {
 	dialErr := errors.New("previous dial failed")
 	var dials atomic.Int32
