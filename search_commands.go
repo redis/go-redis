@@ -1539,14 +1539,14 @@ func (c cmdable) FTCreate(ctx context.Context, index string, options *FTCreateOp
 			args = append(args, "SKIPINITIALSCAN")
 		}
 	}
-	if schema == nil {
+	if len(schema) == 0 {
 		cmd := NewStatusCmd(ctx, args...)
 		cmd.SetErr(fmt.Errorf("FT.CREATE: SCHEMA is required"))
 		return cmd
 	}
 	args = append(args, "SCHEMA")
 	for _, schema := range schema {
-		if schema.FieldName == "" || schema.FieldType == SearchFieldTypeInvalid {
+		if schema == nil || schema.FieldName == "" || schema.FieldType == SearchFieldTypeInvalid {
 			cmd := NewStatusCmd(ctx, args...)
 			cmd.SetErr(fmt.Errorf("FT.CREATE: SCHEMA FieldName and FieldType are required"))
 			return cmd
