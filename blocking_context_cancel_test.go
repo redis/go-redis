@@ -776,6 +776,86 @@ func TestBlockingCommandNaturalDeadlinePreserved(t *testing.T) {
 	}
 }
 
+func TestBlockingCommandCancelStopRaceOnConnectSingleConnPool(t *testing.T) {
+	srv := &blockingCancelTestServer{
+		blockingReply: "*2\r\n$1\r\nk\r\n$1\r\nv\r\n",
+	}
+	addr := startBlockingCancelTestServer(t, srv)
+
+	var mu sync.Mutex
+	var firstConn *cancelAfterReadConn
+	var dialCount atomic.Int32
+	var onConnectReplyErr error
+	var onConnectReplyVal []string
+	dialer := &net.Dialer{}
+
+	rdb := NewClient(&Options{
+		Addr:                  addr,
+		Protocol:              2,
+		DisableIdentity:       true,
+		PoolSize:              1,
+		MaxRetries:            -1,
+		ReadTimeout:           -2, // skip SetReadDeadline on ordinary reads
+		WriteTimeout:          2 * time.Second,
+		ContextTimeoutEnabled: true,
+		Dialer: func(ctx context.Context, network, address string) (net.Conn, error) {
+			nc, err := dialer.DialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			w := &cancelAfterReadConn{Conn: nc}
+			if dialCount.Add(1) == 1 {
+				mu.Lock()
+				firstConn = w
+				mu.Unlock()
+			}
+			return w, nil
+		},
+		OnConnect: func(ctx context.Context, cn *Conn) error {
+			if dialCount.Load() != 1 {
+				return nil
+			}
+			childCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			mu.Lock()
+			w := firstConn
+			mu.Unlock()
+			w.arm(cancel)
+
+			onConnectReplyVal, onConnectReplyErr = cn.BLPop(childCtx, 0, "k").Result()
+			return nil
+		},
+	})
+	defer rdb.Close()
+
+	// The first command initializes conn #1 whose OnConnect hits the stop() race.
+	// Even though OnConnect got the reply and returned nil, the underlying socket
+	// must be retired rather than handed to the parent with a poisoned deadline.
+	err := rdb.Get(context.Background(), "first").Err()
+	if onConnectReplyErr != nil || len(onConnectReplyVal) != 2 || onConnectReplyVal[0] != "k" || onConnectReplyVal[1] != "v" {
+		t.Fatalf("OnConnect BLPop = %v, %v; want [k v], nil", onConnectReplyVal, onConnectReplyErr)
+	}
+	mu.Lock()
+	w := firstConn
+	mu.Unlock()
+	if !w.pastDeadlineSet.Load() {
+		t.Fatalf("expected OnConnect cancel AfterFunc to set an expired read deadline")
+	}
+	if err == nil {
+		t.Fatalf("expected initial GET on retired OnConnect socket to fail instead of reusing poisoned conn")
+	}
+
+	// Next command must dial a fresh healthy connection and succeed under ReadTimeout: -2.
+	got, err := rdb.Get(context.Background(), "second").Result()
+	if err != nil || got != "second" {
+		t.Fatalf("follow-up GET = %q, %v; want \"second\", nil", got, err)
+	}
+	if got := srv.dials.Load(); got != 2 {
+		t.Fatalf("dials = %d, want 2 (OnConnect poisoned socket must be retired)", got)
+	}
+}
+
 // memReplyConn is an in-memory net.Conn that responds to every Write with a
 // fixed RESP reply, eliminating kernel TCP jitter from process benchmarks.
 type memReplyConn struct {

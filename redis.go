@@ -1531,6 +1531,9 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 			cn.GetStateMachine().Transition(pool.StateClosed)
 			return initErr
 		}
+		if cn.IsClosed() {
+			return pool.ErrClosed
+		}
 	}
 
 	if c.cmdMeta.wantsServerHello() {
@@ -1672,6 +1675,13 @@ func (c *baseClient) releaseConnToPool(ctx context.Context, p pool.Pooler, cn *p
 		connAddr = ep
 	}
 	if discard, ok := err.(*errDiscardConn); ok {
+		if _, isSingle := p.(*pool.SingleConnPool); isSingle {
+			// SingleConnPool.Remove only detaches the wrapper and restores the
+			// owner's state without closing the transport. Close cn first so a
+			// parent caller (e.g. initConn after OnConnect) cannot reuse a
+			// socket whose read deadline may still be poisoned by AfterFunc.
+			_ = cn.Close()
+		}
 		p.Remove(ctx, cn, discard.reason)
 		return
 	}
@@ -2583,7 +2593,7 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 				// Preserve *pool.ContextDeadlineError when a context deadline expired
 				// naturally; otherwise surface ctx.Err() (e.g. context.Canceled when
 				// cancel() interrupted the blocked read).
-				if ctxErr != nil && !(ctxErr == context.DeadlineExceeded && isContextDeadlineError(readErr)) {
+				if ctxErr != nil && (ctxErr != context.DeadlineExceeded || !isContextDeadlineError(readErr)) {
 					readErr = ctxErr
 				}
 			} else {
