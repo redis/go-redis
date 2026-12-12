@@ -283,3 +283,39 @@ func TestJSONPipelineRetryKeepsRepliesAligned(t *testing.T) {
 		})
 	}
 }
+
+func TestJSONCmdSetValAfterExpanded(t *testing.T) {
+	cmd := newJSONCmd(context.Background())
+	for _, s := range []string{"first", "second"} {
+		cmd.SetVal(`"` + s + `"`)
+		if got, err := cmd.Expanded(); err != nil || got != s {
+			t.Fatalf("Expanded() = %v, %v, want %q", got, err, s)
+		}
+	}
+}
+
+func TestJSONCmdReadReplyReplacesPreviousResult(t *testing.T) {
+	cmd := newJSONCmd(context.Background())
+	rd := proto.NewReader(strings.NewReader("$1\r\n1\r\n*1\r\n:2\r\n$1\r\n3\r\n$-1\r\n"))
+	if err := cmd.readReply(rd); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.readReply(rd); err != nil {
+		t.Fatal(err)
+	}
+	if got := cmd.Val(); got != "[2]" {
+		t.Errorf("Val() after array reply = %q, want [2]", got)
+	}
+	if err := cmd.readReply(rd); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := cmd.Expanded(); err != nil || got != float64(3) {
+		t.Errorf("Expanded() after bulk string = %v, %v, want 3", got, err)
+	}
+	if err := cmd.readReply(rd); err != Nil {
+		t.Fatalf("readReply() = %v, want Nil", err)
+	}
+	if got := cmd.Val(); got != "" {
+		t.Errorf("Val() after null reply = %q, want empty string", got)
+	}
+}
