@@ -5383,7 +5383,8 @@ func TestCSCIntArgMatchesWireParsing(t *testing.T) {
 
 func TestCSCSubscribeCaseFolding(t *testing.T) {
 	for _, name := range []string{
-		"subscribe", "SUBSCRIBE", "PSubscribe", "ssubscribe", "GET", "unsubscribe",
+		"subscribe", "SUBSCRIBE", "PSubscribe", "ssubscribe", "SSUBSCRIBE",
+		"GET", "unsubscribe",
 		"subscrİbe", "pSUBSCRİBE", "ſubscribe", "ſſubscribe", "subscr\xffbe",
 	} {
 		lower := strings.ToLower(name)
