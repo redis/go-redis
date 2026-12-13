@@ -12,17 +12,18 @@ import (
 	"github.com/redis/go-redis/v9/internal/pool"
 )
 
-// subscribeResult is what an asynchronous Manager.Subscribe returned.
+// subscribeResult is what an asynchronous Subscribe returned.
 type subscribeResult struct {
 	h   PubSuber
 	err error
 }
 
-// subscribeAsync runs m.Subscribe in a goroutine, reporting its result.
-func subscribeAsync(m *Manager, channels ...string) <-chan subscribeResult {
+// subscribeAsync runs m.NewHandle().Subscribe in a goroutine, reporting its result.
+func subscribeAsync(m *NodeManager, channels ...string) <-chan subscribeResult {
 	res := make(chan subscribeResult, 1)
 	go func() {
-		h, err := m.Subscribe(context.Background(), channels...)
+		h := m.NewHandle()
+		err := h.Subscribe(context.Background(), channels...)
 		res <- subscribeResult{h: h, err: err}
 	}()
 	return res
@@ -143,7 +144,7 @@ func TestDialFinishingAfterCloseIsClosed(t *testing.T) {
 		<-gate // deaf to ctx
 		return srv.dial(context.Background(), addr)
 	}
-	m := NewManager(testConfig("node:6379"), funcHooks{newConn: newConn})
+	m := NewNodeManager(testConfig("node:6379"), funcHooks{newConn: newConn})
 	t.Cleanup(func() { _ = m.Close() })
 
 	res := subscribeAsync(m, "a")
@@ -162,40 +163,27 @@ func TestDialFinishingAfterCloseIsClosed(t *testing.T) {
 // gave up on no longer demands its connection: with nothing subscribed
 // once it completes, it is closed instead of installed, rather than
 // kept open — read loop, health checks and all — with nobody using it.
+// A Subscribe whose caller gives up is not such a case: its handle
+// keeps the registration, so the dial still has a subscriber to serve.
 func TestAbandonedDialIsDiscarded(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		call func(ctx context.Context, m *Manager) error
-	}{
-		{"subscribe", func(ctx context.Context, m *Manager) error {
-			_, err := m.Subscribe(ctx, "a")
-			return err
-		}},
-		{"ping", func(ctx context.Context, m *Manager) error {
-			h := m.NewHandle()
-			defer h.Close()
-			return h.Ping(ctx)
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := newFakeServer()
-			srv.autoConfirm = true
-			srv.autoPong = true
-			m := newTestManager(t, srv, testConfig("node:6379"))
+	srv := newFakeServer()
+	srv.autoConfirm = true
+	srv.autoPong = true
+	m := newTestManager(t, srv, testConfig("node:6379"))
 
-			gate := make(chan struct{})
-			srv.setDialGate(gate)
+	gate := make(chan struct{})
+	srv.setDialGate(gate)
 
-			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-			defer cancel()
-			if err := tc.call(ctx, m); !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("call with an expired wait = %v, want context.DeadlineExceeded", err)
-			}
-
-			close(gate)
-			srv.waitDial(t).expectClosed(t)
-		})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	h := m.NewHandle()
+	defer h.Close()
+	if err := h.Ping(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Ping with an expired wait = %v, want context.DeadlineExceeded", err)
 	}
+
+	close(gate)
+	srv.waitDial(t).expectClosed(t)
 }
 
 // TestHandleClosedDuringDialReleasesConn pins that a handle closed while
@@ -210,10 +198,7 @@ func TestHandleClosedDuringDialReleasesConn(t *testing.T) {
 	}{
 		{"ping", func(h PubSuber) error { return h.Ping(context.Background()) }},
 		{"client setname", func(h PubSuber) error { return h.ClientSetName(context.Background(), "n") }},
-		{"subscribe", func(h PubSuber) error {
-			_, err := h.Subscribe(context.Background(), "a")
-			return err
-		}},
+		{"subscribe", func(h PubSuber) error { return h.Subscribe(context.Background(), "a") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := newFakeServer()
@@ -337,10 +322,10 @@ func TestDialRetriesWithBackoff(t *testing.T) {
 		}
 		return current
 	}
-	m := NewManager(cfg, funcHooks{newConn: newConn, resolveAddress: resolve})
+	m := NewNodeManager(cfg, funcHooks{newConn: newConn, resolveAddress: resolve})
 	t.Cleanup(func() { _ = m.Close() })
 
-	if _, err := m.Subscribe(context.Background(), "a"); err != nil {
+	if err := m.NewHandle().Subscribe(context.Background(), "a"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	srv.waitDial(t).expectCmd(t, "subscribe", "a")
@@ -385,10 +370,10 @@ func TestDialRetryBackoffPolicy(t *testing.T) {
 		}
 		return srv.dial(ctx, addr)
 	}
-	m := NewManager(cfg, funcHooks{newConn: newConn})
+	m := NewNodeManager(cfg, funcHooks{newConn: newConn})
 	t.Cleanup(func() { _ = m.Close() })
 
-	if _, err := m.Subscribe(context.Background(), "a"); err != nil {
+	if err := m.NewHandle().Subscribe(context.Background(), "a"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	srv.waitDial(t).expectCmd(t, "subscribe", "a")
@@ -426,11 +411,11 @@ func TestDialCarriesCallerContextValues(t *testing.T) {
 		dials <- seen{tenant: ctx.Value(tenantKey{}), ctxErr: ctx.Err()}
 		return srv.dial(ctx, addr)
 	}
-	m := NewManager(testConfig("node:6379"), funcHooks{newConn: newConn})
+	m := NewNodeManager(testConfig("node:6379"), funcHooks{newConn: newConn})
 	t.Cleanup(func() { _ = m.Close() })
 
 	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), tenantKey{}, "acme"))
-	if _, err := m.Subscribe(ctx, "a"); err != nil {
+	if err := m.NewHandle().Subscribe(ctx, "a"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	cancel()
@@ -451,11 +436,12 @@ func TestDialCarriesCallerContextValues(t *testing.T) {
 // server reading so the next write parks on the pipe, and starts that
 // write (a Subscribe of "b") in the background. It returns the handle,
 // its message channel, the server conn and the background result.
-func stallWrite(t *testing.T, m *Manager, srv *fakeServer) (PubSuber, <-chan *Message, *fakeServerConn, <-chan error) {
+func stallWrite(t *testing.T, m *NodeManager, srv *fakeServer) (PubSuber, <-chan *Message, *fakeServerConn, <-chan error) {
 	t.Helper()
 	ctx := context.Background()
 
-	h, err := m.Subscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("Subscribe a: %v", err)
 	}
@@ -476,7 +462,7 @@ func stallWrite(t *testing.T, m *Manager, srv *fakeServer) (PubSuber, <-chan *Me
 		res := make(chan error, 1)
 		name := fmt.Sprintf("stall-%d", i)
 		go func() {
-			_, err := m.Subscribe(ctx, name)
+			err := m.NewHandle().Subscribe(ctx, name)
 			res <- err
 		}()
 		select {
@@ -587,7 +573,7 @@ func TestHealthCheckReplyTimeoutReconnects(t *testing.T) {
 	cfg.PingTimeout = 100 * time.Millisecond
 	m := newTestManager(t, srv, cfg)
 
-	if _, err := m.Subscribe(ctx, "hc"); err != nil {
+	if err := m.NewHandle().Subscribe(ctx, "hc"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	fsc1 := srv.waitDial(t)
@@ -616,7 +602,8 @@ func TestHealthCheckAnyFrameSatisfiesReplyWait(t *testing.T) {
 	cfg.PingTimeout = 100 * time.Millisecond
 	m := newTestManager(t, srv, cfg)
 
-	h, err := m.Subscribe(ctx, "hc")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "hc")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -654,7 +641,8 @@ func TestLateConfirmationIsNotRetried(t *testing.T) {
 	cfg.SubscribeRetryInterval = 30 * time.Millisecond
 	m := newTestManager(t, srv, cfg)
 
-	h, err := m.Subscribe(ctx, "x")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "x")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -691,7 +679,7 @@ func TestHealthCheckReplyWaitHonorsRelaxedTimeout(t *testing.T) {
 	cfg.PingTimeout = 50 * time.Millisecond
 	m := newTestManager(t, srv, cfg)
 
-	if _, err := m.Subscribe(ctx, "hc"); err != nil {
+	if err := m.NewHandle().Subscribe(ctx, "hc"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	fsc1 := srv.waitDial(t)
@@ -729,7 +717,8 @@ func TestHealthPingExpiredContextKeepsConnection(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -783,9 +772,9 @@ func newResolverTestManager(
 	cfg Config,
 	shouldReplaceConn func(cn *pool.Conn) bool,
 	resolveAddress func(prev *pool.Conn, current string) string,
-) *Manager {
+) *NodeManager {
 	t.Helper()
-	m := NewManager(cfg, funcHooks{
+	m := NewNodeManager(cfg, funcHooks{
 		newConn:           srv.dial,
 		shouldReplaceConn: shouldReplaceConn,
 		resolveAddress:    resolveAddress,
@@ -817,7 +806,8 @@ func TestResolverPluggable(t *testing.T) {
 	r := &redirectingResolver{target: "node-b:6379"}
 	m := newResolverTestManager(t, srv, testConfig("node-a:6379"), r.ShouldReplace, r.Resolve)
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -855,7 +845,8 @@ func TestRecheckConnRetiresIdleConn(t *testing.T) {
 	r := &redirectingResolver{target: "node-b:6379"}
 	m := newResolverTestManager(t, srv, testConfig("node-a:6379"), r.ShouldReplace, r.Resolve)
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -903,7 +894,8 @@ func TestReplacementDialKeepsDelivering(t *testing.T) {
 	r := &redirectingResolver{target: "node-b:6379"}
 	m := newResolverTestManager(t, srv, testConfig("node-a:6379"), r.ShouldReplace, r.Resolve)
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -953,7 +945,8 @@ func TestNilResolverIgnoresHandoffMarks(t *testing.T) {
 	srv.autoConfirm = true
 	m := newResolverTestManager(t, srv, testConfig("node-a:6379"), nil, nil)
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -982,7 +975,7 @@ func TestNilResolverIgnoresHandoffMarks(t *testing.T) {
 // from "held by some other path" anyway.
 type lockCheckingResolver struct {
 	redirectingResolver
-	m               *Manager
+	m               *NodeManager
 	shouldCalls     atomic.Int32
 	resolveCalls    atomic.Int32
 	resolveUnlocked atomic.Int32 // Resolve calls that found the manager lock free
@@ -1016,7 +1009,8 @@ func TestResolveAddressRunsUnderManagerLock(t *testing.T) {
 	m := newResolverTestManager(t, srv, testConfig("node-a:6379"), r.ShouldReplace, r.Resolve)
 	r.m = m
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1084,7 +1078,8 @@ func TestLostConnectionRestoreFollowsHandoff(t *testing.T) {
 	cfg.WriteTimeout = 200 * time.Millisecond
 	m := newResolverTestManager(t, srv, cfg, testShouldHandoff, testResolveHandoff)
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1139,7 +1134,7 @@ func TestForegroundRestoreFollowsHandoff(t *testing.T) {
 
 	// The foreground Subscribe restores the connection — at the handoff
 	// endpoint.
-	if _, err := h.Subscribe(ctx, "ch"); err != nil {
+	if err := h.Subscribe(ctx, "ch"); err != nil {
 		t.Fatalf("Subscribe after the drop: %v", err)
 	}
 	fsc2 := srv.waitDial(t)
@@ -1171,11 +1166,8 @@ func (r *rotatingResolver) Resolve(prev *pool.Conn, current string) string {
 // TestFailedFirstDialResolvesLaterDials pins the resolver contract
 // when the very first dial fails: no connection was ever dropped, yet
 // every later dial must still consult the resolver (with a nil
-// previous connection), or a Subscribe retried against a dead address
-// could never reach the working one the resolver knows. The scenario
-// is sticky on purpose: Manager.Subscribe rolls back the registration
-// its failed call made, so no background reconnect runs and only the
-// next foreground call can dial.
+// previous connection), or a redial after a dead address could never
+// reach the working one the resolver knows.
 func TestFailedFirstDialResolvesLaterDials(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeServer()
@@ -1189,7 +1181,7 @@ func TestFailedFirstDialResolvesLaterDials(t *testing.T) {
 		return srv.dial(ctx, addr)
 	}
 	r := &rotatingResolver{target: "node-b:6379"}
-	m := NewManager(testConfig("dead:6379"), funcHooks{
+	m := NewNodeManager(testConfig("dead:6379"), funcHooks{
 		newConn:           newConn,
 		shouldReplaceConn: r.ShouldReplace,
 		resolveAddress:    r.Resolve,
@@ -1197,8 +1189,9 @@ func TestFailedFirstDialResolvesLaterDials(t *testing.T) {
 	t.Cleanup(func() { _ = m.Close() })
 
 	// The first dial goes to the configured address, unresolved, and
-	// fails; the call's registration is rolled back with it.
-	if _, err := m.Subscribe(ctx, "ch"); err == nil {
+	// fails. The handle keeps its registration, and the woken read loop
+	// redials in the background.
+	if err := m.NewHandle().Subscribe(ctx, "ch"); err == nil {
 		t.Fatal("Subscribe against the dead address succeeded, want a dial error")
 	}
 	if n := deadDials.Load(); n != 1 {
@@ -1207,7 +1200,8 @@ func TestFailedFirstDialResolvesLaterDials(t *testing.T) {
 
 	// The next dial is resolved — with no previous connection to show —
 	// and lands on the endpoint the resolver picked.
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("second Subscribe: %v", err)
 	}
@@ -1237,7 +1231,8 @@ func TestExpiredContextDoesNotDropConnection(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1255,7 +1250,7 @@ func TestExpiredContextDoesNotDropConnection(t *testing.T) {
 	}
 	fsc.expectNoCmd(t, 100*time.Millisecond)
 
-	if _, err := h.Subscribe(expired, "b"); err != nil {
+	if err := h.Subscribe(expired, "b"); err != nil {
 		t.Fatalf("Subscribe with a cancelled context on a live connection = %v, want nil", err)
 	}
 	fsc.expectCmd(t, "subscribe", "b")
@@ -1289,7 +1284,7 @@ func TestExpiredContextSubscribeKeepsIntent(t *testing.T) {
 	expired, cancel := context.WithCancel(context.Background())
 	cancel()
 	h := m.NewHandle()
-	if _, err := h.Subscribe(expired, "ch"); !errors.Is(err, context.Canceled) {
+	if err := h.Subscribe(expired, "ch"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Subscribe with a cancelled context = %v, want context.Canceled", err)
 	}
 	if channels, _, _ := h.Subscriptions(); len(channels) != 1 || channels[0] != "ch" {
@@ -1314,7 +1309,8 @@ func TestCallerDeadlineDoesNotBoundSharedWrite(t *testing.T) {
 	cfg.WriteTimeout = 5 * time.Second
 	m := newTestManager(t, srv, cfg)
 
-	h, err := m.Subscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1327,7 +1323,7 @@ func TestCallerDeadlineDoesNotBoundSharedWrite(t *testing.T) {
 	// blocks on the pipe, past the caller's deadline, until the server
 	// resumes well within WriteTimeout.
 	fsc.pauseAfterNext()
-	if err := m.Ping(ctx); err != nil {
+	if err := h.PingSilent(ctx); err != nil {
 		t.Fatalf("arming ping: %v", err)
 	}
 	fsc.expectCmd(t, "ping")
@@ -1338,7 +1334,7 @@ func TestCallerDeadlineDoesNotBoundSharedWrite(t *testing.T) {
 
 	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancel()
-	if _, err := h.Subscribe(short, "b"); err != nil {
+	if err := h.Subscribe(short, "b"); err != nil {
 		t.Fatalf("Subscribe whose deadline passed mid-write: %v", err)
 	}
 	fsc.expectCmd(t, "subscribe", "b")
@@ -1365,7 +1361,8 @@ func TestIdleReadIgnoresRelaxedTimeout(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "idle")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "idle")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1399,7 +1396,7 @@ func TestHealthCheckWithoutPingTimeout(t *testing.T) {
 	cfg.PingTimeout = -1
 	m := newTestManager(t, srv, cfg)
 
-	if _, err := m.Subscribe(ctx, "hc"); err != nil {
+	if err := m.NewHandle().Subscribe(ctx, "hc"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	fsc := srv.waitDial(t)
@@ -1442,14 +1439,15 @@ func TestReplacementRetriesBackOff(t *testing.T) {
 		return srv.dial(ctx, addr)
 	}
 	r := stickyResolver{target: "dead:6379"}
-	m := NewManager(cfg, funcHooks{
+	m := NewNodeManager(cfg, funcHooks{
 		newConn:           newConn,
 		shouldReplaceConn: r.ShouldReplace,
 		resolveAddress:    r.Resolve,
 	})
 	t.Cleanup(func() { _ = m.Close() })
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1500,14 +1498,15 @@ func TestFailedReplacementRetriedWithoutTraffic(t *testing.T) {
 		return srv.dial(ctx, addr)
 	}
 	r := stickyResolver{target: "next:6379"}
-	m := NewManager(cfg, funcHooks{
+	m := NewNodeManager(cfg, funcHooks{
 		newConn:           newConn,
 		shouldReplaceConn: r.ShouldReplace,
 		resolveAddress:    r.Resolve,
 	})
 	t.Cleanup(func() { _ = m.Close() })
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}

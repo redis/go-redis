@@ -2073,7 +2073,7 @@ type ClusterClient struct {
 	// one broadcast connection for regular and pattern subscriptions, one
 	// connection per node for sharded ones, re-routed on every state
 	// reload (see newPubSubManager).
-	pubSubManager pubsub.PubSubManagerer
+	pubSubManager pubsub.Manager
 	// pubSubConnOwners maps each live pub/sub connection (*pool.Conn) to
 	// the node *Client that dialed it, so its push notifications are
 	// processed by that client (see pubsubProcessPush). Entries are
@@ -4442,7 +4442,7 @@ func (c *ClusterClient) SSubscribe(ctx context.Context, channels ...string) *Pub
 // notification runs the re-route sweep that moves shard subscriptions
 // to their current owners. Both sides throttle (the engine's reconnect
 // backoff, LazyReload's single-flight and cooldown).
-func (c *ClusterClient) newPubSubManager() pubsub.PubSubManagerer {
+func (c *ClusterClient) newPubSubManager() pubsub.Manager {
 	// The engine's Config wants defaulted Options: the node clients run
 	// init() on clientOptions() output themselves, so do the same here,
 	// including the no-timeout mapping newClusterNodeWithNodeAddress
@@ -4500,8 +4500,8 @@ func (h clusterPubSubHooks) ProcessPush(ctx context.Context, addr string, cn *po
 	return h.pubsubProcessPush(ctx, addr, cn, rd)
 }
 
-func (clusterPubSubHooks) IsBadConn(err error, allowTimeout bool, addr string) bool {
-	return isBadConn(err, allowTimeout, addr)
+func (clusterPubSubHooks) IsBadConn(err error, addr string) bool {
+	return isBadConn(err, false, addr)
 }
 
 func (h clusterPubSubHooks) ResolveOwners(ctx context.Context, channels []string, current map[string]string) (map[string]map[string]struct{}, error) {

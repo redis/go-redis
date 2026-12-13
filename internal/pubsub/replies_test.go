@@ -62,8 +62,7 @@ func pongsUntil(t *testing.T, events <-chan any, payloads ...string) int {
 }
 
 // TestPingPongDelivery pins the standalone pong-delivery contract: one
-// pong per handle Ping on Events, none for PingSilent, and none for the
-// manager-level ping (no waiter).
+// pong per handle Ping on Events, and none for PingSilent.
 func TestPingPongDelivery(t *testing.T) {
 	ctx := context.Background()
 
@@ -72,7 +71,8 @@ func TestPingPongDelivery(t *testing.T) {
 		srv.autoConfirm = true
 		m := newTestManager(t, srv, testConfig("node:6379"))
 
-		h, err := m.Subscribe(ctx, "ch")
+		h := m.NewHandle()
+		err := h.Subscribe(ctx, "ch")
 		if err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
@@ -102,33 +102,6 @@ func TestPingPongDelivery(t *testing.T) {
 			t.Fatalf("PingSilent surfaced %d pong(s), want 0", n)
 		}
 	})
-
-	t.Run("Manager", func(t *testing.T) {
-		srv := newFakeServer()
-		srv.autoConfirm = true
-		m := newTestManager(t, srv, testConfig("node:6379"))
-
-		h, err := m.Subscribe(ctx, "ch")
-		if err != nil {
-			t.Fatalf("Subscribe: %v", err)
-		}
-		events := h.Events()
-
-		fsc := srv.waitDial(t)
-		fsc.expectCmd(t, "subscribe", "ch")
-
-		// A manager-level ping has no waiter: its pong is consumed
-		// silently even though a handle lives on the connection.
-		if err := m.Ping(ctx); err != nil {
-			t.Fatalf("Ping: %v", err)
-		}
-		fsc.expectCmd(t, "ping")
-		fsc.write(t, "+PONG\r\n")
-		fsc.sendMessage(t, "message", "ch", "marker")
-		if n := pongsUntil(t, events, "marker"); n != 0 {
-			t.Fatalf("manager Ping surfaced %d pong(s), want 0", n)
-		}
-	})
 }
 
 // expectPong drains events until a *Pong arrives and asserts its
@@ -149,11 +122,13 @@ func TestPingPongFIFOAttribution(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	a, err := m.Subscribe(ctx, "cha")
+	a := m.NewHandle()
+	err := a.Subscribe(ctx, "cha")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	b, err := m.Subscribe(ctx, "chb")
+	b := m.NewHandle()
+	err = b.Subscribe(ctx, "chb")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -196,7 +171,8 @@ func TestPingPongSilentInterleaved(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -237,11 +213,13 @@ func TestPingPongReconnectFlush(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	a, err := m.Subscribe(ctx, "cha")
+	a := m.NewHandle()
+	err := a.Subscribe(ctx, "cha")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	b, err := m.Subscribe(ctx, "chb")
+	b := m.NewHandle()
+	err = b.Subscribe(ctx, "chb")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -287,11 +265,13 @@ func TestPingPongClosedHandleSlot(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	a, err := m.Subscribe(ctx, "cha")
+	a := m.NewHandle()
+	err := a.Subscribe(ctx, "cha")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	b, err := m.Subscribe(ctx, "chb")
+	b := m.NewHandle()
+	err = b.Subscribe(ctx, "chb")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -329,7 +309,8 @@ func TestClientSetNamePongDelivery(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -360,11 +341,13 @@ func TestPingPongErrorReplySettlesWaiter(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	a, err := m.Subscribe(ctx, "cha")
+	a := m.NewHandle()
+	err := a.Subscribe(ctx, "cha")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	b, err := m.Subscribe(ctx, "chb")
+	b := m.NewHandle()
+	err = b.Subscribe(ctx, "chb")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -402,7 +385,8 @@ func TestPingPongErrorReplySilentSlot(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -431,14 +415,16 @@ func TestSubscribeErrorReplyKeepsPongAttribution(t *testing.T) {
 	srv := newFakeServer() // no autoConfirm: the test answers by hand
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	a, err := m.Subscribe(ctx, "cha")
+	a := m.NewHandle()
+	err := a.Subscribe(ctx, "cha")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	fsc := srv.waitDial(t)
 	fsc.expectCmd(t, "subscribe", "cha")
 
-	b, err := m.Subscribe(ctx, "chb")
+	b := m.NewHandle()
+	err = b.Subscribe(ctx, "chb")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -472,7 +458,8 @@ func TestClosedHandleCommandsDoNotDial(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -511,7 +498,8 @@ func TestConnReleaseFailsPongWaiters(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	b, err := m.Subscribe(ctx, "ch")
+	b := m.NewHandle()
+	err := b.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -576,7 +564,7 @@ func TestWriteFailureFailsPongWaiters(t *testing.T) {
 	// frame — a sacrificial ping — so the write under test then blocks
 	// on the synchronous pipe and hits the write timeout.
 	fsc.pauseAfterNext()
-	if err := m.Ping(ctx); err != nil {
+	if err := h.PingSilent(ctx); err != nil {
 		t.Fatalf("arming ping: %v", err)
 	}
 	fsc.expectCmd(t, "ping")
@@ -608,7 +596,8 @@ func TestReconnectFailsDeadPongWaiters(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -696,7 +685,8 @@ func TestSubscribeConfirmationTargetsWriter(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	a, err := m.Subscribe(ctx, "ch")
+	a := m.NewHandle()
+	err := a.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe a: %v", err)
 	}
@@ -704,7 +694,8 @@ func TestSubscribeConfirmationTargetsWriter(t *testing.T) {
 	fsc.expectCmd(t, "subscribe", "ch")
 	waitForConfirmation(t, a.Events(), "subscribe", "ch")
 
-	b, err := m.Subscribe(ctx, "ch")
+	b := m.NewHandle()
+	err = b.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe b: %v", err)
 	}
@@ -726,7 +717,8 @@ func TestReplayConfirmationBroadcasts(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	a, err := m.Subscribe(ctx, "ch")
+	a := m.NewHandle()
+	err := a.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe a: %v", err)
 	}
@@ -734,7 +726,8 @@ func TestReplayConfirmationBroadcasts(t *testing.T) {
 	fsc1.expectCmd(t, "subscribe", "ch")
 	waitForConfirmation(t, a.Events(), "subscribe", "ch")
 
-	b, err := m.Subscribe(ctx, "ch")
+	b := m.NewHandle()
+	err = b.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe b: %v", err)
 	}
@@ -760,7 +753,8 @@ func TestUnsubscribeRaceConfirmationReachesNobody(t *testing.T) {
 	srv := newFakeServer() // no autoConfirm: the test answers by hand
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	a, err := m.Subscribe(ctx, "ch", "keep")
+	a := m.NewHandle()
+	err := a.Subscribe(ctx, "ch", "keep")
 	if err != nil {
 		t.Fatalf("Subscribe a: %v", err)
 	}
@@ -776,7 +770,8 @@ func TestUnsubscribeRaceConfirmationReachesNobody(t *testing.T) {
 		t.Fatalf("Unsubscribe: %v", err)
 	}
 	fsc.expectCmd(t, "unsubscribe", "ch")
-	b, err := m.Subscribe(ctx, "ch")
+	b := m.NewHandle()
+	err = b.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe b: %v", err)
 	}
@@ -818,11 +813,13 @@ func TestEmptyPatternMessageRouting(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	p, err := m.PSubscribe(ctx, "")
+	p := m.NewHandle()
+	err := p.PSubscribe(ctx, "")
 	if err != nil {
 		t.Fatalf("PSubscribe: %v", err)
 	}
-	c, err := m.Subscribe(ctx, "")
+	c := m.NewHandle()
+	err = c.Subscribe(ctx, "")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -875,7 +872,8 @@ func TestUnsubscribeRaceDoesNotRequestReload(t *testing.T) {
 		}
 	})
 
-	a, err := m.Subscribe(ctx, "ch", "keep")
+	a := m.NewHandle()
+	err := a.Subscribe(ctx, "ch", "keep")
 	if err != nil {
 		t.Fatalf("Subscribe a: %v", err)
 	}
@@ -889,7 +887,8 @@ func TestUnsubscribeRaceDoesNotRequestReload(t *testing.T) {
 		t.Fatalf("Unsubscribe: %v", err)
 	}
 	fsc.expectCmd(t, "unsubscribe", "ch")
-	b, err := m.Subscribe(ctx, "ch")
+	b := m.NewHandle()
+	err = b.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe b: %v", err)
 	}
@@ -923,7 +922,7 @@ func TestServerInitiatedUnsubscribeRequestsReload(t *testing.T) {
 		}
 	})
 
-	if _, err := m.SSubscribe(ctx, "{a}ch"); err != nil {
+	if err := m.NewHandle().SSubscribe(ctx, "{a}ch"); err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
 	fsc := srv.waitDial(t)
@@ -947,11 +946,13 @@ func TestFanoutClonesMessages(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	a, err := m.Subscribe(ctx, "ch")
+	a := m.NewHandle()
+	err := a.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe a: %v", err)
 	}
-	b, err := m.Subscribe(ctx, "ch")
+	b := m.NewHandle()
+	err = b.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe b: %v", err)
 	}
@@ -1014,7 +1015,8 @@ func TestFreshDialConfirmationReachesNewOwner(t *testing.T) {
 	m.mu.Unlock()
 
 	// b's Subscribe dials; the replay writes x once, for both owners.
-	b, err := m.Subscribe(ctx, "x")
+	b := m.NewHandle()
+	err := b.Subscribe(ctx, "x")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1034,7 +1036,8 @@ func TestConfirmationCountIsPerHandle(t *testing.T) {
 	srv := newFakeServer() // answers by hand
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	a, err := m.Subscribe(ctx, "a")
+	a := m.NewHandle()
+	err := a.Subscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("Subscribe a: %v", err)
 	}
@@ -1043,7 +1046,8 @@ func TestConfirmationCountIsPerHandle(t *testing.T) {
 	fsc.sendConfirm(t, "subscribe", "a", 1)
 	waitForConfirmation(t, a.Events(), "subscribe", "a")
 
-	b, err := m.Subscribe(ctx, "b")
+	b := m.NewHandle()
+	err = b.Subscribe(ctx, "b")
 	if err != nil {
 		t.Fatalf("Subscribe b: %v", err)
 	}
@@ -1078,7 +1082,8 @@ func TestUnsubscribeUnownedNameConfirms(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1127,7 +1132,8 @@ func TestConfirmationCountIsRunning(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "a", "b")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "a", "b")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1136,13 +1142,13 @@ func TestConfirmationCountIsRunning(t *testing.T) {
 	expectSubscription(t, h.Events(), "subscribe", "a", 1)
 	expectSubscription(t, h.Events(), "subscribe", "b", 2)
 
-	if _, err := h.PSubscribe(ctx, "p*"); err != nil {
+	if err := h.PSubscribe(ctx, "p*"); err != nil {
 		t.Fatalf("PSubscribe: %v", err)
 	}
 	fsc.expectCmd(t, "psubscribe", "p*")
 	expectSubscription(t, h.Events(), "psubscribe", "p*", 3)
 
-	if _, err := h.SSubscribe(ctx, "s"); err != nil {
+	if err := h.SSubscribe(ctx, "s"); err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
 	fsc.expectCmd(t, "ssubscribe", "s")
@@ -1164,7 +1170,8 @@ func TestUnsubscribeDeliversMessagesAheadOfConfirmation(t *testing.T) {
 	srv := newFakeServer() // answers by hand
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.PSubscribe(ctx, "ch*")
+	h := m.NewHandle()
+	err := h.PSubscribe(ctx, "ch*")
 	if err != nil {
 		t.Fatalf("PSubscribe: %v", err)
 	}
@@ -1203,7 +1210,8 @@ func TestUnsubscribeInFlightSettledOnConnLoss(t *testing.T) {
 	srv := newFakeServer() // answers by hand
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "a", "keep")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "a", "keep")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1235,7 +1243,8 @@ func TestUnsubscribeRejectedSettlesReleaser(t *testing.T) {
 	srv := newFakeServer() // answers by hand
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1274,7 +1283,8 @@ func TestCloseLeavesNoEvents(t *testing.T) {
 		t.Fatalf("closed empty handle delivered %#v", ev)
 	}
 
-	h, err := m.Subscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}

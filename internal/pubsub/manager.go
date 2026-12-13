@@ -18,11 +18,10 @@ import (
 	"github.com/redis/go-redis/v9/internal/proto"
 )
 
-// subState tracks a registered name. A subscribe write makes it Pending
-// (the fire-and-forget command awaits the server's reply); the
-// confirmation makes it Subscribed; an error reply answering the
+// subState tracks a registered name. A subscribe write makes it Pending;
+// the confirmation makes it Subscribed; an error reply answering the
 // command makes it Rejected. Replies on one connection are ordered and
-// never skipped, so a Pending name's confirmation is on its way — or
+// never skipped, so a Pending name's confirmation is on its way - or
 // the connection is broken, which the read loop and the health check
 // detect and the reconnect replay repairs. Pending names are therefore
 // never re-sent on the same connection; Rejected ones are, by
@@ -46,15 +45,15 @@ type subscription struct {
 	seq uint64
 }
 
-// Manager multiplexes every pub/sub subscription of one client over a
+// NodeManager multiplexes every pub/sub subscription of one client over a
 // single shared connection: subscribers get a handle each, and the
 // manager's read loop fans incoming messages out to the handles
 // registered for the message's channel, pattern or shard channel.
-type Manager struct {
+type NodeManager struct {
 	cfg Config
 
-	// dialer runs every dial of the shared connection — cfg.Addr, which
-	// resolveAddress may rewrite (see resolveAddrLocked) — in the
+	// dialer runs every dial of the shared connection - cfg.Addr, which
+	// resolveAddress may rewrite (see resolveAddrLocked) - in the
 	// background with mu released, single-flight, and installs the
 	// outcome under mu (see installLocked).
 	dialer *dialer
@@ -68,17 +67,19 @@ type Manager struct {
 	// loop pairs replies with ledger entries in FIFO order, so two callers
 	// interleaving append and write would hand each other's replies to
 	// the wrong waiters. Writes are always deadline-bound (see
-	// writeLocked), and the slow part of the network — dialing — runs
+	// writeLocked), and the slow part of the network - dialing - runs
 	// with mu released (see dialer).
 	mu sync.RWMutex
 
-	// conn is the ONE connection (nil: none). Stored only with mu held,
-	// and read under mu everywhere but in Close, which closes it before
-	// taking mu: a write stalled on a peer that stopped reading then
-	// fails at once instead of holding mu until its deadline, and in
-	// retireIfWanted's lock-free prefilter, which replaceLocked re-checks
-	// under mu. Any other read must hold mu, so that conn stays
-	// consistent with the state mu guards.
+	// conn is the one shared connection. It is nil when there is no
+	// connection. It is stored only with mu held. It is read under mu
+	// everywhere except in Close, in retireIfWanted and in RecheckConn.
+	// Close reads it and closes it before taking mu. A write that is
+	// blocked on a peer that stopped reading then fails at once, instead
+	// of holding mu until its deadline. retireIfWanted and RecheckConn
+	// read it without mu as a quick check, and replaceLocked repeats the
+	// check under mu. Any other read must hold mu, so that conn agrees
+	// with the state that mu guards.
 	conn atomic.Pointer[pool.Conn]
 	// closing is set by Close before it takes mu, so the failure of the
 	// write it aborts starts no reconnect.
@@ -86,11 +87,11 @@ type Manager struct {
 	// dialWaiters counts the foreground callers (a Subscribe, Ping or
 	// ClientSetName) still awaiting the dial in flight: while any is, its
 	// connection is installed even with nothing subscribed, where a
-	// background restoration's — or one every caller abandoned — is
+	// background restoration's - or one every caller abandoned - is
 	// discarded. Guarded by mu.
 	dialWaiters int
-	// dropped is the connection most recently lost — dropped after a
-	// failed write — kept until a replacement is installed so that the
+	// dropped is the connection most recently lost - dropped after a
+	// failed write - kept until a replacement is installed so that the
 	// restoration, whichever path runs it, can show it to resolveAddress:
 	// a maintenance handoff it had received must still redirect the
 	// dial (see resolveAddrLocked). Guarded by mu.
@@ -106,7 +107,7 @@ type Manager struct {
 	// dialValues supplies the context values of every dial (see
 	// dialPlan.values): those of the foreground caller (a Subscribe, Ping
 	// or ClientSetName) that started the latest foreground dial, cancellation
-	// detached. Background redials — reconnects, restorations, retries —
+	// detached. Background redials - reconnects, restorations, retries -
 	// have no caller of their own and reuse them, so the shared
 	// connection is re-established with the values (e.g. the credentials
 	// a CredentialsProviderContext selects) it was first established
@@ -147,26 +148,18 @@ type Manager struct {
 	// subscription.seq). Guarded by mu.
 	regSeq uint64
 
-	// The per-kind leaving sets: per name, the handles that released it
-	// with an UNSUBSCRIBE (the name's last owner leaving) or a barrier
-	// PING (other handles keep the name, see handleUnsubscribeLocked)
-	// still in flight, and how many of its confirmations each awaits.
-	// The server delivers every message published before the
-	// UNSUBSCRIBE ahead of its confirmation, and so does the manager
-	// (a PING's pong likewise follows them): a leaving handle keeps
-	// receiving the name's messages until the confirmation arrives, and
-	// is delivered that confirmation — not a synthesized one at
-	// unsubscribe time, which would overtake them. A lost connection
-	// settles them with synthesized confirmations (see
-	// settleUnsubscribeWaitersLocked). The registries above are not
-	// involved: they hold the desired state, which no longer has the
-	// name. Guarded by mu.
+	// The three maps below are the leaving sets, one per namespace. A
+	// leaving set maps each name to the handles that released the name
+	// and still await a confirmation. For each handle, it stores how
+	// many confirmations the handle awaits. A handle releases a name
+	// with an UNSUBSCRIBE when the handle is the last owner of the name.
+	// A handle releases a name with a barrier PING when other handles
+	// keep the name (see handleUnsubscribeLocked).
 	leavingChannels map[string]map[*handle]int
 	leavingPatterns map[string]map[*handle]int
 	leavingShards   map[string]map[*handle]int
 
-	// handles tracks every live handle, subscribed or not; pong and
-	// error-reply fan-out iterate all of them.
+	// handles tracks every live handle, whether or not it has subscriptions.
 	handles map[*handle]struct{}
 
 	once   sync.Once
@@ -223,7 +216,7 @@ func ConnInitFrom(ctx context.Context) func(*pool.Conn) {
 // ReAuth), and a re-check once cn is marked for handoff, so a mark set
 // with no frame to follow (a timer, or the health check disabled)
 // still retires the connection (see RecheckConn).
-func (m *Manager) installConnHooks(cn *pool.Conn) {
+func (m *NodeManager) installConnHooks(cn *pool.Conn) {
 	cn.SetPubSubReAuth(func(username, password string) error {
 		return m.ReAuth(cn, username, password)
 	})
@@ -267,11 +260,11 @@ func (w replyWaiter) unsubKind() string {
 	return cmp.Or(w.release, w.kind)
 }
 
-// NewManager creates a manager that multiplexes all subscriptions over
+// NewNodeManager creates a manager that multiplexes all subscriptions over
 // one shared connection, dialed lazily on the first Subscribe through
 // hooks. cfg must arrive with defaults already applied.
-func NewManager(cfg Config, hooks Hooks) *Manager {
-	m := &Manager{
+func NewNodeManager(cfg Config, hooks Hooks) *NodeManager {
+	m := &NodeManager{
 		cfg:   cfg,
 		hooks: hooks,
 
@@ -305,7 +298,7 @@ func NewManager(cfg Config, hooks Hooks) *Manager {
 // closedLocked reports whether the manager is closed or closing: no
 // dial may start then, the connection would leak. Callers must hold
 // m.mu.
-func (m *Manager) closedLocked() bool {
+func (m *NodeManager) closedLocked() bool {
 	select {
 	case <-m.done:
 		return true
@@ -314,13 +307,14 @@ func (m *Manager) closedLocked() bool {
 	}
 }
 
-// newHandleLocked constructs a handle with its events stream ready.
-// Callers must hold m.mu.
-func (m *Manager) newHandleLocked(drops *atomic.Uint64) *handle {
-	if drops == nil {
-		drops = new(atomic.Uint64)
-	}
-	return &handle{
+// NewHandle returns a handle with no subscriptions. A handle that is
+// created on a closed manager is closed from the start.
+func (m *NodeManager) NewHandle() PubSuber {
+	return m.newHandle(new(atomic.Uint64))
+}
+
+func (m *NodeManager) newHandle(drops *atomic.Uint64) *handle {
+	h := &handle{
 		m:         m,
 		channels:  make(map[string]struct{}),
 		patterns:  make(map[string]struct{}),
@@ -333,19 +327,10 @@ func (m *Manager) newHandleLocked(drops *atomic.Uint64) *handle {
 
 		backlogLimit: cmp.Or(m.cfg.BacklogLimit, DefaultBacklogLimit),
 	}
-}
 
-// NewHandle returns a handle with no subscriptions; the PubSub API
-// wraps one. On a closed manager the handle is born closed.
-func (m *Manager) NewHandle() PubSuber {
-	return m.newHandle(nil)
-}
-
-func (m *Manager) newHandle(drops *atomic.Uint64) *handle {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	h := m.newHandleLocked(drops)
 	select {
 	case <-m.done:
 		h.closed = true
@@ -357,12 +342,7 @@ func (m *Manager) newHandle(drops *atomic.Uint64) *handle {
 	return h
 }
 
-// ClientSetName names the shared connection via CLIENT SETNAME
-func (m *Manager) ClientSetName(ctx context.Context, name string) error {
-	return m.clientSetName(ctx, nil, name)
-}
-
-func (m *Manager) clientSetName(ctx context.Context, h *handle, name string) error {
+func (m *NodeManager) clientSetName(ctx context.Context, h *handle, name string) error {
 	if err := ctx.Err(); err != nil {
 		return err // see handleSubscribe
 	}
@@ -370,7 +350,7 @@ func (m *Manager) clientSetName(ctx context.Context, h *handle, name string) err
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if h != nil && h.closed {
+	if h.closed {
 		return pool.ErrClosed
 	}
 	// The server would refuse it, and the error would reach the
@@ -388,25 +368,25 @@ func (m *Manager) clientSetName(ctx context.Context, h *handle, name string) err
 		return pool.ErrClosed
 	default:
 	}
-	if h != nil && h.closed {
+	if h.closed {
 		m.releaseAfterClosedWaitLocked()
 		return pool.ErrClosed
 	}
 
-	// The +OK reply parses as a pong: ledger it for h (nil: consumed
-	// silently) before the write, like every command.
+	// The +OK reply parses as a pong: ledger it for h before the
+	// write, like every command.
 	m.replyQueue = append(m.replyQueue, replyWaiter{kind: replyKindPong, h: h})
-	return m.writeLocked(socketCtx, m.conn.Load(), [][]any{{"client", "setname", name}})
+	return m.writeLocked(0, m.conn.Load(), [][]any{{"client", "setname", name}})
 }
 
 // ReAuth re-authenticates cn, the shared connection, with new
 // credentials. A connection that was already replaced (and so closed) is
 // skipped: its replacement authenticated with the current credentials
-// when it was dialed. A connection still being dialed — the rotation
-// arrived during its handshake — gets the AUTH once installed. RESP3
+// when it was dialed. A connection still being dialed - the rotation
+// arrived during its handshake - gets the AUTH once installed. RESP3
 // sends AUTH in place; a RESP2 connection cannot run AUTH while
 // subscribed, so it is replaced instead (the dial authenticates).
-func (m *Manager) ReAuth(cn *pool.Conn, username, password string) error {
+func (m *NodeManager) ReAuth(cn *pool.Conn, username, password string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -431,7 +411,7 @@ func (m *Manager) ReAuth(cn *pool.Conn, username, password string) error {
 
 // reAuthLocked sends AUTH args on cn, the live connection, or replaces
 // a RESP2 one (see ReAuth). Callers must hold m.mu.
-func (m *Manager) reAuthLocked(cn *pool.Conn, args []any) error {
+func (m *NodeManager) reAuthLocked(cn *pool.Conn, args []any) error {
 	if !cn.IsResp3() {
 		_, err := m.replaceLocked(cn, errReAuthRESP2)
 		if errors.Is(err, errPubSubNoConn) {
@@ -444,67 +424,35 @@ func (m *Manager) reAuthLocked(cn *pool.Conn, args []any) error {
 
 	// The +OK reply parses as a pong: ledger it, consumed silently.
 	m.replyQueue = append(m.replyQueue, replyWaiter{kind: replyKindPong})
-	return m.writeLocked(socketCtx, cn, [][]any{args})
+	return m.writeLocked(0, cn, [][]any{args})
 }
 
-// Subscribe subscribes to the given channels and returns a handle that
-// receives matching messages.
-func (m *Manager) Subscribe(ctx context.Context, channels ...string) (PubSuber, error) {
-	return m.handleSubscribe(ctx, nil, "subscribe", channels...)
-}
-
-// PSubscribe subscribes to the given patterns and returns a handle that
-// receives matching messages.
-func (m *Manager) PSubscribe(ctx context.Context, patterns ...string) (PubSuber, error) {
-	return m.handleSubscribe(ctx, nil, "psubscribe", patterns...)
-}
-
-// SSubscribe subscribes to the given shard channels (a namespace
-// separate from regular channels).
-func (m *Manager) SSubscribe(ctx context.Context, channels ...string) (PubSuber, error) {
-	return m.handleSubscribe(ctx, nil, "ssubscribe", channels...)
-}
-
-// handleSubscribe registers the handle (created when h == nil) for the
-// given names and writes the subscribe command. Re-subscribing owned
-// names is idempotent.
-func (m *Manager) handleSubscribe(ctx context.Context, h *handle, redisCommand string, channels ...string) (PubSuber, error) {
+// handleSubscribe registers the given names for h and writes the
+// subscribe command. Subscribing again to a name that the handle
+// already owns has no additional effect.
+func (m *NodeManager) handleSubscribe(ctx context.Context, h *handle, redisCommand string, channels ...string) error {
 	if len(channels) == 0 {
 		switch redisCommand {
 		case "psubscribe":
-			return nil, ErrNoPatterns
+			return ErrNoPatterns
 		case "ssubscribe":
-			return nil, ErrNoShardChannels
+			return ErrNoShardChannels
 		default:
-			return nil, ErrNoChannels
+			return ErrNoChannels
 		}
-	}
-
-	// An already-cancelled caller without a handle gets nothing done on
-	// its behalf: bow out before touching any state. A caller-held handle
-	// keeps the intent, as across a failed dial (see below), since a
-	// client's Subscribe hands out the PubSub whatever this returns: the
-	// write ignores ctx (see socketCtx), and with no connection the dial
-	// connectLocked starts outlives the abandoned wait and replays it.
-	if err := ctx.Err(); err != nil && h == nil {
-		return nil, err
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if m.closedLocked() {
-		return nil, pool.ErrClosed
+		return pool.ErrClosed
 	}
 
 	// Resolve the target handle before doing any work: a closed handle
 	// must not trigger a dial.
-	handle := h
-	if handle == nil {
-		handle = m.newHandleLocked(nil)
-		m.handles[handle] = struct{}{}
-	} else if handle.closed {
-		return nil, pool.ErrClosed
+	if h.closed {
+		return pool.ErrClosed
 	}
 
 	// Register BEFORE connecting: a fresh connection is installed with
@@ -516,28 +464,28 @@ func (m *Manager) handleSubscribe(ctx context.Context, h *handle, redisCommand s
 	switch redisCommand {
 	case "subscribe":
 		for _, ch := range channels {
-			handle.channels[ch] = struct{}{}
-			m.registerHandleLocked(m.subscribers, ch, handle)
+			h.channels[ch] = struct{}{}
+			m.registerHandleLocked(m.subscribers, ch, h)
 		}
 	case "psubscribe":
-		for _, pt := range channels {
-			handle.patterns[pt] = struct{}{}
-			m.registerHandleLocked(m.patternSubscribers, pt, handle)
+		for _, ch := range channels {
+			h.patterns[ch] = struct{}{}
+			m.registerHandleLocked(m.patternSubscribers, ch, h)
 		}
 	case "ssubscribe":
 		for _, ch := range channels {
-			handle.schannels[ch] = struct{}{}
-			m.registerHandleLocked(m.shardSubscribers, ch, handle)
+			h.schannels[ch] = struct{}{}
+			m.registerHandleLocked(m.shardSubscribers, ch, h)
 		}
 	}
 
 	replayed, err := m.connectLocked(ctx)
 
-	// A dial ran with the lock released, so re-validate: the manager
-	// may have closed (taking a handle created here, and the registry,
-	// down with it), or a caller-held handle may have been closed.
-	if err := m.stillOpenLocked(handle); err != nil {
-		return nil, err
+	// A dial ran with the lock released, so handleSubscribe checks the
+	// state again. The manager may have closed in the meantime, and its
+	// Close may have closed the handle.
+	if err := m.stillOpenLocked(h); err != nil {
+		return err
 	}
 
 	switch {
@@ -546,64 +494,37 @@ func (m *Manager) handleSubscribe(ctx context.Context, h *handle, redisCommand s
 		// included; writing them again would draw duplicate confirmations
 		// (duplicate events, two ledger entries).
 	case err == nil:
-		cmds := m.prepareSubscribeLocked(redisCommand, replyWaiter{h: handle}, channels)
-		if err := m.writeLocked(socketCtx, m.conn.Load(), cmds); err != nil {
-			// The failed write dropped the connection for the reconnect
-			// replay. The caller gets no handle, so a handle created by
-			// this call must not stay registered: it would be
-			// resubscribed by the replay with nobody to drain it, and
-			// would keep the manager from ever going idle.
-			if h == nil {
-				m.rollbackSubscribeLocked(handle, redisCommand, channels)
-			}
-			return nil, err
+		cmds := m.prepareSubscribeLocked(redisCommand, replyWaiter{h: h}, channels)
+		if err := m.writeLocked(0, m.conn.Load(), cmds); err != nil {
+			// The failed write dropped the connection, and the reconnect
+			// replay will follow. The handle keeps its registration for
+			// that replay.
+			return err
 		}
 	default:
-		// The dial failed. A caller-held handle keeps its registration
-		// for the reconnect replay; a handle created by this call is
-		// returned as nil, so its registration is rolled back instead.
-		if h == nil {
-			m.rollbackSubscribeLocked(handle, redisCommand, channels)
-		} else {
-			// Wake the read loop: it may have parked idle before this
-			// registration existed, and nothing else retries the dial.
-			select {
-			case m.wakeListen <- struct{}{}:
-			default:
-			}
-			select {
-			case m.wakeResync <- struct{}{}:
-			default:
-			}
+		// The dial failed. The handle keeps its registration for the
+		// reconnect replay. Wake the read loop: it may have stopped at the
+		// idle wait before this registration existed, and nothing else
+		// retries the dial.
+		select {
+		case m.wakeListen <- struct{}{}:
+		default:
 		}
-		return nil, err
+		select {
+		case m.wakeResync <- struct{}{}:
+		default:
+		}
+		return err
 	}
 
-	return handle, nil
+	return nil
 }
 
-// rollbackSubscribeLocked undoes handleSubscribe's registration of the
-// given names on a handle nobody holds. Callers must hold m.mu.
-func (m *Manager) rollbackSubscribeLocked(handle *handle, redisCommand string, channels []string) {
-	registry := m.registryForKind(redisCommand)
-	for _, name := range channels {
-		sub := registry[name]
-		if sub == nil {
-			continue
-		}
-		delete(sub.handles, handle)
-		if len(sub.handles) == 0 {
-			delete(registry, name)
-		}
-	}
-	delete(m.handles, handle)
-}
-
-// stillOpenLocked re-validates, after a dial ran with m.mu
-// released, that neither the manager nor the handle was closed
-// meanwhile: a Close that landed in between owns the teardown, and a
-// closed handle must not be handed out. Callers must hold m.mu.
-func (m *Manager) stillOpenLocked(h *handle) error {
+// stillOpenLocked checks, after a dial ran with m.mu released, that
+// neither the manager nor the handle was closed in the meantime. A
+// Close that ran in between is responsible for the teardown. A closed
+// handle must not be returned to a caller. Callers must hold m.mu.
+func (m *NodeManager) stillOpenLocked(h *handle) error {
 	select {
 	case <-m.done:
 		return pool.ErrClosed
@@ -618,46 +539,22 @@ func (m *Manager) stillOpenLocked(h *handle) error {
 
 // releaseAfterClosedWaitLocked runs, for a caller whose handle closed
 // while it awaited a dial, the release that handle's Close could not:
-// the Close found no connection yet, and the dial — still demanded by
-// this caller — installed one regardless. With nothing subscribed and
+// the Close found no connection yet, and the dial - still demanded by
+// this caller - installed one regardless. With nothing subscribed and
 // no other caller still awaiting the dial, the connection (and the
 // health-check traffic on it) must not outlive the handle, just as when
 // the Close lands after the install (see handleUnsubscribeLocked).
 // Callers must hold m.mu, with the manager still open.
-func (m *Manager) releaseAfterClosedWaitLocked() {
+func (m *NodeManager) releaseAfterClosedWaitLocked() {
 	if m.dialWaiters == 0 && m.conn.Load() != nil && m.noSubscribersLocked() {
 		m.dropConnLocked(errPubSubNoConn)
 	}
 }
 
-// Unsubscribe removes channel subscriptions across all handles;
-// UNSUBSCRIBE is sent for channels left with no subscriber.
-func (m *Manager) Unsubscribe(ctx context.Context, channels ...string) error {
-	return m.handleUnsubscribe(ctx, nil, "unsubscribe", channels...)
-}
-
-// PUnsubscribe removes pattern subscriptions across all handles;
-// PUNSUBSCRIBE is sent for patterns left with no subscriber.
-func (m *Manager) PUnsubscribe(ctx context.Context, patterns ...string) error {
-	return m.handleUnsubscribe(ctx, nil, "punsubscribe", patterns...)
-}
-
-// SUnsubscribe removes shard-channel subscriptions across all handles;
-// SUNSUBSCRIBE is sent for shard channels left with no subscriber.
-func (m *Manager) SUnsubscribe(ctx context.Context, channels ...string) error {
-	return m.handleUnsubscribe(ctx, nil, "sunsubscribe", channels...)
-}
-
-// Ping writes a PING on the shared connection, dialing it if needed;
-// the pong is consumed by its replyQueue entry (nil: nobody awaits it).
-func (m *Manager) Ping(ctx context.Context, payload ...string) error {
-	return m.ping(ctx, nil, false, payload...)
-}
-
 // ping writes a user-facing PING issued by h (nil: the manager itself),
-// which gates the write — a closed handle must not dial — and awaits
+// which gates the write - a closed handle must not dial - and awaits
 // the pong on its events unless silent. See pingLocked.
-func (m *Manager) ping(ctx context.Context, h *handle, silent bool, payload ...string) error {
+func (m *NodeManager) ping(ctx context.Context, h *handle, silent bool, payload ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err // see handleSubscribe
 	}
@@ -665,30 +562,32 @@ func (m *Manager) ping(ctx context.Context, h *handle, silent bool, payload ...s
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if h != nil && h.closed {
+	if h.closed {
 		return pool.ErrClosed
 	}
 	waiter := h
 	if silent {
 		waiter = nil
 	}
-	_, err := m.pingLocked(ctx, socketCtx, h, waiter, true, payload...)
+	_, err := m.pingLocked(ctx, 0, h, waiter, true, payload...)
 	return err
 }
 
 // pingLocked writes a PING, returning the connection it went out on;
 // the pong is consumed by waiter's ledger entry (nil: nobody awaits
 // it), and issuer (nil: none) is re-checked after a dial. ctx bounds
-// the wait for the dial a user-facing ping may trigger; writeCtx bounds
-// the socket write and must be a manager policy (see socketCtx).
+// the wait for the dial a user-facing ping may trigger; writeBudget
+// bounds the socket write below WriteTimeout and, like every write
+// budget, is the manager's own, never a caller's (see writeLocked).
 // Callers must hold m.mu. shouldDial controls the no-connection behavior:
 // user-facing pings dial the shared connection on demand, while the
-// health checker's ping must report errPubSubNoConn instead — its tick
+// health checker's ping must report errPubSubNoConn instead - its tick
 // and this write run in separate critical sections, so the last
 // unsubscribe can release the connection in between, and a dialing
 // ping would resurrect a connection with no subscribers that nothing
 // ever closes (its own later pings would keep the zombie alive).
-func (m *Manager) pingLocked(ctx, writeCtx context.Context, issuer, waiter *handle, shouldDial bool, payload ...string) (*pool.Conn, error) {
+func (m *NodeManager) pingLocked(ctx context.Context, writeBudget time.Duration, issuer, waiter *handle,
+	shouldDial bool, payload ...string) (*pool.Conn, error) {
 	args := []any{"ping"}
 	if len(payload) == 1 {
 		args = append(args, payload[0])
@@ -711,7 +610,7 @@ func (m *Manager) pingLocked(ctx, writeCtx context.Context, issuer, waiter *hand
 			return nil, pool.ErrClosed
 		default:
 		}
-		if issuer != nil && issuer.closed {
+		if issuer.closed {
 			m.releaseAfterClosedWaitLocked()
 			return nil, pool.ErrClosed
 		}
@@ -721,7 +620,7 @@ func (m *Manager) pingLocked(ctx, writeCtx context.Context, issuer, waiter *hand
 
 	cn := m.conn.Load()
 	m.replyQueue = append(m.replyQueue, replyWaiter{kind: replyKindPong, h: waiter})
-	if err := m.writeLocked(writeCtx, cn, [][]any{args}); err != nil {
+	if err := m.writeLocked(writeBudget, cn, [][]any{args}); err != nil {
 		return nil, err
 	}
 	return cn, nil
@@ -730,7 +629,7 @@ func (m *Manager) pingLocked(ctx, writeCtx context.Context, issuer, waiter *hand
 // Close tears the manager down: read loop, health checker, connection
 // and every handle's delivery channel. Subsequent calls return
 // pool.ErrClosed.
-func (m *Manager) Close() error {
+func (m *NodeManager) Close() error {
 	// A write stalled on a peer that stopped reading holds m.mu until
 	// its deadline: close the connection first, failing that write at
 	// once. closing, set before, keeps the failure from starting a
@@ -755,10 +654,10 @@ func (m *Manager) Close() error {
 	return m.closeNowLocked(early, earlyErr)
 }
 
-// CloseIfIdle closes the manager only when it has no live handles —
-// and therefore no subscriptions — reporting whether it is closed
+// CloseIfIdle closes the manager only when it has no live handles -
+// and therefore no subscriptions - reporting whether it is closed
 // afterwards.
-func (m *Manager) CloseIfIdle() bool {
+func (m *NodeManager) CloseIfIdle() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -780,7 +679,7 @@ func (m *Manager) CloseIfIdle() bool {
 // closed, when non-nil, was already closed (by Close, before taking
 // m.mu) with result closedErr, which is reported in its place: closing
 // it again would only return nil.
-func (m *Manager) closeNowLocked(closed *pool.Conn, closedErr error) error {
+func (m *NodeManager) closeNowLocked(closed *pool.Conn, closedErr error) error {
 	close(m.done)
 	m.dialer.close()
 	if m.retireRetry != nil {
@@ -814,8 +713,8 @@ func (m *Manager) closeNowLocked(closed *pool.Conn, closedErr error) error {
 	return err
 }
 
-func (m *Manager) listen() {
-	ctx := context.TODO()
+func (m *NodeManager) listen() {
+	ctx := context.Background()
 
 	// The dialer's backoff, floored: a dial can fail instantly, and
 	// MinRetryBackoff -1 ("never back off") would spin this loop hot.
@@ -864,8 +763,8 @@ func (m *Manager) listen() {
 		}
 		errCount = 0
 
-		// Confirmations mutate entry state (Pending → Subscribed) and
-		// pongs consume their queue entry, so both need the write lock —
+		// Confirmations mutate entry state (Pending -> Subscribed) and
+		// pongs consume their queue entry, so both need the write lock -
 		// and both are settled only if their source is still the live
 		// connection, verified under the SAME lock: a reconnect landing
 		// between the read and this point must not have an old frame
@@ -913,19 +812,23 @@ func (m *Manager) listen() {
 const maxBatchMsgs = 64
 
 // batchLocked queues msg for h in the current batch (see
-// Manager.batch). Callers must hold m.mu (read or write) and run on the
+// NodeManager.batch). Callers must hold m.mu (read or write) and run on the
 // listen goroutine.
-func (m *Manager) batchLocked(h *handle, msg *Message) {
+func (m *NodeManager) batchLocked(h *handle, msg *Message) {
 	if len(h.batched) == 0 {
 		m.batch = append(m.batch, h)
 	}
 	h.batched = append(h.batched, msg)
 }
 
-// flushBatch delivers the current batch, per handle in arrival order.
-// It runs before anything else is delivered, so per-handle order is
-// that of the frames. Listen goroutine only.
-func (m *Manager) flushBatch() {
+// flushBatch delivers the current batch, with the messages of each
+// handle in arrival order. flushBatch delivers the batch before
+// anything else is delivered, so the messages of each handle keep the
+// order of their frames. The batch belongs to the listen goroutine. The
+// read lock protects the deliveries, which must not race with the
+// closeLocked call of a handle (see deliverLocked). Only the listen
+// goroutine may call flushBatch.
+func (m *NodeManager) flushBatch() {
 	if len(m.batch) == 0 {
 		return
 	}
@@ -945,14 +848,14 @@ func (m *Manager) flushBatch() {
 
 // noSubscribersLocked reports whether no handle is subscribed to
 // anything. Callers must hold m.mu (read or write).
-func (m *Manager) noSubscribersLocked() bool {
+func (m *NodeManager) noSubscribersLocked() bool {
 	return len(m.subscribers) == 0 &&
 		len(m.patternSubscribers) == 0 &&
 		len(m.shardSubscribers) == 0
 }
 
 // registryForKind maps a confirmation kind onto its fan-out registry.
-func (m *Manager) registryForKind(kind string) map[string]*subscription {
+func (m *NodeManager) registryForKind(kind string) map[string]*subscription {
 	switch kind {
 	case "subscribe", "unsubscribe":
 		return m.subscribers
@@ -965,8 +868,8 @@ func (m *Manager) registryForKind(kind string) map[string]*subscription {
 }
 
 // leavingForKind maps a subscribe-family kind onto its leaving set (see
-// Manager.leavingChannels).
-func (m *Manager) leavingForKind(kind string) map[string]map[*handle]int {
+// NodeManager.leavingChannels).
+func (m *NodeManager) leavingForKind(kind string) map[string]map[*handle]int {
 	switch kind {
 	case "subscribe", "unsubscribe":
 		return m.leavingChannels
@@ -982,14 +885,14 @@ func (m *Manager) leavingForKind(kind string) map[string]map[*handle]int {
 // for a releasing handle: the connection must stay until its
 // confirmation, and the messages ahead of it, arrive. Callers must hold
 // m.mu.
-func (m *Manager) anyLeavingLocked() bool {
+func (m *NodeManager) anyLeavingLocked() bool {
 	return len(m.leavingChannels) > 0 || len(m.leavingPatterns) > 0 || len(m.leavingShards) > 0
 }
 
 // settleLeavingLocked settles one confirmation owed for name to each of
 // releasers still awaiting one, delivering it sub (nil: settled without
 // a delivery, as for an error reply). Callers must hold the WRITE lock.
-func (m *Manager) settleLeavingLocked(kind, name string, releasers []*handle, sub *Subscription) {
+func (m *NodeManager) settleLeavingLocked(kind, name string, releasers []*handle, sub *Subscription) {
 	leaving := m.leavingForKind(kind)
 	hs := leaving[name]
 	if hs == nil {
@@ -1019,7 +922,7 @@ func (m *Manager) settleLeavingLocked(kind, name string, releasers []*handle, su
 // the connection carrying them is gone, which unsubscribed the names
 // server-side, so each releaser gets the confirmation synthesized.
 // Callers must hold the WRITE lock.
-func (m *Manager) settleUnsubscribeWaitersLocked(entries []replyWaiter) {
+func (m *NodeManager) settleUnsubscribeWaitersLocked(entries []replyWaiter) {
 	for _, w := range entries {
 		if w.affected == nil {
 			continue
@@ -1033,7 +936,7 @@ func (m *Manager) settleUnsubscribeWaitersLocked(entries []replyWaiter) {
 
 // forgetLeavingLocked drops h from every leaving set: a closed handle
 // awaits nothing. Callers must hold the WRITE lock.
-func (m *Manager) forgetLeavingLocked(h *handle) {
+func (m *NodeManager) forgetLeavingLocked(h *handle) {
 	for _, leaving := range []map[string]map[*handle]int{m.leavingChannels, m.leavingPatterns, m.leavingShards} {
 		for name, hs := range leaving {
 			delete(hs, h)
@@ -1048,14 +951,14 @@ func (m *Manager) forgetLeavingLocked(h *handle) {
 // listen for: no subscription and no UNSUBSCRIBE still in flight for a
 // releasing handle (closing the connection unsubscribes everything
 // server-side anyway). Callers must hold the WRITE lock.
-func (m *Manager) releaseIfIdleLocked() {
+func (m *NodeManager) releaseIfIdleLocked() {
 	if m.conn.Load() != nil && m.noSubscribersLocked() && !m.anyLeavingLocked() {
 		m.dropConnLocked(errPubSubNoConn)
 	}
 }
 
 // fanoutSubscriptionLocked routes a subscription confirmation and
-// settles the entry's state (a mutation — unlike the message fan-outs,
+// settles the entry's state (a mutation - unlike the message fan-outs,
 // callers must hold the WRITE lock). A confirmation settling a targeted
 // ledger entry is delivered only to the handle whose write it answers
 // (still registered, or nobody); broadcast (replay) and unsolicited
@@ -1063,9 +966,9 @@ func (m *Manager) releaseIfIdleLocked() {
 // confirmation that answers none of our writes (unmatched) and still
 // finds subscribers is server-initiated (a slot migrated away): the
 // reload hook fires so the re-route sweep restores the subscription on
-// the new owner. A matched one is the reply to our own unsubscribe —
+// the new owner. A matched one is the reply to our own unsubscribe -
 // finding subscribers again just means a resubscribe raced it.
-func (m *Manager) fanoutSubscriptionLocked(sub *Subscription) {
+func (m *NodeManager) fanoutSubscriptionLocked(sub *Subscription) {
 	w, matched := m.consumeConfirmationLocked(sub.Kind, sub.Channel)
 	registry := m.registryForKind(sub.Kind)
 	if registry == nil {
@@ -1097,7 +1000,7 @@ func (m *Manager) fanoutSubscriptionLocked(sub *Subscription) {
 	if matched {
 		// The reply to our own unsubscribe: every message published
 		// before it has been delivered, so the handles that released the
-		// name get their confirmation now — and once the last of them
+		// name get their confirmation now - and once the last of them
 		// has, a connection with nothing left to listen for goes.
 		m.settleLeavingLocked(sub.Kind, sub.Channel, w.affected[sub.Channel], sub)
 		m.releaseIfIdleLocked()
@@ -1112,7 +1015,7 @@ func (m *Manager) fanoutSubscriptionLocked(sub *Subscription) {
 // arrive in ping-write order, so per-kind FIFO attribution is exact. A
 // nil waiter (silent ping, or the writer closed) consumes the pong
 // without delivering it. Callers must hold the WRITE lock.
-func (m *Manager) fanoutPongLocked(pong *Pong) {
+func (m *NodeManager) fanoutPongLocked(pong *Pong) {
 	w, ok := m.consumePongLocked()
 	if !ok {
 		return
@@ -1124,13 +1027,13 @@ func (m *Manager) fanoutPongLocked(pong *Pong) {
 		m.releaseIfIdleLocked()
 	}
 	if w.h != nil {
-		w.h.deliverPongLocked(pong)
+		w.h.deliverLocked(pong)
 	}
 }
 
 // consumePongLocked settles one pong-shaped frame against the oldest
 // pong entry, returning a copy of it. Callers must hold the WRITE lock.
-func (m *Manager) consumePongLocked() (replyWaiter, bool) {
+func (m *NodeManager) consumePongLocked() (replyWaiter, bool) {
 	for i := range m.replyQueue {
 		if m.replyQueue[i].kind != replyKindPong {
 			continue
@@ -1149,7 +1052,7 @@ func (m *Manager) consumePongLocked() (replyWaiter, bool) {
 // a copy of the entry. Non-matching entries are left alone so an
 // unsolicited frame (e.g. a server-initiated sunsubscribe) can't
 // consume a foreign entry. Callers must hold the WRITE lock.
-func (m *Manager) consumeConfirmationLocked(kind, name string) (replyWaiter, bool) {
+func (m *NodeManager) consumeConfirmationLocked(kind, name string) (replyWaiter, bool) {
 	for i := range m.replyQueue {
 		e := &m.replyQueue[i]
 		if e.kind != kind {
@@ -1174,7 +1077,7 @@ func (m *Manager) consumeConfirmationLocked(kind, name string) (replyWaiter, boo
 // (a single error frame settles the entry), so every name it carried
 // that still awaits that reply becomes Rejected for retryRejected to
 // re-send. Callers must hold the WRITE lock.
-func (m *Manager) markRejectedLocked(w replyWaiter) {
+func (m *NodeManager) markRejectedLocked(w replyWaiter) {
 	switch w.kind {
 	case "subscribe", "psubscribe", "ssubscribe":
 	default:
@@ -1190,7 +1093,7 @@ func (m *Manager) markRejectedLocked(w replyWaiter) {
 
 // consumeErrorReplyLocked settles an error reply against the oldest
 // ledger entry, returning it (ok = false: the ledger was empty).
-func (m *Manager) consumeErrorReplyLocked() (replyWaiter, bool) {
+func (m *NodeManager) consumeErrorReplyLocked() (replyWaiter, bool) {
 	if len(m.replyQueue) == 0 {
 		return replyWaiter{}, false
 	}
@@ -1199,31 +1102,31 @@ func (m *Manager) consumeErrorReplyLocked() (replyWaiter, bool) {
 	return w, true
 }
 
-func (m *Manager) fanoutShardedMessageLocked(shardedMsg *Message) {
+func (m *NodeManager) fanoutShardedMessageLocked(shardedMsg *Message) {
 	m.deliverMessageLocked(m.shardSubscribers[shardedMsg.Channel], m.leavingShards[shardedMsg.Channel],
 		confirmKey{shard: true, name: shardedMsg.Channel}, shardedMsg)
 }
 
-func (m *Manager) fanoutMessageLocked(msg *Message) {
+func (m *NodeManager) fanoutMessageLocked(msg *Message) {
 	m.deliverMessageLocked(m.subscribers[msg.Channel], m.leavingChannels[msg.Channel],
 		confirmKey{name: msg.Channel}, msg)
 }
 
-func (m *Manager) fanoutPatternMessageLocked(msg *Message) {
+func (m *NodeManager) fanoutPatternMessageLocked(msg *Message) {
 	m.deliverMessageLocked(m.patternSubscribers[msg.Pattern], m.leavingPatterns[msg.Pattern],
 		confirmKey{pattern: true, name: msg.Pattern}, msg)
 }
 
 // deliverMessageLocked delivers msg to the name's owners (sub, nil when
 // none) and to the handles still leaving it (see
-// Manager.leavingChannels), each once. An owner that has not yet been
+// NodeManager.leavingChannels), each once. An owner that has not yet been
 // delivered its own subscribe confirmation for the name (key) is still
 // joining and is skipped: it joined a name another handle already holds
 // on the shared connection, and the messages read ahead of its SUBSCRIBE's
-// reply were published before the server processed it — a dedicated
+// reply were published before the server processed it - a dedicated
 // connection would never have delivered them, and never ahead of the
 // confirmation. Deliveries go to the current batch (see flushBatch).
-func (m *Manager) deliverMessageLocked(sub *subscription, leaving map[*handle]int, key confirmKey, msg *Message) {
+func (m *NodeManager) deliverMessageLocked(sub *subscription, leaving map[*handle]int, key confirmKey, msg *Message) {
 	m.batchMsgs++
 	// The parsed frame goes to the first recipient, copies to the rest:
 	// each handle gets its own value.
@@ -1267,11 +1170,11 @@ func cloneMessage(msg *Message) *Message {
 
 // deliverToReleasersLocked reports a refused orphan unsubscribe to the
 // handles that released the names the command carried (captured at
-// write time, see replyWaiter.affected) — a sharded unsubscribe is one
+// write time, see replyWaiter.affected) - a sharded unsubscribe is one
 // command per slot, so a MOVED on one slot never reaches the releasers
 // of a slot that succeeded. A closed handle no longer listens. Callers
 // must hold the WRITE lock.
-func (m *Manager) deliverToReleasersLocked(w replyWaiter, err error) {
+func (m *NodeManager) deliverToReleasersLocked(w replyWaiter, err error) {
 	delivered := make(map[*handle]struct{})
 	for _, name := range w.names {
 		// The refusal settles the confirmations the releasers awaited:
@@ -1289,7 +1192,7 @@ func (m *Manager) deliverToReleasersLocked(w replyWaiter, err error) {
 
 // fanoutErrorLocked routes an unattributable error reply to every
 // handle's events stream.
-func (m *Manager) fanoutErrorLocked(err error) {
+func (m *NodeManager) fanoutErrorLocked(err error) {
 	for h := range m.handles {
 		h.deliverLocked(err)
 	}
@@ -1298,7 +1201,7 @@ func (m *Manager) fanoutErrorLocked(err error) {
 // deliverToOwnersLocked routes the error reply that rejected a
 // (re)subscribe command to the handles subscribed to the names it
 // carried, each once. Callers must hold the WRITE lock.
-func (m *Manager) deliverToOwnersLocked(w replyWaiter, err error) {
+func (m *NodeManager) deliverToOwnersLocked(w replyWaiter, err error) {
 	registry := m.registryForKind(w.kind)
 	if registry == nil {
 		m.fanoutErrorLocked(err)
@@ -1328,12 +1231,12 @@ func (m *Manager) deliverToOwnersLocked(w replyWaiter, err error) {
 // whatever arrives first); none means the server is unresponsive or the
 // socket silently dead, and the connection is dropped and re-dialed
 // with the subscription replay. A maintenance window relaxes the wait
-// the way it relaxes command reads. The checker wakes once per window —
+// the way it relaxes command reads. The checker wakes once per window -
 // never per frame, which under steady traffic would spin taking the
-// manager lock — and treats a fed pingCh as proof of life for the
+// manager lock - and treats a fed pingCh as proof of life for the
 // window that just elapsed. Settings are re-snapshot every cycle;
 // interval <= 0 parks the loop until a config update revives it.
-func (m *Manager) healthCheck() {
+func (m *NodeManager) healthCheck() {
 	timer := time.NewTimer(time.Minute)
 	timer.Stop()
 	defer timer.Stop()
@@ -1381,17 +1284,15 @@ func (m *Manager) healthCheck() {
 			// No conn (possibly released since the tick started) means
 			// nothing to health-check; a probe that never got the lock (a
 			// stalled write held it for the whole window) has no verdict
-			// either — that write reports its own failure.
+			// either - that write reports its own failure.
 			continue
 		}
 		if pingErr != nil {
-			// The failed ping already dropped the conn (see pingLocked);
-			// nil cn = "restore unless someone already did".
 			m.awaitReplace(nil, pingErr)
 			continue
 		}
 
-		// The write went out; now the server owes a reply — unless the
+		// The write went out; now the server owes a reply - unless the
 		// reply requirement is off, which a maintenance window must not
 		// revive (EffectiveReadTimeout relaxes a non-positive timeout too).
 		if pingTimeout <= 0 {
@@ -1419,7 +1320,7 @@ func (m *Manager) healthCheck() {
 // healthPing writes the health-check PING without dialing, returning
 // the connection it went out on so the reply wait can target it
 // (errPubSubNoConn when there is none).
-func (m *Manager) healthPing(ctx context.Context) (*pool.Conn, error) {
+func (m *NodeManager) healthPing(ctx context.Context) (*pool.Conn, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -1430,19 +1331,24 @@ func (m *Manager) healthPing(ctx context.Context) (*pool.Conn, error) {
 	if ctx.Err() != nil {
 		return nil, errPingNotSent
 	}
-	// The probe's own PingTimeout bounds its write: a manager policy.
-	return m.pingLocked(ctx, ctx, nil, nil, false)
+	// What remains of the probe's own PingTimeout bounds its write (a
+	// manager policy; nothing does without a deadline).
+	budget := time.Duration(0)
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = time.Until(deadline)
+	}
+	return m.pingLocked(ctx, budget, nil, nil, false)
 }
 
 // retryRejected re-sends, on a fixed cadence, the subscriptions the
 // server rejected with an error reply (NOPERM, LOADING, a cluster
-// redirect, …) so a rejection that was transient heals without a
+// redirect, ...) so a rejection that was transient heals without a
 // reconnect. It is the only path that re-sends on the same connection:
 // an unconfirmed name is never retried (see subState). The loop is
 // independent of the health checker (which may be disabled) and
 // deliberately consumes no shared wake channels (cfgChanged and
 // wakeListen each keep exactly one consumer).
-func (m *Manager) retryRejected() {
+func (m *NodeManager) retryRejected() {
 	m.mu.RLock()
 	interval := m.cfg.SubscribeRetryInterval
 	m.mu.RUnlock()
@@ -1488,8 +1394,8 @@ func (m *Manager) retryRejected() {
 }
 
 // connectLocked ensures the shared connection exists for a foreground
-// caller (a Subscribe, Ping or ClientSetName): with none, it starts —
-// or joins — a dial and awaits its outcome with m.mu RELEASED, the wait
+// caller (a Subscribe, Ping or ClientSetName): with none, it starts -
+// or joins - a dial and awaits its outcome with m.mu RELEASED, the wait
 // bounded by ctx (abandoning the wait does not abandon the dial, which
 // still installs its connection). replayed reports that the connection
 // was installed during the call, with the replay of every name
@@ -1500,7 +1406,7 @@ func (m *Manager) retryRejected() {
 // was dropped around the wait they must re-validate whatever they
 // inspected before the call (the manager or their handle may have
 // closed meanwhile).
-func (m *Manager) connectLocked(ctx context.Context) (replayed bool, err error) {
+func (m *NodeManager) connectLocked(ctx context.Context) (replayed bool, err error) {
 	if m.conn.Load() != nil {
 		return false, nil
 	}
@@ -1528,8 +1434,8 @@ func (m *Manager) connectLocked(ctx context.Context) (replayed bool, err error) 
 	m.mu.Lock()
 	m.dialWaiters--
 	// Back under the lock the call's state is exact: a wait abandoned as
-	// the dial was installed must report the install — its replay may
-	// already have subscribed this caller's names — and one abandoned
+	// the dial was installed must report the install - its replay may
+	// already have subscribed this caller's names - and one abandoned
 	// before it no longer demands the connection.
 	if settled, callErr := call.settled(); settled {
 		err = callErr
@@ -1545,13 +1451,13 @@ func (m *Manager) connectLocked(ctx context.Context) (replayed bool, err error) 
 	return true, nil
 }
 
-// replaceLocked starts — or joins — the dial that replaces cn, the live
+// replaceLocked starts - or joins - the dial that replaces cn, the live
 // connection (nil: restore a lost one), and returns it to await; nil
 // when there is nothing to dial: cn is stale (a reconnect, or the last
 // unsubscribe's release, got there first) or nothing is subscribed. The
 // live connection keeps serving until the replacement is installed.
 // Callers must hold m.mu.
-func (m *Manager) replaceLocked(cn *pool.Conn, reason error) (*dialCall, error) {
+func (m *NodeManager) replaceLocked(cn *pool.Conn, reason error) (*dialCall, error) {
 	if m.closedLocked() {
 		return nil, pool.ErrClosed
 	}
@@ -1567,7 +1473,7 @@ func (m *Manager) replaceLocked(cn *pool.Conn, reason error) (*dialCall, error) 
 	}
 
 	// resolveAddress sees the connection being replaced: the live one
-	// being retired, or — restoring a lost connection — the one dropped.
+	// being retired, or - restoring a lost connection - the one dropped.
 	prev := cn
 	if prev == nil {
 		prev = m.dropped
@@ -1577,7 +1483,7 @@ func (m *Manager) replaceLocked(cn *pool.Conn, reason error) (*dialCall, error) 
 
 // awaitReplace replaces cn (see replaceLocked) and waits for the
 // outcome: the health checker must not probe again mid-dial.
-func (m *Manager) awaitReplace(cn *pool.Conn, reason error) {
+func (m *NodeManager) awaitReplace(cn *pool.Conn, reason error) {
 	m.mu.Lock()
 	call, _ := m.replaceLocked(cn, reason)
 	m.mu.Unlock()
@@ -1586,17 +1492,17 @@ func (m *Manager) awaitReplace(cn *pool.Conn, reason error) {
 	}
 }
 
-// dialLocked starts — or joins — the dial of a connection replacing
+// dialLocked starts - or joins - the dial of a connection replacing
 // prev (the one being retired or lost; nil when there is none), whose
 // outcome installLocked installs. reason is why the connection is
 // replaced, nil for a foreground connect. Callers must hold m.mu.
-func (m *Manager) dialLocked(prev *pool.Conn, reason error) *dialCall {
+func (m *NodeManager) dialLocked(prev *pool.Conn, reason error) *dialCall {
 	return m.dialer.dialLocked(func() dialPlan {
-		// Every dial but the first — a reconnect, a restoration, or a
-		// retry after a first dial that failed — is redirected:
+		// Every dial but the first - a reconnect, a restoration, or a
+		// retry after a first dial that failed - is redirected:
 		// resolveAddress sees the connection being replaced (which may
 		// have received a maintenance handoff naming the endpoint to
-		// use), nil when none ever came up — an owner that rotates
+		// use), nil when none ever came up - an owner that rotates
 		// endpoints on a dead address needs the call all the same, or
 		// every retry would dial the same dead address.
 		if m.dialed {
@@ -1622,12 +1528,12 @@ func (m *Manager) dialLocked(prev *pool.Conn, reason error) *dialCall {
 }
 
 // resolveAddrLocked lets the owner's resolveAddress redirect the dial
-// about to happen — and every one after it — e.g. to the endpoint a
+// about to happen - and every one after it - e.g. to the endpoint a
 // maintenance handoff named. prev is the connection
 // being replaced: the live one a reconnect retires, or the one lost
 // when a restoration dials; nil when there is none. Callers must hold
 // m.mu.
-func (m *Manager) resolveAddrLocked(prev *pool.Conn) {
+func (m *NodeManager) resolveAddrLocked(prev *pool.Conn) {
 	if next := m.hooks.ResolveAddress(prev, m.cfg.Addr); next != "" {
 		m.cfg.Addr = next
 	}
@@ -1641,7 +1547,7 @@ func (m *Manager) resolveAddrLocked(prev *pool.Conn) {
 // behalf, so no caller's context bounds it; a failed write drops the
 // new connection again. reason is why the connection is replaced (see
 // dialLocked).
-func (m *Manager) installLocked(cn *pool.Conn, err, reason error) error {
+func (m *NodeManager) installLocked(cn *pool.Conn, err, reason error) error {
 	demand := m.dialWaiters > 0
 
 	if err != nil {
@@ -1667,7 +1573,7 @@ func (m *Manager) installLocked(cn *pool.Conn, err, reason error) error {
 	}
 
 	cmds, waiters := m.prepareReplayLocked()
-	if err = m.writeLocked(socketCtx, cn, cmds); err != nil {
+	if err = m.writeLocked(0, cn, cmds); err != nil {
 		_ = m.hooks.CloseConn(cn)
 		m.dialFailedLocked("resubscribe failed", reason, err)
 		return err
@@ -1698,14 +1604,15 @@ func (m *Manager) installLocked(cn *pool.Conn, err, reason error) error {
 			// the handshake's credentials, AUTH follows it.
 			_ = m.reAuthLocked(cn, p.args)
 		default:
-			// RESP2 replaces the connection instead; not from here, the
-			// dialer is still installing this one.
+			// A RESP2 connection is replaced instead. The replacement
+			// cannot start here, because the dialer is still installing
+			// this connection. It starts on a separate goroutine.
 			go m.awaitReplace(cn, errReAuthRESP2)
 		}
 	}
 
 	if reason != nil {
-		internal.Logger.Printf(context.TODO(), "pubsub: reconnected (attempts: %d, due to: %v)", m.reconnectAttempts, reason)
+		internal.Logger.Printf(context.Background(), "pubsub: reconnected (attempts: %d, due to: %v)", m.reconnectAttempts, reason)
 	}
 	// Reset the outage accounting and un-park the idle read and resync
 	// loops (independent non-blocking sends: a coupled or blocking send
@@ -1728,7 +1635,7 @@ func (m *Manager) installLocked(cn *pool.Conn, err, reason error) error {
 // topology refresh, and the failure is logged (paced, see
 // reconnectLog). A foreground connect (nil reason) reports its failure
 // to its caller instead. Callers must hold m.mu.
-func (m *Manager) dialFailedLocked(what string, reason, err error) {
+func (m *NodeManager) dialFailedLocked(what string, reason, err error) {
 	if reason == nil {
 		return
 	}
@@ -1744,7 +1651,7 @@ func (m *Manager) dialFailedLocked(what string, reason, err error) {
 		m.retireRetry = time.AfterFunc(backoff, func() { m.retireIfWanted(cn) })
 	}
 	m.hooks.RequestTopologyRefresh()
-	m.reconnectLog.Printf(context.TODO(),
+	m.reconnectLog.Printf(context.Background(),
 		"pubsub: %s (attempt %d, reconnecting due to: %v): %v",
 		what, m.reconnectAttempts, reason, err)
 }
@@ -1752,7 +1659,7 @@ func (m *Manager) dialFailedLocked(what string, reason, err error) {
 // reconnectBackoffLocked is the pause before the next reconnect attempt,
 // from the attempt count: the exponential schedule the read loop also
 // applies after a failed receive. Callers must hold m.mu.
-func (m *Manager) reconnectBackoffLocked() time.Duration {
+func (m *NodeManager) reconnectBackoffLocked() time.Duration {
 	return internal.RetryBackoff(max(m.reconnectAttempts-1, 0), m.dialer.minBackoff, m.dialer.maxBackoff)
 }
 
@@ -1760,7 +1667,7 @@ func (m *Manager) reconnectBackoffLocked() time.Duration {
 // ledger entries without mutating m.replyQueue or any subscription's
 // state, so a failed replay write can discard the new connection without
 // disturbing a still-live old connection. Callers must hold m.mu.
-func (m *Manager) prepareReplayLocked() ([][]any, []replyWaiter) {
+func (m *NodeManager) prepareReplayLocked() ([][]any, []replyWaiter) {
 	var cmds [][]any
 	var waiters []replyWaiter
 	for _, r := range []struct {
@@ -1774,7 +1681,8 @@ func (m *Manager) prepareReplayLocked() ([][]any, []replyWaiter) {
 		if len(r.registry) == 0 {
 			continue
 		}
-		c, w := m.buildSubscribeCmdsLocked(r.kind, replyWaiter{broadcast: true}, collectAllChannelNames(r.registry))
+		names := namesInOrder(r.registry, func(*subscription) bool { return true })
+		c, w := m.buildSubscribeCmdsLocked(r.kind, replyWaiter{broadcast: true}, names)
 		cmds = append(cmds, c...)
 		waiters = append(waiters, w...)
 	}
@@ -1784,7 +1692,7 @@ func (m *Manager) prepareReplayLocked() ([][]any, []replyWaiter) {
 // commitReplayLocked installs the replay ledger entries and transitions
 // registered subscriptions back to Pending once the replay write has
 // succeeded on the new connection. Callers must hold m.mu.
-func (m *Manager) commitReplayLocked(waiters []replyWaiter) {
+func (m *NodeManager) commitReplayLocked(waiters []replyWaiter) {
 	m.replyQueue = append(m.replyQueue, waiters...)
 	for _, registry := range []map[string]*subscription{
 		m.subscribers,
@@ -1799,16 +1707,16 @@ func (m *Manager) commitReplayLocked(waiters []replyWaiter) {
 	}
 }
 
-// resubscribeRejected re-sends every Rejected subscription — answered
-// with an error reply instead of a confirmation — making it Pending
+// resubscribeRejected re-sends every Rejected subscription - answered
+// with an error reply instead of a confirmation - making it Pending
 // again until the server answers the retry. Each write is bounded by
 // pingTimeout, with a budget of its own started once the lock is held:
 // a dead pipe must not hold the lock for the full WriteTimeout, and a
 // budget spent waiting for the lock would leave a socket deadline
-// already in the past, failing the write before a byte is sent —
+// already in the past, failing the write before a byte is sent -
 // writeLocked would then drop a live connection for every subscriber.
 // With no connection the reconnect replay owns recovery.
-func (m *Manager) resubscribeRejected(pingTimeout time.Duration) {
+func (m *NodeManager) resubscribeRejected(pingTimeout time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -1829,10 +1737,7 @@ func (m *Manager) resubscribeRejected(pingTimeout time.Duration) {
 		// like a replay's.
 		cmds := m.prepareSubscribeLocked(kind, replyWaiter{broadcast: true}, rejected)
 		// The write's budget starts now, lock in hand.
-		writeCtx, cancelWrite := timeoutCtx(pingTimeout)
-		err := m.writeLocked(writeCtx, m.conn.Load(), cmds)
-		cancelWrite()
-		if err != nil {
+		if err := m.writeLocked(pingTimeout, m.conn.Load(), cmds); err != nil {
 			return
 		}
 	}
@@ -1848,9 +1753,9 @@ func timeoutCtx(d time.Duration) (context.Context, context.CancelFunc) {
 }
 
 // prepareSubscribeLocked ledgers the (un)subscribe command(s) carrying
-// names, attributed as the template w says — to w.h, to every owner
+// names, attributed as the template w says - to w.h, to every owner
 // (w.broadcast), or to the handles that released the names (w.affected,
-// for an orphan unsubscribe) — and returns them to be written with
+// for an orphan unsubscribe) - and returns them to be written with
 // writeLocked. The server refuses a subscribe
 // command as a whole when it denies any of its names, so a name whose
 // last outcome was a rejection is written alone: it cannot drag its
@@ -1861,12 +1766,12 @@ func timeoutCtx(d time.Duration) (context.Context, context.CancelFunc) {
 // rejects slot-spanning SSUBSCRIBE with CROSSSLOT, and confirmations
 // must come back in subscription order. A subscribe write owes a
 // confirmation, so its names become Pending (a Rejected one is thus not
-// re-sent twice by retryRejected) — all but those already Subscribed:
+// re-sent twice by retryRejected) - all but those already Subscribed:
 // this connection confirmed them, and a rejection of the batch, caused
-// by another name, must not demote them to Rejected (replayLocked resets
-// them itself for a fresh connection). Callers must hold m.mu through
+// by another name, must not demote them to Rejected (commitReplayLocked
+// resets them itself for a fresh connection). Callers must hold m.mu through
 // the write.
-func (m *Manager) prepareSubscribeLocked(redisCommand string, w replyWaiter, names []string) [][]any {
+func (m *NodeManager) prepareSubscribeLocked(redisCommand string, w replyWaiter, names []string) [][]any {
 	cmds, waiters := m.buildSubscribeCmdsLocked(redisCommand, w, names)
 	if len(cmds) == 0 {
 		return nil
@@ -1885,7 +1790,7 @@ func (m *Manager) prepareSubscribeLocked(redisCommand string, w replyWaiter, nam
 	return cmds
 }
 
-func (m *Manager) buildSubscribeCmdsLocked(redisCommand string, w replyWaiter, names []string) ([][]any, []replyWaiter) {
+func (m *NodeManager) buildSubscribeCmdsLocked(redisCommand string, w replyWaiter, names []string) ([][]any, []replyWaiter) {
 	if len(names) == 0 {
 		return nil, nil
 	}
@@ -1952,17 +1857,6 @@ func slotGroups(redisCommand string, names []string) [][]string {
 	return groups
 }
 
-// socketCtx is the context for writes on the shared connection on a
-// subscriber's behalf: deliberately none of the callers'. The write
-// deadline is derived from the context, and a failed write drops the
-// connection for every subscriber (see writeLocked), so one handle's
-// short deadline expiring mid-write would interrupt delivery for all of
-// them. Only WriteTimeout bounds these writes; a caller's context still
-// governs its wait for the dial it triggers, where the only collateral
-// is delay. The manager's own probes pass their PingTimeout context
-// instead.
-var socketCtx = context.Background()
-
 // fallbackWriteTimeout bounds the writes on the shared connection when
 // WriteTimeout does not: they run under m.mu, so none may go without a
 // deadline.
@@ -1973,12 +1867,10 @@ const fallbackWriteTimeout = 3 * time.Second
 // ledger entries were appended under the same hold, so wire order
 // equals ledger order. The write is always deadline-bound (see
 // fallbackWriteTimeout), and Close fails a stalled one at once (see
-// Manager.conn). A failed write leaves the RESP stream desynced, so the
-// connection is dropped (its waiters failed) for the reconnect replay —
-// unless a Close already took it down. ctx bounds the socket write
-// together with WriteTimeout and must be a manager policy (socketCtx, a
-// probe's PingTimeout), never a caller's. Callers must hold m.mu.
-func (m *Manager) writeLocked(ctx context.Context, cn *pool.Conn, cmds [][]any) error {
+// NodeManager.conn). A failed write leaves the RESP stream desynced, so the
+// connection is dropped (its waiters failed) for the reconnect replay -
+// unless a Close already took it down.
+func (m *NodeManager) writeLocked(budget time.Duration, cn *pool.Conn, cmds [][]any) error {
 	if len(cmds) == 0 {
 		return nil
 	}
@@ -1986,6 +1878,8 @@ func (m *Manager) writeLocked(ctx context.Context, cn *pool.Conn, cmds [][]any) 
 	if writeTimeout <= 0 {
 		writeTimeout = fallbackWriteTimeout
 	}
+	ctx, cancel := timeoutCtx(budget)
+	defer cancel()
 
 	err := cn.WithWriter(ctx, writeTimeout, func(wr *proto.Writer) error {
 		for _, args := range cmds {
@@ -2003,22 +1897,23 @@ func (m *Manager) writeLocked(ctx context.Context, cn *pool.Conn, cmds [][]any) 
 	return err
 }
 
-// handleUnsubscribe removes h — or every handle, when h is nil — from
-// the given names (all of the handle's names when empty). Only names
-// left with no subscriber are unsubscribed server-side (a bare
-// UNSUBSCRIBE would tear down other handles' subscriptions): their
-// releasers get the server's confirmation, after the messages ahead of
-// it. A name other handles keep is released at once; its
-// confirmation follows the messages already read for it (see
-// handleUnsubscribeLocked).
-func (m *Manager) handleUnsubscribe(ctx context.Context, h *handle, redisCommand string, names ...string) error {
+// handleUnsubscribe removes h from the given names. It removes h from
+// all the names of the handle when names is empty. The manager sends an
+// UNSUBSCRIBE to the server only for names that have no subscriber
+// left. An UNSUBSCRIBE for a name that other handles keep would cancel
+// their subscriptions. The server confirms the unsubscribe, and h
+// receives that confirmation after the messages that precede it. A name
+// that other handles keep is released at once. The confirmation of
+// such a name follows the messages that were already read for the name
+// (see handleUnsubscribeLocked).
+func (m *NodeManager) handleUnsubscribe(ctx context.Context, h *handle, redisCommand string, names ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err // see handleSubscribe
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if h != nil && h.closed {
+	if h.closed {
 		return pool.ErrClosed
 	}
 	// A closed manager unsubscribed everything already.
@@ -2034,18 +1929,19 @@ func (m *Manager) handleUnsubscribe(ctx context.Context, h *handle, redisCommand
 // handle.Close can detach all three namespaces and mark the handle
 // closed under one hold of m.mu, so no subscribe can interleave.
 // Callers must hold m.mu.
-func (m *Manager) handleUnsubscribeLocked(h *handle, redisCommand string, names ...string) error {
+func (m *NodeManager) handleUnsubscribeLocked(h *handle, redisCommand string, names ...string) error {
 	registry := m.registryForKind(redisCommand)
 
-	var hs map[*handle]struct{}
-	if h != nil {
-		hs = map[*handle]struct{}{h: {}}
-	} else {
-		hs = collectAllHandlers(registry)
+	owned := h.channels
+	switch redisCommand {
+	case "punsubscribe":
+		owned = h.patterns
+	case "sunsubscribe":
+		owned = h.schannels
 	}
 
 	// Names whose last owner leaves, in first-appearance order so
-	// confirmations come back in unsubscribe order — and, per name, the
+	// confirmations come back in unsubscribe order - and, per name, the
 	// handles that released it, for an error reply to reach (see
 	// replyWaiter.affected).
 	var orphanOrder []string
@@ -2053,70 +1949,55 @@ func (m *Manager) handleUnsubscribeLocked(h *handle, redisCommand string, names 
 	// released lists each name a handle gave up, in unsubscribe order:
 	// whether its confirmation is synthesized now or awaited from the
 	// server is known only once every handle is detached (see below).
-	type release struct {
-		h    *handle
-		name string
-	}
-	var released []release
-	for cur := range hs {
-		owned := cur.channels
-		switch redisCommand {
-		case "punsubscribe":
-			owned = cur.patterns
-		case "sunsubscribe":
-			owned = cur.schannels
-		}
+	var released []string
 
-		// No names given means everything the handle owns.
-		curNames := names
+	// No names given means everything the handle owns.
+	curNames := names
+	if len(curNames) == 0 {
+		curNames = make([]string, 0, len(owned))
+		for name := range owned {
+			curNames = append(curNames, name)
+		}
+		// Nothing owned: a bare unsubscribe still gets its reply, as
+		// the server answers one with no subscriptions ("unsubscribe
+		// nil 0"), so a Receive awaiting it returns.
 		if len(curNames) == 0 {
-			curNames = make([]string, 0, len(owned))
-			for name := range owned {
-				curNames = append(curNames, name)
-			}
-			// Nothing owned: a bare unsubscribe still gets its reply, as
-			// the server answers one with no subscriptions ("unsubscribe
-			// nil 0"), so a Receive awaiting it returns.
-			if len(curNames) == 0 && h != nil {
-				cur.deliverSubscriptionLocked(&Subscription{Kind: redisCommand})
-			}
+			h.deliverSubscriptionLocked(&Subscription{Kind: redisCommand})
 		}
+	}
 
-		for _, name := range curNames {
-			if _, ok := owned[name]; !ok {
-				// Not owned by this handle: nothing to detach or write,
-				// but the server would still have answered — synthesize
-				// the confirmation so a Receive awaiting it does not hang.
-				if h != nil {
-					cur.deliverSubscriptionLocked(&Subscription{
-						Kind:    redisCommand,
-						Channel: name,
-					})
-				}
-				continue
-			}
-			delete(owned, name)
-			affected[name] = append(affected[name], cur)
-			if sub := registry[name]; sub != nil {
-				delete(sub.handles, cur)
-				if len(sub.handles) == 0 {
-					delete(registry, name)
-					orphanOrder = append(orphanOrder, name)
-				}
-			}
-			released = append(released, release{cur, name})
+	for _, name := range curNames {
+		if _, ok := owned[name]; !ok {
+			// Not owned by this handle: nothing to detach or write,
+			// but the server would still have answered - synthesize
+			// the confirmation so a Receive awaiting it does not hang.
+			h.deliverSubscriptionLocked(&Subscription{
+				Kind:    redisCommand,
+				Channel: name,
+			})
+			continue
 		}
+		delete(owned, name)
+		affected[name] = append(affected[name], h)
+		if sub := registry[name]; sub != nil {
+			delete(sub.handles, h)
+			if len(sub.handles) == 0 {
+				delete(registry, name)
+				orphanOrder = append(orphanOrder, name)
+			}
+		}
+		released = append(released, name)
 	}
 
 	// A name whose UNSUBSCRIBE goes to the server (its last owner left)
 	// is confirmed by the server, after every message published before
 	// it: its releasers keep receiving it until then (see
-	// Manager.leavingChannels). A name other handles still own is
+	// NodeManager.leavingChannels). A name other handles still own is
 	// unsubscribed only here; a PING written after the unsubscribes is
 	// its barrier, and its pong delivers the confirmation, after the
 	// messages the read loop already read for the name. Releasers are
-	// registered before the write, so a failed write — which drops the
-	// connection and fails the ledger — settles them too. With no
+	// registered before the write, so a failed write - which drops the
+	// connection and fails the ledger - settles them too. With no
 	// connection the confirmations are synthesized at once. A closing
 	// handle awaits nothing.
 	live := m.conn.Load() != nil
@@ -2126,24 +2007,24 @@ func (m *Manager) handleUnsubscribeLocked(h *handle, redisCommand string, names 
 	}
 	var kept []string
 	keptBy := make(map[string][]*handle)
-	for _, r := range released {
-		if r.h.closing {
+	for _, name := range released {
+		if h.closing {
 			continue
 		}
 		if !live {
-			r.h.deliverSubscriptionLocked(&Subscription{Kind: redisCommand, Channel: r.name})
+			h.deliverSubscriptionLocked(&Subscription{Kind: redisCommand, Channel: name})
 			continue
 		}
 		leaving := m.leavingForKind(redisCommand)
-		if leaving[r.name] == nil {
-			leaving[r.name] = make(map[*handle]int)
+		if leaving[name] == nil {
+			leaving[name] = make(map[*handle]int)
 		}
-		leaving[r.name][r.h]++
-		if !orphaned[r.name] {
-			if keptBy[r.name] == nil {
-				kept = append(kept, r.name)
+		leaving[name][h]++
+		if !orphaned[name] {
+			if keptBy[name] == nil {
+				kept = append(kept, name)
 			}
-			keptBy[r.name] = append(keptBy[r.name], r.h)
+			keptBy[name] = append(keptBy[name], h)
 		}
 	}
 
@@ -2155,7 +2036,7 @@ func (m *Manager) handleUnsubscribeLocked(h *handle, redisCommand string, names 
 			})
 			cmds = append(cmds, []any{"ping"})
 		}
-		if err := m.writeLocked(socketCtx, m.conn.Load(), cmds); err != nil {
+		if err := m.writeLocked(0, m.conn.Load(), cmds); err != nil {
 			// The failed write dropped the connection; the reconnect
 			// replays exactly what is still registered.
 			return err
@@ -2172,11 +2053,11 @@ func (m *Manager) handleUnsubscribeLocked(h *handle, redisCommand string, names 
 	return nil
 }
 
-// failReplyWaitersLocked settles every outstanding ledger entry when
-// the connection is dropped or released: the replies can no longer
-// arrive, so pong waiters get an error event instead of waiting
-// forever. Callers must hold m.mu.
-func (m *Manager) failReplyWaitersLocked(err error) {
+// failReplyWaitersLocked settles every outstanding replyQueue entry
+// when the connection is dropped or released. The replies can no longer
+// arrive, so each handle that awaits a pong gets an error event instead
+// of waiting forever. Callers must hold m.mu.
+func (m *NodeManager) failReplyWaitersLocked(err error) {
 	for i := range m.replyQueue {
 		if m.replyQueue[i].kind == replyKindPong && m.replyQueue[i].h != nil {
 			m.replyQueue[i].h.deliverLocked(err)
@@ -2190,7 +2071,7 @@ func (m *Manager) failReplyWaitersLocked(err error) {
 // the conn is gone its outstanding replies can never arrive, and a
 // silent drop would strand pong waiters until a later connect wipes the
 // ledger. Callers must hold m.mu.
-func (m *Manager) dropConnLocked(err error) {
+func (m *NodeManager) dropConnLocked(err error) {
 	m.failReplyWaitersLocked(err)
 	if m.closing.Load() {
 		// Close already closed the live connection, before taking the
@@ -2207,7 +2088,7 @@ func (m *Manager) dropConnLocked(err error) {
 
 // receive reads and parses one frame, returning it together with the
 // connection it was read from.
-func (m *Manager) receive(ctx context.Context) (any, *pool.Conn, error) {
+func (m *NodeManager) receive(ctx context.Context) (any, *pool.Conn, error) {
 	// Snapshot the connection: reconnect may replace m.conn while this
 	// goroutine is blocked reading.
 	m.mu.RLock()
@@ -2272,9 +2153,9 @@ func (m *Manager) receive(ctx context.Context) (any, *pool.Conn, error) {
 	if err != nil {
 		// Error handling below delivers too: the batch goes first.
 		m.flushBatch()
-		// allowTimeout is false: the read has no deadline, so a timeout
-		// means the conn is broken.
-		if m.hooks.IsBadConn(err, false) {
+		// The read has no deadline, so a timeout means the conn is
+		// broken.
+		if m.hooks.IsBadConn(err) {
 			// Drop it, unless it was already replaced (a retired
 			// connection fails its pending read when closed); the next
 			// receive restores it.
@@ -2338,10 +2219,10 @@ func (m *Manager) receive(ctx context.Context) (any, *pool.Conn, error) {
 	// A background operation may have made the connection unusable, or
 	// the owner's shouldReplaceConn may want it retired (in the client:
 	// a maintenance handoff dispatched by processPush during this very
-	// read marked it): reconnect — resolveAddress picks the address — and
+	// read marked it): reconnect - resolveAddress picks the address - and
 	// replay there. The dial runs in the background, so this loop keeps
-	// reading — and delivering — from cn until the replacement is
-	// installed. The frame just read is delivered too — the routing in
+	// reading - and delivering - from cn until the replacement is
+	// installed. The frame just read is delivered too - the routing in
 	// listen drops stateful frames whose source is no longer the live
 	// connection, so messages pass through and confirmations or pongs
 	// can't settle the replacement's replayed ledger.
@@ -2375,22 +2256,22 @@ func (m *Manager) receive(ctx context.Context) (any, *pool.Conn, error) {
 
 // retireIfWanted starts the replacement of the connection a frame was
 // just read from when it must be retired: the pool marked it unusable,
-// or the owner's shouldReplaceConn wants it gone. Both are asked without
-// the manager lock (see Manager.shouldReplaceConn), which is taken only
-// once retirement is wanted: the common case — a frame on a connection
-// that stays — costs no lock. A connection already replaced needs
+// or the owner's ShouldReplaceConn hook wants it gone. Both are asked
+// without the manager lock (see Hooks.ShouldReplaceConn), which is taken
+// only once retirement is wanted: the common case - a frame on a
+// connection that stays - costs no lock. A connection already replaced needs
 // nothing, and one whose replacement is in flight is left to it. A
 // replacement whose dial keeps failing (a redirect to an endpoint not
 // accepting connections yet) is retried on the reconnect backoff, not on
 // every frame: the frames keep flowing from the connection being retired
 // meanwhile, and with none arriving retireRetry re-runs it when the
 // backoff ends.
-func (m *Manager) retireIfWanted(cn *pool.Conn) {
+func (m *NodeManager) retireIfWanted(cn *pool.Conn) {
 	if m.conn.Load() != cn {
 		return
 	}
 	if cn.IsUsable() && !m.hooks.ShouldReplaceConn(cn) {
-		return // common case: no lock
+		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -2401,7 +2282,7 @@ func (m *Manager) retireIfWanted(cn *pool.Conn) {
 
 	// Left with only UNSUBSCRIBEs in flight, the connection is needed
 	// just until their confirmations, and the messages ahead of them,
-	// arrive (see Manager.leavingChannels): replaceLocked would drop it
+	// arrive (see NodeManager.leavingChannels): replaceLocked would drop it
 	// as idle, synthesizing them and losing those messages. The last
 	// confirmation releases it (see releaseIfIdleLocked); a subscribe
 	// meanwhile makes the next frame retire it again, and a dead one is
@@ -2416,14 +2297,14 @@ func (m *Manager) retireIfWanted(cn *pool.Conn) {
 	_, _ = m.replaceLocked(cn, errConnUnusable)
 }
 
-// RecheckConn asks shouldReplaceConn about the live connection now, for
-// an owner whose answer changed without a frame arriving (in the
-// failover client: a master switch). shouldReplaceConn is otherwise only
-// consulted after a frame read, which on an idle connection — or with
-// the health check disabled — may never come. It does not block: the
+// RecheckConn asks the Hooks.ShouldReplaceConn hook about the live connection
+// now, for an owner whose answer changed without a frame arriving (in
+// the failover client: a master switch). The hook is otherwise only
+// consulted after a frame read, which on an idle connection - or with
+// the health check disabled - may never come. It does not block: the
 // check runs on its own goroutine, so the owner may call it while
 // holding its own locks.
-func (m *Manager) RecheckConn() {
+func (m *NodeManager) RecheckConn() {
 	cn := m.conn.Load()
 	if cn == nil {
 		return // nothing live: the next dial resolves the target afresh
@@ -2435,7 +2316,7 @@ func (m *Manager) RecheckConn() {
 // error reply, already fanned out), returning it with its source
 // connection. Every frame feeds the health check. Only the listen
 // goroutine may call it.
-func (m *Manager) receiveNext(ctx context.Context) (any, *pool.Conn, error) {
+func (m *NodeManager) receiveNext(ctx context.Context) (any, *pool.Conn, error) {
 	reply, cn, err := m.receive(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -2450,7 +2331,7 @@ func (m *Manager) receiveNext(ctx context.Context) (any, *pool.Conn, error) {
 
 // consumerSettings snapshots the settings a consumer-view pump is built
 // with; a later config update never affects an already-started pump.
-func (m *Manager) consumerSettings() (chanSize int, sendTimeout time.Duration) {
+func (m *NodeManager) consumerSettings() (chanSize int, sendTimeout time.Duration) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.cfg.ChanSize, m.cfg.SendTimeout
@@ -2459,7 +2340,7 @@ func (m *Manager) consumerSettings() (chanSize int, sendTimeout time.Duration) {
 // The update* methods back the PubSubConfiger surface: manager-wide
 // config mutations, applied from the next snapshot on.
 
-func (m *Manager) updatePingTimeout(newTimeout time.Duration) {
+func (m *NodeManager) updatePingTimeout(newTimeout time.Duration) {
 	m.mu.Lock()
 	m.cfg.PingTimeout = newTimeout
 	m.mu.Unlock()
@@ -2472,7 +2353,7 @@ func (m *Manager) updatePingTimeout(newTimeout time.Duration) {
 	}
 }
 
-func (m *Manager) updateHealthCheckInterval(newInterval time.Duration) {
+func (m *NodeManager) updateHealthCheckInterval(newInterval time.Duration) {
 	m.mu.Lock()
 	m.cfg.HealthCheckInterval = newInterval
 	m.mu.Unlock()
@@ -2483,7 +2364,7 @@ func (m *Manager) updateHealthCheckInterval(newInterval time.Duration) {
 	}
 }
 
-func (m *Manager) updateReconnectTimeout(newTimeout time.Duration) {
+func (m *NodeManager) updateReconnectTimeout(newTimeout time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cfg.ReconnectTimeout = newTimeout
@@ -2492,7 +2373,7 @@ func (m *Manager) updateReconnectTimeout(newTimeout time.Duration) {
 // isMovedError reports a MOVED reply: the topology view that routed
 // the rejected command is stale. ASK deliberately is not one: it is a
 // one-shot redirect for the duration of a slot migration, during which
-// CLUSTER SLOTS still names the migrating source — a reload would
+// CLUSTER SLOTS still names the migrating source - a reload would
 // change nothing, and a connection pinned to one node cannot follow a
 // one-shot redirect to another. An ASK-rejected name is treated like
 // any other refusal: it stays Rejected and retryRejected re-sends it
@@ -2515,7 +2396,7 @@ type patternMessage struct{ *Message }
 // entry starts Pending (its write isn't confirmed yet) and takes the
 // next registration sequence; an existing one keeps its state and
 // place. Callers must hold m.mu.
-func (m *Manager) registerHandleLocked(registry map[string]*subscription, name string, h *handle) {
+func (m *NodeManager) registerHandleLocked(registry map[string]*subscription, name string, h *handle) {
 	sub := registry[name]
 	if sub == nil {
 		m.regSeq++
@@ -2529,24 +2410,8 @@ func (m *Manager) registerHandleLocked(registry map[string]*subscription, name s
 	sub.handles[h] = struct{}{}
 }
 
-func collectAllHandlers(registry map[string]*subscription) map[*handle]struct{} {
-	all := make(map[*handle]struct{})
-	for _, sub := range registry {
-		for h := range sub.handles {
-			all[h] = struct{}{}
-		}
-	}
-	return all
-}
-
-// collectAllChannelNames returns the registry's names in registration
-// order (see subscription.seq).
-func collectAllChannelNames(registry map[string]*subscription) []string {
-	return namesInOrder(registry, func(*subscription) bool { return true })
-}
-
 // namesInOrder returns the names whose entry passes keep, in
-// registration order (see subscription.seq).
+// registration order.
 func namesInOrder(registry map[string]*subscription, keep func(*subscription) bool) []string {
 	names := make([]string, 0, len(registry))
 	for name, sub := range registry {

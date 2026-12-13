@@ -65,10 +65,10 @@ var (
 // (a private copy: the manager keeps it). With a custom Dialer (e.g. the
 // failover client's master-resolving dialer) every reconnect
 // re-resolves the target through it.
-func newPubSubManager(h pubSubClienter, opt *Options) *pubsub.Manager {
+func newPubSubManager(h pubSubClienter, opt *Options) *pubsub.NodeManager {
 	cfg := pubSubConfigFromOptions(opt)
 	cfg.Recorder = h.recorder()
-	return pubsub.NewManager(cfg, pubSubClientHooks{
+	return pubsub.NewNodeManager(cfg, pubSubClientHooks{
 		pubSubClienter: h,
 		addr:           opt.Addr,
 	})
@@ -98,8 +98,8 @@ func (h pubSubClientHooks) ProcessPush(ctx context.Context, cn *pool.Conn, rd *p
 	return h.pubsubProcessPush(ctx, cn, rd)
 }
 
-func (h pubSubClientHooks) IsBadConn(err error, allowTimeout bool) bool {
-	return isBadConn(err, allowTimeout, h.addr)
+func (h pubSubClientHooks) IsBadConn(err error) bool {
+	return isBadConn(err, false, h.addr)
 }
 
 // RequestTopologyRefresh is a no-op: a standalone client has no
@@ -193,7 +193,7 @@ type PubSub struct {
 // given manager. The handle's delivery stream exists from creation, so
 // nothing — including the first subscribe confirmation — can be missed
 // or dropped before the consumer attaches.
-func newPubSub(manager pubsub.PubSubManagerer) *PubSub {
+func newPubSub(manager pubsub.Manager) *PubSub {
 	return &PubSub{handle: manager.NewHandle()}
 }
 
@@ -219,8 +219,7 @@ func (c *PubSub) Subscribe(ctx context.Context, channels ...string) error {
 	if len(channels) == 0 {
 		return nil
 	}
-	_, err := c.handle.Subscribe(ctx, channels...)
-	return err
+	return c.handle.Subscribe(ctx, channels...)
 }
 
 // PSubscribe the client to the given patterns. It is a no-op if there
@@ -229,8 +228,7 @@ func (c *PubSub) PSubscribe(ctx context.Context, patterns ...string) error {
 	if len(patterns) == 0 {
 		return nil
 	}
-	_, err := c.handle.PSubscribe(ctx, patterns...)
-	return err
+	return c.handle.PSubscribe(ctx, patterns...)
 }
 
 // SSubscribe subscribes the client to the specified shard channels. It
@@ -239,8 +237,7 @@ func (c *PubSub) SSubscribe(ctx context.Context, channels ...string) error {
 	if len(channels) == 0 {
 		return nil
 	}
-	_, err := c.handle.SSubscribe(ctx, channels...)
-	return err
+	return c.handle.SSubscribe(ctx, channels...)
 }
 
 // Unsubscribe the client from the given channels, or from all of them
@@ -312,8 +309,8 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 		if !ok {
 			return nil, pool.ErrClosed
 		}
-		// An error reply on the shared connection (e.g. NOPERM) is
-		// delivered to every subscriber and surfaces through Receive.
+		// An error reply on the shared connection, such as a NOPERM that
+		// rejects a subscribe command, surfaces through Receive.
 		if err, ok := ev.(error); ok {
 			return nil, err
 		}

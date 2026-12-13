@@ -7,7 +7,7 @@ import (
 	"github.com/redis/go-redis/v9/internal/proto"
 )
 
-// Hooks are the owner's touchpoints a Manager is built from: the
+// Hooks are the owner's touchpoints a NodeManager is built from: the
 // manager owns its one connection and reaches the client only through
 // these, so it stays unaware of pools, dial hooks, push processors and
 // maintenance handoffs alike. Every method must be safe for concurrent
@@ -21,12 +21,12 @@ type Hooks interface {
 	// CloseConn tears a connection NewConn produced down.
 	CloseConn(cn *pool.Conn) error
 	// ProcessPush drains the push notifications buffered on cn before
-	// the manager reads its next frame (see Manager.listen).
+	// the manager reads its next frame (see NodeManager.listen).
 	ProcessPush(ctx context.Context, cn *pool.Conn, rd *proto.Reader) error
 	// IsBadConn classifies an error seen on the connection: true means
 	// broken-and-replace, false means an error reply on a healthy
 	// connection.
-	IsBadConn(err error, allowTimeout bool) bool
+	IsBadConn(err error) bool
 	// RequestTopologyRefresh (optional, must not block) asks the owner
 	// for a topology refresh after a MOVED reply, a server-initiated
 	// unsubscribe or a failed reconnect; the cluster client wires it to
@@ -73,7 +73,7 @@ type ClusterHooks interface {
 	ProcessPush(ctx context.Context, addr string, cn *pool.Conn, rd *proto.Reader) error
 	// IsBadConn classifies an error of a connection to addr (see
 	// Hooks.IsBadConn).
-	IsBadConn(err error, allowTimeout bool, addr string) bool
+	IsBadConn(err error, addr string) bool
 	// ResolveOwners groups shard channels by the addr of the node that
 	// owns their slot. current maps channels to the addr their
 	// subscription lives on now (nil for fresh subscriptions): the

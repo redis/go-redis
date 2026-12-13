@@ -2,15 +2,23 @@ package pubsub
 
 import "fmt"
 
-// Subscription received after a successful subscription to channel.
+// Subscription is the reply of the server to a subscribe command or to
+// an unsubscribe command. The reply confirms the subscription to a
+// name, or the unsubscription from a name.
 type Subscription struct {
-	// Can be "subscribe", "unsubscribe", "psubscribe" or "punsubscribe".
+	// Kind is the command that the reply confirms: "subscribe",
+	// "unsubscribe", "psubscribe", "punsubscribe", "ssubscribe" or
+	// "sunsubscribe".
 	Kind string
-	// Channel name we have subscribed to.
+	// Channel is the name of the channel, the pattern or the shard
+	// channel that the reply is about.
 	Channel string
-	// Number of channels we are currently subscribed to: on a shared
-	// connection, the receiving handle's own names across all
-	// namespaces, not the server's connection-wide count.
+	// Count is the number of names that the receiving handle is
+	// subscribed to. For a reply about a channel or a pattern, the count
+	// covers the channels and the patterns of the handle. For a reply
+	// about a shard channel, the count covers only the shard channels of
+	// the handle. The count differs from the count of the server, which
+	// covers every handle on the shared connection.
 	Count int
 }
 
@@ -18,7 +26,8 @@ func (m *Subscription) String() string {
 	return fmt.Sprintf("%s: %s", m.Kind, m.Channel)
 }
 
-// Message received as result of a PUBLISH command issued by another client.
+// Message is a message that another client published with the PUBLISH
+// command or with the SPUBLISH command.
 type Message struct {
 	Channel      string
 	Pattern      string
@@ -30,7 +39,9 @@ func (m *Message) String() string {
 	return fmt.Sprintf("Message<%s: %s>", m.Channel, m.Payload)
 }
 
-// Pong received as result of a PING command issued by another client.
+// Pong is the reply of the server to a PING command or to a
+// CLIENT SETNAME command on the shared connection. The manager delivers
+// the reply to the handle that wrote the command.
 type Pong struct {
 	Payload string
 }
@@ -42,8 +53,9 @@ func (p *Pong) String() string {
 	return "Pong"
 }
 
-// pubSubString returns reply[i] as a string, reporting false when the
-// element is missing or not a string.
+// pubSubString returns the element at reply[i] as a string. The second
+// result is false when reply has no element i or when that element is
+// not a string.
 func pubSubString(reply []any, i int) (string, bool) {
 	if i >= len(reply) {
 		return "", false
@@ -56,9 +68,10 @@ func pubSubString(reply []any, i int) (string, bool) {
 // channel, payload]) into a *Subscription, *Message, *shardMessage,
 // *patternMessage or *Pong. The wrapper types carry the frame kind:
 // routing must not infer it from Message fields (an empty Pattern is a
-// valid pattern, not a discriminator). Malformed frames are reported as errUnsupportedMessage /
-// errUnsupportedPayload, never panics: the caller is the manager's
-// listen goroutine, where a panic would crash the process.
+// valid pattern, not a discriminator). Malformed frames are reported as
+// errUnsupportedMessage or errUnsupportedPayload, never panics: the
+// caller is the manager's listen goroutine, where a panic would crash
+// the process.
 func parsePubSubMessage(reply any) (any, error) {
 	switch reply := reply.(type) {
 	case string:
@@ -79,7 +92,9 @@ func parsePubSubMessage(reply any) (any, error) {
 			if !ok {
 				return nil, fmt.Errorf("%w: %q with non-integer count %T", errUnsupportedMessage, kind, reply[2])
 			}
-			// The channel can be nil in case of "unsubscribe".
+			// The channel element can be nil in the reply to an
+			// unsubscribe command. pubSubString then returns an empty
+			// string, and the code ignores the second result.
 			channel, _ := pubSubString(reply, 1)
 			return &Subscription{
 				Kind:    kind,

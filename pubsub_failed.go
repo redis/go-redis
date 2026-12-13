@@ -61,17 +61,9 @@ func (f *failedPubSuber) ChannelWithSubscriptions(...pubsub.ChannelOption) <-cha
 	return ch
 }
 
-func (f *failedPubSuber) Subscribe(context.Context, ...string) (pubsub.PubSuber, error) {
-	return f, f.opErr()
-}
-
-func (f *failedPubSuber) PSubscribe(context.Context, ...string) (pubsub.PubSuber, error) {
-	return f, f.opErr()
-}
-
-func (f *failedPubSuber) SSubscribe(context.Context, ...string) (pubsub.PubSuber, error) {
-	return f, f.opErr()
-}
+func (f *failedPubSuber) Subscribe(context.Context, ...string) error  { return f.opErr() }
+func (f *failedPubSuber) PSubscribe(context.Context, ...string) error { return f.opErr() }
+func (f *failedPubSuber) SSubscribe(context.Context, ...string) error { return f.opErr() }
 
 func (f *failedPubSuber) Unsubscribe(context.Context, ...string) error  { return f.opErr() }
 func (f *failedPubSuber) PUnsubscribe(context.Context, ...string) error { return f.opErr() }

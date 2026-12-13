@@ -376,7 +376,7 @@ func testConfig(addr string) Config {
 // enough for tests: a RESP error reply — proto.RedisError or one of the
 // typed errors carrying the RedisError() marker — leaves the connection
 // healthy, anything else (EOF, closed pipe) means broken.
-func testIsBadConn(err error, _ bool) bool {
+func testIsBadConn(err error) bool {
 	var redisErr interface {
 		error
 		RedisError()
@@ -386,13 +386,12 @@ func testIsBadConn(err error, _ bool) bool {
 
 // funcHooks is a Hooks assembled from functions, for tests. A nil
 // function takes the test default: closeConn closes the connection,
-// processPush consumes nothing, isBadConn is testIsBadConn, and the
-// optional hooks answer their no-op (nothing, false, "").
+// processPush consumes nothing, and the optional hooks answer their
+// no-op (nothing, false, "").
 type funcHooks struct {
 	newConn                func(ctx context.Context, addr string) (*pool.Conn, error)
 	closeConn              func(cn *pool.Conn) error
 	processPush            func(ctx context.Context, cn *pool.Conn, rd *proto.Reader) error
-	isBadConn              func(err error, allowTimeout bool) bool
 	requestTopologyRefresh func()
 	shouldReplaceConn      func(cn *pool.Conn) bool
 	resolveAddress         func(prev *pool.Conn, current string) string
@@ -418,11 +417,8 @@ func (h funcHooks) ProcessPush(ctx context.Context, cn *pool.Conn, rd *proto.Rea
 	return h.processPush(ctx, cn, rd)
 }
 
-func (h funcHooks) IsBadConn(err error, allowTimeout bool) bool {
-	if h.isBadConn == nil {
-		return testIsBadConn(err, allowTimeout)
-	}
-	return h.isBadConn(err, allowTimeout)
+func (h funcHooks) IsBadConn(err error) bool {
+	return testIsBadConn(err)
 }
 
 func (h funcHooks) RequestTopologyRefresh() {
@@ -452,18 +448,18 @@ func testHooks(srv *fakeServer) funcHooks {
 	}
 }
 
-func newTestManager(t *testing.T, srv *fakeServer, cfg Config) *Manager {
+func newTestManager(t *testing.T, srv *fakeServer, cfg Config) *NodeManager {
 	t.Helper()
 	return newTestManagerReload(t, srv, cfg, nil)
 }
 
 // newTestManagerReload is newTestManager with an observable
 // onReconnectFailure hook.
-func newTestManagerReload(t *testing.T, srv *fakeServer, cfg Config, onReconnectFailure func()) *Manager {
+func newTestManagerReload(t *testing.T, srv *fakeServer, cfg Config, onReconnectFailure func()) *NodeManager {
 	t.Helper()
 	hooks := testHooks(srv)
 	hooks.requestTopologyRefresh = onReconnectFailure
-	m := NewManager(cfg, hooks)
+	m := NewNodeManager(cfg, hooks)
 	t.Cleanup(func() { _ = m.Close() })
 	return m
 }

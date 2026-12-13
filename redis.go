@@ -457,7 +457,7 @@ type baseClient struct {
 	// shared, unpooled connection (see newPubSubManager). Set by
 	// NewClient, NewFailoverClient and NewSentinelClient; nil on the
 	// internal Conn/Tx wrappers, which never subscribe.
-	pubSubManager pubsub.PubSubManagerer
+	pubSubManager pubsub.Manager
 	// pubSubPool dials and tracks the pub/sub connections (see
 	// newPubSubConn); the manager owns their lifetime.
 	pubSubPool *pool.PubSubPool

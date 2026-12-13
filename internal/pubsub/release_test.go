@@ -69,10 +69,11 @@ func TestSharedNameUnsubscribeSettlesOnDrop(t *testing.T) {
 
 // subscribeShared subscribes two handles to name, one after the other,
 // each confirmed.
-func subscribeShared(t *testing.T, m *Manager, srv *fakeServer, name string) (first, second PubSuber, fsc *fakeServerConn) {
+func subscribeShared(t *testing.T, m *NodeManager, srv *fakeServer, name string) (first, second PubSuber, fsc *fakeServerConn) {
 	t.Helper()
 	ctx := context.Background()
-	first, err := m.Subscribe(ctx, name)
+	first = m.NewHandle()
+	err := first.Subscribe(ctx, name)
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -81,7 +82,8 @@ func subscribeShared(t *testing.T, m *Manager, srv *fakeServer, name string) (fi
 	fsc.sendConfirm(t, "subscribe", name, 1)
 	recvEvent(t, first.Events())
 
-	second, err = m.Subscribe(ctx, name)
+	second = m.NewHandle()
+	err = second.Subscribe(ctx, name)
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}

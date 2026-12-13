@@ -17,7 +17,7 @@ import (
 // ever waits for it. Dials are single-flight: a caller finding one in
 // flight joins it rather than starting another.
 //
-// The dialer is driven under the owner's lock (lock, Manager.mu): the
+// The dialer is driven under the owner's lock (lock, NodeManager.mu): the
 // owner starts or joins a dial with it held (dialLocked), and the dialer
 // takes it to pick a retry's target and to hand the outcome back
 // (dialPlan's callbacks). The in-flight call is cleared under the same
@@ -197,10 +197,8 @@ func (d *dialer) attempt(values context.Context, addr string, timeout time.Durat
 
 // sleep pauses for d, reporting false if the dialer closed meanwhile.
 func (d *dialer) sleep(pause time.Duration) bool {
-	t := time.NewTimer(pause)
-	defer t.Stop()
 	select {
-	case <-t.C:
+	case <-time.After(pause):
 		return true
 	case <-d.ctx.Done():
 		return false

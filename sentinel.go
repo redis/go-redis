@@ -895,7 +895,7 @@ type failoverPubSubHooks struct {
 	connGen sync.Map
 
 	// recheck asks the manager to re-evaluate pubsubShouldReplaceConn
-	// now (pubsub.Manager.RecheckConn; non-blocking). Set once at
+	// now (pubsub.NodeManager.RecheckConn; non-blocking). Set once at
 	// construction, before onFailover is installed; nil in tests that
 	// drive the hooks without a manager.
 	recheck func()

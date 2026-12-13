@@ -17,7 +17,8 @@ func TestUnsubscribeAfterCloseReturnsErrClosed(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "u")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "u")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -60,7 +61,7 @@ func TestClientSetNameRESP2Subscribed(t *testing.T) {
 	fsc := srv.waitDial(t)
 	fsc.expectCmd(t, "client", "setname", "n1")
 
-	if _, err := m.Subscribe(ctx, "s"); err != nil {
+	if err := m.NewHandle().Subscribe(ctx, "s"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	fsc.expectCmd(t, "subscribe", "s")

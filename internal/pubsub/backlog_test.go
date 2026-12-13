@@ -25,7 +25,8 @@ func TestConfirmationsSurviveFullBuffer(t *testing.T) {
 	for i := range names {
 		names[i] = fmt.Sprintf("c%d", i)
 	}
-	h, err := m.Subscribe(ctx, names...)
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, names...)
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -34,7 +35,8 @@ func TestConfirmationsSurviveFullBuffer(t *testing.T) {
 
 	// The fan-out is FIFO: the fence message proves every confirmation
 	// was fanned out before anything is read.
-	fence, err := m.Subscribe(ctx, "fence")
+	fence := m.NewHandle()
+	err = fence.Subscribe(ctx, "fence")
 	if err != nil {
 		t.Fatalf("Subscribe fence: %v", err)
 	}
@@ -64,7 +66,8 @@ func TestBacklogCloseRace(t *testing.T) {
 
 		var hs []PubSuber
 		for range 4 {
-			h, err := m.Subscribe(ctx, "flood")
+			h := m.NewHandle()
+			err := h.Subscribe(ctx, "flood")
 			if err != nil {
 				t.Fatalf("Subscribe: %v", err)
 			}

@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/redis/go-redis/v9/internal/hashtag"
 	"github.com/redis/go-redis/v9/internal/pool"
 )
 
@@ -59,14 +58,16 @@ func TestRejectedNameDoesNotPoisonBatch(t *testing.T) {
 	cfg.SubscribeRetryInterval = 30 * time.Millisecond
 	m := newTestManager(t, srv, cfg)
 
-	h, err := m.Subscribe(ctx, "good", "bad")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "good", "bad")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	fsc := srv.waitDial(t)
 	fsc.expectCmd(t, "subscribe", "good", "bad")
 
-	bystander, err := m.Subscribe(ctx, "other")
+	bystander := m.NewHandle()
+	err = bystander.Subscribe(ctx, "other")
 	if err != nil {
 		t.Fatalf("Subscribe other: %v", err)
 	}
@@ -138,7 +139,8 @@ func TestRejectedBatchSparesEstablishedName(t *testing.T) {
 	cfg.SubscribeRetryInterval = 30 * time.Millisecond
 	m := newTestManager(t, srv, cfg)
 
-	owner, err := m.Subscribe(ctx, "est")
+	owner := m.NewHandle()
+	err := owner.Subscribe(ctx, "est")
 	if err != nil {
 		t.Fatalf("Subscribe est: %v", err)
 	}
@@ -147,7 +149,8 @@ func TestRejectedBatchSparesEstablishedName(t *testing.T) {
 	fsc.sendConfirm(t, "subscribe", "est", 1)
 	waitForConfirmation(t, owner.Events(), "subscribe", "est")
 
-	h, err := m.Subscribe(ctx, "est", "bad")
+	h := m.NewHandle()
+	err = h.Subscribe(ctx, "est", "bad")
 	if err != nil {
 		t.Fatalf("Subscribe est, bad: %v", err)
 	}
@@ -182,7 +185,8 @@ func TestReplayWritesKnownRejectedNamesAlone(t *testing.T) {
 	cfg.SubscribeRetryInterval = time.Hour // no retry interferes
 	m := newTestManager(t, srv, cfg)
 
-	h, err := m.Subscribe(ctx, "good")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "good")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -191,7 +195,7 @@ func TestReplayWritesKnownRejectedNamesAlone(t *testing.T) {
 	fsc1.sendConfirm(t, "subscribe", "good", 1)
 	waitForConfirmation(t, h.Events(), "subscribe", "good")
 
-	if _, err := h.Subscribe(ctx, "bad"); err != nil {
+	if err := h.Subscribe(ctx, "bad"); err != nil {
 		t.Fatalf("Subscribe bad: %v", err)
 	}
 	fsc1.expectCmd(t, "subscribe", "bad")
@@ -230,7 +234,8 @@ func TestUnsubscribeErrorReachesIssuer(t *testing.T) {
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
 	// keep holds the shared connection open once ch is gone.
-	a, err := m.Subscribe(ctx, "ch", "keep")
+	a := m.NewHandle()
+	err := a.Subscribe(ctx, "ch", "keep")
 	if err != nil {
 		t.Fatalf("Subscribe a: %v", err)
 	}
@@ -246,7 +251,8 @@ func TestUnsubscribeErrorReachesIssuer(t *testing.T) {
 		t.Fatalf("Unsubscribe: %v", err)
 	}
 	fsc.expectCmd(t, "unsubscribe", "ch")
-	b, err := m.Subscribe(ctx, "ch")
+	b := m.NewHandle()
+	err = b.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe b: %v", err)
 	}
@@ -272,130 +278,6 @@ func TestUnsubscribeErrorReachesIssuer(t *testing.T) {
 	}
 }
 
-// TestManagerUnsubscribeErrorReachesEveryReleaser pins the same for a
-// manager-level Unsubscribe spanning handles: every handle that
-// released the name gets the rejection.
-func TestManagerUnsubscribeErrorReachesEveryReleaser(t *testing.T) {
-	ctx := context.Background()
-	srv := newFakeServer()
-	m := newTestManager(t, srv, testConfig("node:6379"))
-
-	h1, err := m.Subscribe(ctx, "x")
-	if err != nil {
-		t.Fatalf("Subscribe h1: %v", err)
-	}
-	fsc := srv.waitDial(t)
-	fsc.expectCmd(t, "subscribe", "x")
-	fsc.sendConfirm(t, "subscribe", "x", 1)
-	waitForConfirmation(t, h1.Events(), "subscribe", "x")
-
-	h2, err := m.Subscribe(ctx, "x", "keep")
-	if err != nil {
-		t.Fatalf("Subscribe h2: %v", err)
-	}
-	fsc.expectCmd(t, "subscribe", "x", "keep")
-	fsc.sendConfirm(t, "subscribe", "x", 1)
-	fsc.sendConfirm(t, "subscribe", "keep", 2)
-	waitForConfirmation(t, h2.Events(), "subscribe", "keep")
-
-	if err := m.Unsubscribe(ctx, "x"); err != nil {
-		t.Fatalf("Unsubscribe: %v", err)
-	}
-	fsc.expectCmd(t, "unsubscribe", "x")
-	fsc.sendError(t, "NOPERM this user has no permissions to run the 'unsubscribe' command")
-
-	for i, h := range []PubSuber{h1, h2} {
-		if err := waitForError(t, h.Events()); !strings.Contains(err.Error(), "NOPERM") {
-			t.Fatalf("h%d got %v, want the NOPERM reply to the unsubscribe", i+1, err)
-		}
-	}
-}
-
-// errorBeforeMessage drains events up to the next *Message and returns
-// the error event seen on the way, if any.
-func errorBeforeMessage(t *testing.T, events <-chan any) error {
-	t.Helper()
-	var got error
-	for {
-		switch ev := recvEvent(t, events).(type) {
-		case error:
-			got = ev
-		case *Message:
-			return got
-		}
-	}
-}
-
-// TestManagerSUnsubscribeErrorStaysWithinSlot pins per-slot
-// attribution: a manager-level SUnsubscribe spanning handles whose
-// shard channels hash to different slots is written as one command per
-// slot, and the error reply of one slot (a MOVED, say) reaches only the
-// handles that released the names that command carried — not the
-// releasers of a slot that succeeded.
-func TestManagerSUnsubscribeErrorStaysWithinSlot(t *testing.T) {
-	ctx := context.Background()
-	if s1, s2 := hashtag.Slot("{a}one"), hashtag.Slot("{b}one"); s1 == s2 {
-		t.Fatalf("test channels share slot %d; pick different tags", s1)
-	}
-	srv := newFakeServer()
-	srv.autoConfirm = true
-	m := newTestManager(t, srv, testConfig("node:6379"))
-
-	// Each handle owns one shard channel plus a marker channel that
-	// keeps the connection alive and orders the assertions below.
-	hA, err := m.SSubscribe(ctx, "{a}one")
-	if err != nil {
-		t.Fatalf("SSubscribe hA: %v", err)
-	}
-	fsc := srv.waitDial(t)
-	fsc.expectCmd(t, "ssubscribe", "{a}one")
-	if _, err := hA.Subscribe(ctx, "markA"); err != nil {
-		t.Fatalf("Subscribe markA: %v", err)
-	}
-	fsc.expectCmd(t, "subscribe", "markA")
-	hB, err := m.SSubscribe(ctx, "{b}one")
-	if err != nil {
-		t.Fatalf("SSubscribe hB: %v", err)
-	}
-	fsc.expectCmd(t, "ssubscribe", "{b}one")
-	if _, err := hB.Subscribe(ctx, "markB"); err != nil {
-		t.Fatalf("Subscribe markB: %v", err)
-	}
-	fsc.expectCmd(t, "subscribe", "markB")
-	waitForConfirmation(t, hA.Events(), "subscribe", "markA")
-	waitForConfirmation(t, hB.Events(), "subscribe", "markB")
-	releaser := map[string]PubSuber{"{a}one": hA, "{b}one": hB}
-	marker := map[string]string{"{a}one": "markA", "{b}one": "markB"}
-
-	// One call orphans both shard channels: two SUNSUBSCRIBE commands,
-	// one per slot, in an order that depends on map iteration.
-	fsc.autoConfirm.Store(false)
-	if err := m.SUnsubscribe(ctx, "{a}one", "{b}one"); err != nil {
-		t.Fatalf("SUnsubscribe: %v", err)
-	}
-	first, second := fsc.waitCmd(t), fsc.waitCmd(t)
-	for _, cmd := range [][]string{first, second} {
-		if len(cmd) != 2 || cmd[0] != "sunsubscribe" {
-			t.Fatalf("command = %v, want a single-name sunsubscribe", cmd)
-		}
-	}
-
-	// The server refuses the first slot and confirms the second, then
-	// the markers: a handle's events up to its marker hold the error iff
-	// its slot was the refused one.
-	fsc.sendError(t, "MOVED 15495 node-b:6379")
-	fsc.sendConfirm(t, "sunsubscribe", second[1], 0)
-	fsc.sendMessage(t, "message", marker[first[1]], "m")
-	fsc.sendMessage(t, "message", marker[second[1]], "m")
-
-	if err := errorBeforeMessage(t, releaser[first[1]].Events()); err == nil || !strings.Contains(err.Error(), "MOVED") {
-		t.Fatalf("releaser of the refused slot %q got %v, want the MOVED reply", first[1], err)
-	}
-	if err := errorBeforeMessage(t, releaser[second[1]].Events()); err != nil {
-		t.Fatalf("releaser of the confirmed slot %q received the other slot's error: %v", second[1], err)
-	}
-}
-
 // TestRetryWriteBudgetStartsWithLockInHand pins that a rejected-name
 // retry's write is not bounded by the budget spent getting to it: a
 // budget shared with the wait for the manager lock could be spent by
@@ -408,7 +290,8 @@ func TestRetryWriteBudgetStartsWithLockInHand(t *testing.T) {
 	srv := newFakeServer()
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -443,7 +326,7 @@ func TestRetryWriteBudgetStartsWithLockInHand(t *testing.T) {
 // TestPendingReconcilesWithHealthCheckDisabled pins that disabling the
 // health check does not disable subscription recovery: a subscribe
 // rejected with an error reply on a healthy connection is re-sent by
-// the dedicated retry loop (see Manager.retryRejected), which runs
+// dedicated retry loop (see NodeManager.retryRejected), which runs
 // whether or not the health checker is parked.
 func TestPendingReconcilesWithHealthCheckDisabled(t *testing.T) {
 	ctx := context.Background()
@@ -452,7 +335,7 @@ func TestPendingReconcilesWithHealthCheckDisabled(t *testing.T) {
 	cfg.SubscribeRetryInterval = 20 * time.Millisecond
 	m := newTestManager(t, srv, cfg)
 
-	if _, err := m.Subscribe(ctx, "denied"); err != nil {
+	if err := m.NewHandle().Subscribe(ctx, "denied"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	fsc := srv.waitDial(t)
@@ -498,7 +381,8 @@ func TestSubscribeAfterFailedDialSelfHeals(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -521,7 +405,7 @@ func TestSubscribeAfterFailedDialSelfHeals(t *testing.T) {
 	// replay.
 	dialErr := errors.New("server down")
 	srv.setDialErr(dialErr)
-	if _, err := h.Subscribe(ctx, "b"); !errors.Is(err, dialErr) {
+	if err := h.Subscribe(ctx, "b"); !errors.Is(err, dialErr) {
 		t.Fatalf("Subscribe error = %v, want %v", err, dialErr)
 	}
 
@@ -555,7 +439,8 @@ func TestRejectedSubscribeReconciles(t *testing.T) {
 	cfg.SubscribeRetryInterval = 10 * time.Millisecond
 	m := newTestManager(t, srv, cfg)
 
-	h, err := m.Subscribe(ctx, "ok")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ok")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -592,7 +477,7 @@ func TestRejectedSubscribeReconciles(t *testing.T) {
 
 	// The server rejects the subscribe: the name stays Pending and is
 	// re-sent — alone, without the confirmed one.
-	if _, err := h.Subscribe(ctx, "denied"); err != nil {
+	if err := h.Subscribe(ctx, "denied"); err != nil {
 		t.Fatalf("Subscribe denied: %v", err)
 	}
 	if got := waitCmdSkipPing(); !slices.Equal(got, []string{"subscribe", "denied"}) {
@@ -638,7 +523,7 @@ drain:
 
 	// Unsubscribing a Pending name stops its retries: the entry — and
 	// its state — dies with the last handle.
-	if _, err := h.Subscribe(ctx, "gone"); err != nil {
+	if err := h.Subscribe(ctx, "gone"); err != nil {
 		t.Fatalf("Subscribe gone: %v", err)
 	}
 	if got := waitCmdSkipPing(); !slices.Equal(got, []string{"subscribe", "gone"}) {
@@ -669,10 +554,10 @@ drain:
 func TestPingWriteFailureDropsConn(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		write func(ctx context.Context, m *Manager) error
+		write func(ctx context.Context, h PubSuber) error
 	}{
-		{"Ping", func(ctx context.Context, m *Manager) error { return m.Ping(ctx) }},
-		{"ClientSetName", func(ctx context.Context, m *Manager) error { return m.ClientSetName(ctx, "n") }},
+		{"Ping", func(ctx context.Context, h PubSuber) error { return h.PingSilent(ctx) }},
+		{"ClientSetName", func(ctx context.Context, h PubSuber) error { return h.ClientSetName(ctx, "n") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -681,7 +566,8 @@ func TestPingWriteFailureDropsConn(t *testing.T) {
 			cfg.WriteTimeout = 50 * time.Millisecond
 			m := newTestManager(t, srv, cfg)
 
-			if _, err := m.Subscribe(ctx, "a"); err != nil {
+			h := m.NewHandle()
+			if err := h.Subscribe(ctx, "a"); err != nil {
 				t.Fatalf("Subscribe: %v", err)
 			}
 			fsc1 := srv.waitDial(t)
@@ -696,7 +582,7 @@ func TestPingWriteFailureDropsConn(t *testing.T) {
 			fsc1.paused.Store(true)
 			var writeErr error
 			for range 3 {
-				if writeErr = tc.write(ctx, m); writeErr != nil {
+				if writeErr = tc.write(ctx, h); writeErr != nil {
 					break
 				}
 			}
@@ -728,14 +614,15 @@ func TestPendingResyncSurvivesChurn(t *testing.T) {
 	cfg.SubscribeRetryInterval = 100 * time.Millisecond
 	m := newTestManager(t, srv, cfg)
 
-	if _, err := m.Subscribe(ctx, "bad"); err != nil {
+	if err := m.NewHandle().Subscribe(ctx, "bad"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	fsc := srv.waitDial(t)
 	fsc.expectCmd(t, "subscribe", "bad")
 	fsc.sendError(t, "NOPERM this user has no permissions") // stays Pending
 
-	c, err := m.Subscribe(ctx, "churn")
+	c := m.NewHandle()
+	err := c.Subscribe(ctx, "churn")
 	if err != nil {
 		t.Fatalf("Subscribe churn: %v", err)
 	}
@@ -753,7 +640,7 @@ func TestPendingResyncSurvivesChurn(t *testing.T) {
 				return
 			}
 		case <-tick.C:
-			if _, err := c.Subscribe(ctx, "churn"); err != nil {
+			if err := c.Subscribe(ctx, "churn"); err != nil {
 				t.Fatalf("churn subscribe: %v", err)
 			}
 		case <-deadline:
@@ -784,7 +671,7 @@ func TestSubscribeSkipsNamesCoveredByConnectReplay(t *testing.T) {
 	// Subscribing to the retained name plus a new one dials fresh: both
 	// are registered before the dial, so the replay carries both in one
 	// command (map order) and nothing else is written.
-	if _, err := h.Subscribe(ctx, "kept", "new"); err != nil {
+	if err := h.Subscribe(ctx, "kept", "new"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	fsc := srv.waitDial(t)
@@ -841,10 +728,11 @@ func TestFailedReplayKeepsOldConnection(t *testing.T) {
 		}
 		return cn, nil
 	}
-	m := NewManager(cfg, hooks)
+	m := NewNodeManager(cfg, hooks)
 	t.Cleanup(func() { _ = m.Close() })
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}

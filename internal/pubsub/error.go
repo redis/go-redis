@@ -9,15 +9,19 @@ func (e pubSubError) Error() string { return string(e) }
 
 // Every pub/sub sentinel error, in one place.
 const (
-	// errPubSubNoConn signals that the shared connection is currently
-	// gone (e.g. after a failed reconnect); callers retry via the
-	// reconnect path.
+	// errPubSubNoConn is the error for a caller that needs the shared
+	// connection while the manager has no connection. For example, the
+	// manager has no connection after a failed reconnect. Before receive
+	// returns this error, receive asks for the dial that restores the
+	// connection and waits for that dial.
 	errPubSubNoConn pubSubError = "redis: pubsub: connection is not available"
 
-	// errConnUnusable is the reconnect reason when the shared connection
-	// was made unusable by a background operation or retired by the
-	// owner's shouldReplaceConn (in the client: a maintenance-notification
-	// handoff).
+	// errConnUnusable is the reconnect reason when the manager retires
+	// the shared connection. The manager retires a connection that the
+	// pool reports as unusable. The manager also retires a connection
+	// when the ShouldReplaceConn hook of the owner returns true.
+	// The hook of a client returns true after a maintenance notification
+	// marks the connection for a handoff.
 	errConnUnusable pubSubError = "redis: pubsub: connection is not usable"
 
 	// errDialPanic wraps a panic raised while dialing the shared
@@ -29,10 +33,11 @@ const (
 	// replacement authenticates when it is dialed.
 	errReAuthRESP2 pubSubError = "redis: pubsub: credentials changed on a RESP2 connection"
 
-	// errPingTimeout is the reconnect reason when the health-check PING
-	// got no reply within PingTimeout: replies on a connection are
-	// ordered, so a missing pong means the server is unresponsive or
-	// the socket silently dead.
+	// errPingTimeout is the reconnect reason when no frame arrived
+	// within PingTimeout after the health check wrote a PING. Replies
+	// on a connection are ordered, so any frame proves that the
+	// connection works. The server is unresponsive, or the socket has
+	// failed without reporting an error.
 	errPingTimeout pubSubError = "redis: pubsub: health-check ping got no reply in time"
 
 	// errPingNotSent is the health probe's "no verdict": the manager
@@ -53,8 +58,13 @@ const (
 	// there. Options.ClientName names the connection when it is dialed.
 	ErrClientSetNameSubscribed pubSubError = "redis: pubsub: CLIENT SETNAME is not allowed on a subscribed RESP2 connection (use Options.ClientName)"
 
-	// Frame-parsing sentinels, wrapped with the offending kind/type by
-	// parsePubSubMessage.
+	// parsePubSubMessage returns an error that wraps
+	// errUnsupportedMessage when it cannot parse a frame. The message
+	// of that error contains the frame kind or the frame.
+	// parsePubSubMessage returns an error that wraps
+	// errUnsupportedPayload when a message has a payload of an
+	// unsupported type. The message of that error contains the Go type
+	// of the payload.
 	errUnsupportedMessage pubSubError = "redis: pubsub: unsupported message"
 	errUnsupportedPayload pubSubError = "redis: pubsub: unsupported message payload"
 )

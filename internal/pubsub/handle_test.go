@@ -50,13 +50,15 @@ func TestHandleLocking(t *testing.T) {
 
 		// keeper shares the channel: h.Close then unsubscribes nothing
 		// server-side, and the fan-out stays busy after the close.
-		keeper, err := m.Subscribe(ctx, "busy")
+		keeper := m.NewHandle()
+		err := keeper.Subscribe(ctx, "busy")
 		if err != nil {
 			t.Fatalf("Subscribe keeper: %v", err)
 		}
 		keepCh := keeper.Channel()
 
-		h, err := m.Subscribe(ctx, "busy")
+		h := m.NewHandle()
+		err = h.Subscribe(ctx, "busy")
 		if err != nil {
 			t.Fatalf("Subscribe h: %v", err)
 		}
@@ -121,7 +123,8 @@ func TestHandleLocking(t *testing.T) {
 		srv := newFakeServer()
 		m := newTestManager(t, srv, testConfig("node:6379"))
 
-		h, err := m.Subscribe(ctx, "base")
+		h := m.NewHandle()
+		err := h.Subscribe(ctx, "base")
 		if err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
@@ -136,13 +139,13 @@ func TestHandleLocking(t *testing.T) {
 			defer close(done)
 			for i := range 100 {
 				name := fmt.Sprintf("ch-%d", i)
-				if _, churnErr = h.Subscribe(ctx, name); churnErr != nil {
+				if churnErr = h.Subscribe(ctx, name); churnErr != nil {
 					return
 				}
 				if churnErr = h.Unsubscribe(ctx, name); churnErr != nil {
 					return
 				}
-				if _, churnErr = h.PSubscribe(ctx, name+".*"); churnErr != nil {
+				if churnErr = h.PSubscribe(ctx, name+".*"); churnErr != nil {
 					return
 				}
 				if churnErr = h.PUnsubscribe(ctx, name+".*"); churnErr != nil {
@@ -181,7 +184,8 @@ func TestHandleLocking(t *testing.T) {
 			srv.autoConfirm = true
 			m := newTestManager(t, srv, testConfig("node:6379"))
 
-			h, err := m.Subscribe(ctx, "x")
+			h := m.NewHandle()
+			err := h.Subscribe(ctx, "x")
 			if err != nil {
 				t.Fatalf("Subscribe: %v", err)
 			}
@@ -208,7 +212,8 @@ func TestHandleLocking(t *testing.T) {
 		srv.autoConfirm = true
 		m := newTestManager(t, srv, testConfig("node:6379"))
 
-		h, err := m.Subscribe(ctx, "cc")
+		h := m.NewHandle()
+		err := h.Subscribe(ctx, "cc")
 		if err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
@@ -247,7 +252,8 @@ func TestHandleLocking(t *testing.T) {
 		srv.autoConfirm = true
 		m := newTestManager(t, srv, testConfig("node:6379"))
 
-		h, err := m.Subscribe(ctx, "st")
+		h := m.NewHandle()
+		err := h.Subscribe(ctx, "st")
 		if err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
@@ -291,7 +297,8 @@ func TestHandleLocking(t *testing.T) {
 			srv.autoConfirm = true
 			m := newTestManager(t, srv, testConfig("node:6379"))
 
-			h, err := m.Subscribe(ctx, "race")
+			h := m.NewHandle()
+			err := h.Subscribe(ctx, "race")
 			if err != nil {
 				t.Fatalf("Subscribe: %v", err)
 			}
@@ -326,7 +333,8 @@ func TestChannelOptionScope(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379")) // ChanSize 16
 
-	h, err := m.Subscribe(ctx, "cfg")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "cfg")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -414,13 +422,15 @@ func TestChannelSendTimeoutPerSubscriber(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	fast, err := m.Subscribe(ctx, "st")
+	fast := m.NewHandle()
+	err := fast.Subscribe(ctx, "st")
 	if err != nil {
 		t.Fatalf("Subscribe fast: %v", err)
 	}
 	fsc := srv.waitDial(t)
 	fsc.expectCmd(t, "subscribe", "st")
-	slow, err := m.Subscribe(ctx, "st")
+	slow := m.NewHandle()
+	err = slow.Subscribe(ctx, "st")
 	if err != nil {
 		t.Fatalf("Subscribe slow: %v", err)
 	}

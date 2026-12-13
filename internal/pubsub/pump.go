@@ -18,11 +18,20 @@ const (
 	pumpAll
 )
 
-// pump moves the events filter selects into out, closing out when the
-// stream ends. With sendTimeout <= 0 sends block (backpressure lands in
-// the events buffer); a positive sendTimeout drops events the consumer
-// doesn't take in time, with throttled logging. done unblocks a parked
-// send when the handle closes.
+// pump receives from events. For each event that filter accepts, pump
+// sends the value that filter returns to out. pump closes out and
+// returns when events is closed. The handle closes done when it closes.
+// If done is closed during a send, pump stops the send, closes out and
+// returns.
+//
+// A sendTimeout of 0 or less makes each send wait until the consumer
+// receives the value or done is closed. While a send waits, pump
+// receives nothing from events, so the events buffer of the handle
+// fills. A positive sendTimeout makes pump drop an event that the
+// consumer does not receive within sendTimeout. pump adds 1 to drops
+// only for a dropped *Message. pump passes each drop to a
+// ThrottledLogger with the interval logInterval, which writes at most
+// one line per logInterval.
 func pump[T any](
 	events <-chan any, done <-chan struct{}, out chan T,
 	sendTimeout, logInterval time.Duration, drops *atomic.Uint64, filter func(any) (T, bool),
@@ -57,7 +66,7 @@ loop:
 			if _, ok := ev.(*Message); ok {
 				drops.Add(1)
 			}
-			dropLog.Printf(context.TODO(),
+			dropLog.Printf(context.Background(),
 				"redis: pubsub: dropped a message to a slow consumer (send timed out after %s, see WithChannelSendTimeout)",
 				sendTimeout)
 		}
