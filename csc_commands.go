@@ -416,7 +416,7 @@ func cscCommandToken(cmd Cmder, pos int) (string, bool) {
 func isSubscribeName(name string) bool {
 	for i := range len(name) {
 		if name[i] >= 0x80 {
-			// Preserve ToLower's Unicode behavior, which differs from EqualFold.
+			// Unicode lowercasing and case folding can produce different matches.
 			switch strings.ToLower(name) {
 			case "subscribe", "psubscribe", "ssubscribe":
 				return true
