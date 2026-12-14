@@ -227,6 +227,11 @@ func (c *FaultInjectorClient) TriggerAction(ctx context.Context, action ActionRe
 // every node hosting bdbID within the cluster/region at clusterIndex for
 // delaySeconds, then restores automatically. Used by multidb/e2e's
 // Active-Active failover scenarios.
+//
+// The action's delay has whole-second resolution and 0 restores immediately,
+// i.e. injects nothing. Callers that hold a time.Duration should round a
+// positive sub-second delay up to 1 (see multidb/e2e's
+// triggerNetworkFailure) rather than truncate it to 0.
 func (c *FaultInjectorClient) TriggerNetworkFailure(ctx context.Context, bdbID, clusterIndex, delaySeconds int) (*ActionResponse, error) {
 	return c.TriggerAction(ctx, ActionRequest{
 		Type: ActionNetworkFailure,

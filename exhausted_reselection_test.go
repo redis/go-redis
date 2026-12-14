@@ -242,8 +242,10 @@ func TestExhaustedEndpointRetryBounds(t *testing.T) {
 					if got := dials.Load(); got != 2 {
 						t.Errorf("exhausted endpoint dials = %d, want 2", got)
 					}
-					if got := probes.Load(); (noRetry && got != 0) || (!noRetry && got > 1) {
-						t.Errorf("discovery probes = %d, want 0 for no_retry or at most 1 for retryable", got)
+					// NoRetry blocks replaying the command, not a background
+					// topology reload; both cases stay bounded by coalescing.
+					if got := probes.Load(); got > 1 {
+						t.Errorf("discovery probes = %d, want at most 1", got)
 					}
 				})
 			}

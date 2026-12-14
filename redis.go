@@ -12,7 +12,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"weak"
 
 	"github.com/redis/go-redis/v9/auth"
 	"github.com/redis/go-redis/v9/internal"
@@ -527,7 +526,7 @@ type baseClient struct {
 	// purpose: a strong back-reference would make the wrapper reachable from
 	// the drainer goroutine and the drop-without-Close cleanup
 	// (cscRegisterCleanups) could never fire.
-	cscClientWeak weak.Pointer[Client]
+	cscClientWeak weakClient
 	// cscMissCoalescer is atomic: a miss (processCached) races Close, which
 	// Swaps it to nil — readers Load once (a double-load could call fetch on a
 	// nil receiver) and exactly one closer wins the Swap.
@@ -1585,7 +1584,7 @@ var errConnUnusable = errors.New("redis: connection unusable (reply stream desyn
 
 func (c *baseClient) releaseConn(ctx context.Context, cn *pool.Conn, err error) {
 	if limiter := c.limiter(); limiter != nil {
-		limiter.ReportResult(err)
+		limiter.ReportResult(unwrapPendingReply(err))
 	}
 	c.releaseConnToPool(ctx, c.connPool, cn, err)
 }
@@ -1630,6 +1629,26 @@ func wrapServingEndpoint(cn *pool.Conn, err error) error {
 	return &errWithServingEndpoint{endpoint: ep, err: err}
 }
 
+// errPendingReply marks a context-deadline read error that fired before any
+// reply byte arrived: the server still owes exactly one whole reply and the
+// reader sits on a frame boundary, so releaseConnToPool may drain the conn
+// instead of closing it. It only travels from the command read to the release
+// in withConn, which hands callers the bare error.
+type errPendingReply struct {
+	err error
+}
+
+func (e *errPendingReply) Error() string { return e.err.Error() }
+
+func (e *errPendingReply) Unwrap() error { return e.err }
+
+func unwrapPendingReply(err error) error {
+	if e, ok := err.(*errPendingReply); ok {
+		return e.err
+	}
+	return err
+}
+
 // releaseConnToPool returns a conn to p after a command or pipeline ran on
 // it: bad conns are Removed, pending push notifications are drained (a
 // mid-frame drain failure also Removes — the reply stream may be
@@ -1646,11 +1665,14 @@ func (c *baseClient) releaseConnToPool(ctx context.Context, p pool.Pooler, cn *p
 	if ep := cn.ServingEndpoint(); ep != "" {
 		connAddr = ep
 	}
-	if replies := cn.TakePendingReplies(); replies > 0 && c.canDrainOnRelease(p, cn, err) {
-		// The conn stays checked out, holding its pool turn, until the drain
-		// either Puts it back or Removes it.
-		go c.drainAndRelease(p, cn, replies, err)
-		return
+	if pending, ok := err.(*errPendingReply); ok {
+		err = pending.err
+		if c.canDrainOnRelease(p, cn, err) {
+			// The conn stays checked out, holding its pool turn, until the drain
+			// either Puts it back or Removes it.
+			go c.drainAndRelease(p, cn, 1, err)
+			return
+		}
 	}
 	if isBadConn(err, false, connAddr) || errors.Is(err, errConnUnusable) {
 		p.Remove(ctx, cn, err)
@@ -1746,7 +1768,9 @@ func (c *baseClient) drainAndRelease(p pool.Pooler, cn *pool.Conn, replies int, 
 		p.Remove(ctx, cn, cause)
 		return
 	}
-	c.releaseConnToPool(ctx, p, cn, nil)
+	// pushCtx, not ctx: a push buffered behind the discarded reply is handled
+	// on release and must stay within the same drain budget.
+	c.releaseConnToPool(pushCtx, p, cn, nil)
 }
 
 // drainSessionCommands are commands whose effect on the connection session
@@ -1781,13 +1805,14 @@ var drainSessionCommands = map[string]struct{}{
 // drainSessionClientSubcommands are the CLIENT subcommands that change the
 // calling connection's session.
 var drainSessionClientSubcommands = map[string]struct{}{
-	"setname":  {},
-	"setinfo":  {},
-	"tracking": {},
-	"caching":  {},
-	"reply":    {},
-	"no-evict": {},
-	"no-touch": {},
+	"setname":             {},
+	"setinfo":             {},
+	"maint_notifications": {},
+	"tracking":            {},
+	"caching":             {},
+	"reply":               {},
+	"no-evict":            {},
+	"no-touch":            {},
 }
 
 // changesConnSession reports whether cmd changes the state of the connection
@@ -1845,7 +1870,9 @@ func (c *baseClient) withConn(
 
 	fnErr = fn(ctx, cn)
 
-	return fnErr
+	// releaseConn (deferred above) still sees an errPendingReply; callers,
+	// retry logic and hooks get the read error itself.
+	return unwrapPendingReply(fnErr)
 }
 
 // withPipelineConn executes fn with a connection from the pipeline pool when
@@ -2577,7 +2604,7 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 			if canDrain && cn.BytesRead() == readStart && isContextDeadlineError(readErr) {
 				// The deadline fired before any reply byte arrived: the server still
 				// owes exactly this one reply and the reader is on a frame boundary.
-				cn.SetPendingReplies(1)
+				return &errPendingReply{err: readErr}
 			}
 			// Carry the held connection's logical endpoint with hostless redirects
 			// so ClusterClient can resolve them after release (#4233 review).
@@ -3310,6 +3337,10 @@ type Client struct {
 	autopipeliner       *AutoPipeliner // blocking face (Client.AutoPipeline)
 	asyncAutopipeliner  *AutoPipeliner // deferred face (Client.AsyncAutoPipeline)
 	autopipelinerClosed bool           // set by Close: refuse to resurrect a pipeliner on a closed client
+
+	// selfRef is the target of weak pointers to this client (see weakClient).
+	// Set by the constructors; nil when the client was built another way.
+	selfRef *clientRef
 }
 
 // NewClient returns a client to the Redis Server specified by Options.
@@ -3340,6 +3371,7 @@ func NewClient(opt *Options) *Client {
 			himport:           newHImportRegistry(),
 		},
 	}
+	c.selfRef = &clientRef{c: &c}
 	c.rec, c.poolMetrics = clientRecorder(opt.OTelRecorder)
 	c.init()
 
@@ -3467,6 +3499,8 @@ func (c *Client) WithTimeout(timeout time.Duration) *Client {
 	c.autopipelinerMu.Lock()
 	clone := *c
 	c.autopipelinerMu.Unlock()
+	// Do not share the source's selfRef: it holds the source strongly.
+	clone.selfRef = &clientRef{c: &clone}
 	if c.lifecycleOwner != nil {
 		clone.lifecycleOwner = c.lifecycleOwner
 	} else if c.baseClient.cscDrainHandle != nil || c.baseClient.cmdMeta != nil {
@@ -3482,7 +3516,7 @@ func (c *Client) WithTimeout(timeout time.Duration) *Client {
 	// kept alive by this clone's strong ref, so closeCanonical resolves it and
 	// calls owner.Close() (the full CSC + autopipeliner teardown).
 	if clone.lifecycleOwner != nil {
-		clone.baseClient.cscClientWeak = weak.Make(clone.lifecycleOwner)
+		clone.baseClient.cscClientWeak = makeWeakClient(clone.lifecycleOwner)
 	}
 	clone.init()
 	return &clone
@@ -4000,7 +4034,10 @@ func (c *baseClient) processPushNotifications(ctx context.Context, cn *pool.Conn
 	// 4. Push notifications will be processed by the next WithReader call
 	// used it is set on getConn, so we should use another timer (lastPutAt?)
 	lastHealthCheckNs := cn.LastPutAtNs()
-	if lastHealthCheckNs > 0 {
+	// The shortcut only saves the socket peek. Bytes already in the reader are
+	// free to check and are not covered by the health check: a reply and its
+	// trailing push can arrive in one socket read.
+	if lastHealthCheckNs > 0 && !cn.HasBufferedData() {
 		// Use pool's cached time to avoid expensive time.Now() syscall
 		nowNs := pool.GetCachedTimeNs()
 		if nowNs-lastHealthCheckNs < int64(5*time.Second) {
@@ -4416,7 +4453,7 @@ func (c *Client) initCacheAndMetadata() {
 			// set only later, in cscRegisterCleanups) raced that read and could miss the
 			// close for a push that arrived in the window. Weak so a dropped *Client stays
 			// collectible and its GC cleanup still fires.
-			c.baseClient.cscClientWeak = weak.Make(c)
+			c.baseClient.cscClientWeak = makeWeakClient(c)
 		}
 		c.baseClient.attachCSC(context.Background(), cache)
 	}

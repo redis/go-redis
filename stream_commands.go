@@ -164,7 +164,12 @@ func (c cmdable) XAdd(ctx context.Context, a *XAddArgs) *StringCmd {
 }
 
 func (c cmdable) XAckDel(ctx context.Context, stream string, group string, mode string, ids ...string) *SliceCmd {
-	args := []interface{}{"xackdel", stream, group, mode, "ids", len(ids)}
+	args := make([]interface{}, 0, 6+len(ids))
+	args = append(args, "xackdel", stream, group)
+	if mode != "" {
+		args = append(args, mode)
+	}
+	args = append(args, "ids", len(ids))
 	for _, id := range ids {
 		args = append(args, id)
 	}
@@ -184,7 +189,12 @@ func (c cmdable) XDel(ctx context.Context, stream string, ids ...string) *IntCmd
 }
 
 func (c cmdable) XDelEx(ctx context.Context, stream string, mode string, ids ...string) *SliceCmd {
-	args := []interface{}{"xdelex", stream, mode, "ids", len(ids)}
+	args := make([]interface{}, 0, 5+len(ids))
+	args = append(args, "xdelex", stream)
+	if mode != "" {
+		args = append(args, mode)
+	}
+	args = append(args, "ids", len(ids))
 	for _, id := range ids {
 		args = append(args, id)
 	}
@@ -661,7 +671,9 @@ func (c cmdable) xTrimMode(
 	}
 	args = append(args, threshold)
 	args = appendXTrimLimit(args, limit)
-	args = append(args, mode)
+	if mode != "" {
+		args = append(args, mode)
+	}
 	cmd := NewIntCmd(ctx, args...)
 	_ = c(ctx, cmd)
 	return cmd

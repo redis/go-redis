@@ -148,13 +148,17 @@ test.e2e.logic:
 		go test -v -run "TestCreateTestFaultInjectorLogic|TestFaultInjectorClientCreation" ./maintnotifications/e2e/
 	@echo "Logic tests completed!"
 
-.PHONY: all test test.ci test.ci.skip-vectorsets test.autopipeline-subjects bench fmt test.e2e test.e2e.logic test.multidb.e2e docker.e2e.start docker.e2e.stop
+.PHONY: all test check.import-size test.ci test.ci.skip-vectorsets test.autopipeline-subjects bench fmt test.e2e test.e2e.logic test.multidb.e2e docker.e2e.start docker.e2e.stop
 
 build:
 	export RE_CLUSTER=$(RE_CLUSTER) && \
 	export RCE_DOCKER=$(RCE_DOCKER) && \
 	export REDIS_VERSION=$(REDIS_VERSION) && \
 	go build .
+
+# Fails if importing go-redis makes the importer's archive large (issue #4468).
+check.import-size:
+	./scripts/check-import-archive-size.sh
 
 fmt:
 	gofumpt -w ./

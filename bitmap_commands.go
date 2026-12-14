@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"strings"
 )
 
 type BitMapCmdable interface {
@@ -58,7 +59,10 @@ func (c cmdable) BitCount(ctx context.Context, key string, bitCount *BitCount) *
 	if bitCount != nil {
 		args = append(args, bitCount.Start, bitCount.End)
 		if bitCount.Unit != "" {
-			if bitCount.Unit != BitCountIndexByte && bitCount.Unit != BitCountIndexBit {
+			// Redis reads the unit case-insensitively, as BitPosSpan and
+			// BitRangeIntArray (which send it as given) already allow.
+			if !strings.EqualFold(bitCount.Unit, BitCountIndexByte) &&
+				!strings.EqualFold(bitCount.Unit, BitCountIndexBit) {
 				cmd := NewIntCmd(ctx)
 				cmd.SetErr(errors.New("redis: invalid bitcount index"))
 				return cmd

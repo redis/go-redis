@@ -22,6 +22,8 @@ func TestRawCommandsRouteByTheirKey(t *testing.T) {
 		{"object", "encoding", K},
 		{"memory", "usage", K},
 		{"MEMORY", "USAGE", K, "SAMPLES", 5},
+		{"json.debug", "memory", K},
+		{"JSON.DEBUG", "MEMORY", K, "$"},
 		{"xinfo", "stream", K},
 		{"xgroup", "create", K, "g", "$"},
 		{"XGROUP", "CREATE", K, "g", "$", "MKSTREAM"},

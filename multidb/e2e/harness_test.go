@@ -239,7 +239,7 @@ func triggerNetworkFailure(t *testing.T, member int, delay time.Duration) string
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	resp, err := faultInjector.TriggerNetworkFailure(ctx, e2eTopology.BDBID, member, int(delay.Seconds()))
+	resp, err := faultInjector.TriggerNetworkFailure(ctx, e2eTopology.BDBID, member, networkFailureDelaySeconds(delay))
 	if err != nil {
 		t.Fatalf("TriggerNetworkFailure(member=%d): %v", member, err)
 	}
@@ -258,6 +258,17 @@ func triggerNetworkFailure(t *testing.T, member int, delay time.Duration) string
 		}
 	})
 	return id
+}
+
+// networkFailureDelaySeconds converts a requested outage duration to the
+// action's whole-second unit. A sub-second delay must round up, not truncate:
+// 0 tells the fault injector to restore immediately, i.e. to inject nothing.
+// Callers pass whole seconds today, so this only guards future ones.
+func networkFailureDelaySeconds(delay time.Duration) int {
+	if delay <= 0 {
+		return 0
+	}
+	return int((delay + time.Second - 1) / time.Second)
 }
 
 // waitForActionDone blocks until id reaches a terminal status, failing the

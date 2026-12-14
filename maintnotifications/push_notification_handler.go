@@ -188,6 +188,10 @@ func (snh *NotificationHandler) handleMoving(ctx context.Context, handlerCtx pus
 				if claimed, ok := poolConn.ClaimIdleForHandoff(); ok {
 					if err := owner.workerManager.queueHandoff(poolConn); err != nil {
 						internal.Logger.Printf(context.Background(), "%s", logs.FailedToQueueHandoff(poolConn.GetID(), err))
+						// No worker will run to untrack this MOVING operation.
+						if snh.operationsManager != nil {
+							snh.operationsManager.UntrackOperationWithConnID(seqID, poolConn.GetID())
+						}
 						// Claimed but no worker will take it: remove it, as OnPut does
 						// when queueing fails, instead of leaving it UNUSABLE for good.
 						if owner.pool != nil {
@@ -216,14 +220,18 @@ func (snh *NotificationHandler) markConnForHandoff(conn *pool.Conn, newEndpoint 
 		// This can happen if multiple MOVING notifications are received for the same connection
 		return nil
 	}
-	// Optionally track in m
-	if snh.operationsManager != nil {
-		connID := conn.GetID()
-		// Track the operation (ignore errors since this is optional)
-		_ = snh.operationsManager.TrackMovingOperationWithConnID(context.Background(), newEndpoint, deadline, seqID, connID)
-	} else {
+	if snh.operationsManager == nil {
 		return errors.New(logs.ManagerNotInitialized())
 	}
+	// Pub/sub connections own reconnect + resubscribe and never run through
+	// the handoff worker; tracking them here would leak active MOVING entries
+	// until Manager.Close.
+	if conn.IsPubSub() {
+		return nil
+	}
+	connID := conn.GetID()
+	// Track the operation (ignore errors since this is optional)
+	_ = snh.operationsManager.TrackMovingOperationWithConnID(context.Background(), newEndpoint, deadline, seqID, connID)
 	return nil
 }
 

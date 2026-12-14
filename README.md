@@ -223,12 +223,22 @@ rdb := redis.NewClient(&redis.Options{
 Example with Entra ID:
 ```go
 import (
+    "crypto/tls"
+
     "github.com/redis/go-redis/v9"
     "github.com/redis/go-redis-entraid"
+    "github.com/redis/go-redis-entraid/identity"
 )
 
 // Create an Entra ID credentials provider
-provider := entraid.NewDefaultAzureIdentityProvider()
+provider, err := entraid.NewDefaultAzureCredentialsProvider(entraid.DefaultAzureCredentialsProviderOptions{
+    DefaultAzureIdentityProviderOptions: identity.DefaultAzureIdentityProviderOptions{
+        Scopes: []string{identity.RedisScopeDefault},
+    },
+})
+if err != nil {
+    panic(err)
+}
 
 // Configure Redis client with Entra ID authentication
 rdb := redis.NewClient(&redis.Options{

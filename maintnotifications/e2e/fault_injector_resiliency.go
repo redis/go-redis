@@ -85,10 +85,23 @@ func (c *FaultInjectorClient) TriggerBDBNetworkLatency(ctx context.Context, bdbI
 		Parameters: map[string]interface{}{
 			"bdb_id":        strconv.Itoa(bdbID),
 			"cluster_index": clusterIndex,
-			"delay_ms":      int(delay / time.Millisecond),
-			"duration":      int(duration / time.Second),
+			"delay_ms":      wholeUnits(delay, time.Millisecond),
+			"duration":      wholeUnits(duration, time.Second),
 		},
 	})
+}
+
+// wholeUnits converts d to the action's integer wire unit, rounding up to the
+// next whole unit. The wire units are coarse (whole milliseconds for delay_ms,
+// whole seconds for durations) and their zero value has a meaning of its own:
+// 0 ms is no latency and 0 s is a permanent latency, so truncating a positive
+// sub-unit value would silently turn a requested fault into none (or into a
+// worse one). A positive duration therefore always maps to at least one unit.
+func wholeUnits(d, unit time.Duration) int {
+	if d <= 0 {
+		return 0
+	}
+	return int((d + unit - 1) / unit)
 }
 
 // StandaloneEffect is a client-observable effect of /topology-change-standalone.

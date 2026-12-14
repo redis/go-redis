@@ -49,6 +49,28 @@ func sentinelCSCReadyDialer(ready <-chan struct{}) func(context.Context, string,
 	}
 }
 
+func TestFailoverCSCClientWeakResolvesToOwner(t *testing.T) {
+	c := NewFailoverClient(&FailoverOptions{
+		MasterName:      "m",
+		SentinelAddrs:   []string{"127.0.0.1:1"},
+		Protocol:        3,
+		ClientSideCache: NewLocalCache(CacheConfig{MaxEntries: 8}),
+	})
+	defer c.Close()
+
+	clone := c.WithTimeout(time.Second)
+	runtime.GC()
+	runtime.GC()
+
+	if got := c.baseClient.cscClientWeak.Value(); got != c {
+		t.Fatalf("failover cscClientWeak = %p, want %p", got, c)
+	}
+	if got := clone.baseClient.cscClientWeak.Value(); got != c {
+		t.Fatalf("clone cscClientWeak = %p, want %p", got, c)
+	}
+	runtime.KeepAlive(clone)
+}
+
 func TestSentinelCSCConnectionModes(t *testing.T) {
 	for _, mode := range []TrackingMode{TrackingModePlain, TrackingModeOptIn, TrackingModeOptOut} {
 		for _, first := range []string{"client", "conn", "watch", "ephemeral", "coalescer"} {
