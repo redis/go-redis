@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 )
@@ -420,5 +421,181 @@ func TestFilterInvokesOnRemove(t *testing.T) {
 	}
 	if n := p.Len(); n != 0 {
 		t.Errorf("Expected Len=0 after Filter, got %d", n)
+	}
+}
+
+type closedStateCheckingHook struct {
+	mu      sync.Mutex
+	calls   int
+	closed  []bool
+	reasons []error
+	connIDs []uint64
+}
+
+func (h *closedStateCheckingHook) OnGet(context.Context, *Conn, bool) (bool, error) {
+	return true, nil
+}
+
+func (h *closedStateCheckingHook) OnPut(context.Context, *Conn) (bool, bool, error) {
+	return true, false, nil
+}
+
+func (h *closedStateCheckingHook) OnRemove(_ context.Context, conn *Conn, reason error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.calls++
+	h.closed = append(h.closed, conn.IsClosed())
+	h.reasons = append(h.reasons, reason)
+	h.connIDs = append(h.connIDs, conn.GetID())
+}
+
+// TestOnRemoveObservesClosedState verifies that every ConnPool removal path
+// transitions the connection to StateClosed before invoking OnRemove hooks,
+// matching reaper.go so hooks guarding on IsClosed cannot resurrect per-conn
+// state after OnRemove clears it.
+func TestOnRemoveObservesClosedState(t *testing.T) {
+	newPool := func(maxIdle int32) (*ConnPool, *closedStateCheckingHook) {
+		p := NewConnPool(&Options{
+			Dialer: func(ctx context.Context) (net.Conn, error) {
+				c, _ := net.Pipe()
+				return c, nil
+			},
+			PoolSize:           4,
+			MaxIdleConns:       maxIdle,
+			MaxConcurrentDials: 4,
+			DialTimeout:        time.Second,
+			PoolTimeout:        time.Second,
+		})
+		h := &closedStateCheckingHook{}
+		p.AddPoolHook(h)
+		return p, h
+	}
+
+	assertClosedOnRemove := func(t *testing.T, name string, h *closedStateCheckingHook, wantCalls int) {
+		t.Helper()
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.calls != wantCalls {
+			t.Fatalf("%s: OnRemove calls = %d, want %d", name, h.calls, wantCalls)
+		}
+		for i, closed := range h.closed {
+			if !closed {
+				t.Errorf("%s: OnRemove call %d saw IsClosed()=false, want true", name, i)
+			}
+		}
+	}
+
+	ctx := context.Background()
+
+	t.Run("Remove", func(t *testing.T) {
+		p, h := newPool(0)
+		defer p.Close()
+		cn, err := p.Get(ctx)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		p.Remove(ctx, cn, errors.New("broken"))
+		assertClosedOnRemove(t, "Remove", h, 1)
+	})
+
+	t.Run("CloseConn", func(t *testing.T) {
+		p, h := newPool(0)
+		defer p.Close()
+		cn, err := p.NewConn(ctx)
+		if err != nil {
+			t.Fatalf("NewConn: %v", err)
+		}
+		_ = p.CloseConn(ctx, cn, CloseReasonStale, MetricStateIdle)
+		assertClosedOnRemove(t, "CloseConn", h, 1)
+	})
+
+	t.Run("RetireConns", func(t *testing.T) {
+		p, h := newPool(0)
+		defer p.Close()
+		cn, err := p.Get(ctx)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		p.Put(ctx, cn)
+		p.RetireConns(ctx, []*Conn{cn}, CloseReasonMaintNotificationsDisabled)
+		assertClosedOnRemove(t, "RetireConns", h, 1)
+	})
+
+	t.Run("Filter", func(t *testing.T) {
+		p, h := newPool(0)
+		defer p.Close()
+		cn, err := p.Get(ctx)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		p.Put(ctx, cn)
+		_ = p.Filter(func(*Conn) bool { return true })
+		assertClosedOnRemove(t, "Filter", h, 1)
+	})
+
+	t.Run("PutIdleEviction", func(t *testing.T) {
+		p, h := newPool(1)
+		defer p.Close()
+		cn1, err := p.newConn(ctx, true)
+		if err != nil {
+			t.Fatalf("newConn cn1: %v", err)
+		}
+		cn1.GetStateMachine().Transition(StateInUse)
+		cn2, err := p.newConn(ctx, true)
+		if err != nil {
+			t.Fatalf("newConn cn2: %v", err)
+		}
+		cn2.GetStateMachine().Transition(StateInUse)
+		p.putConnWithoutTurn(ctx, cn1)
+		p.putConnWithoutTurn(ctx, cn2)
+		assertClosedOnRemove(t, "PutIdleEviction", h, 1)
+	})
+}
+
+// TestPoolCloseInvokesOnRemove verifies that ConnPool.Close notifies hooks via
+// OnRemove for every tracked connection (with IsClosed() == true), so per-conn
+// hook state is not orphaned when the pool shuts down.
+func TestPoolCloseInvokesOnRemove(t *testing.T) {
+	p := NewConnPool(&Options{
+		Dialer: func(ctx context.Context) (net.Conn, error) {
+			c, _ := net.Pipe()
+			return c, nil
+		},
+		PoolSize:           2,
+		MaxConcurrentDials: 2,
+		DialTimeout:        time.Second,
+		PoolTimeout:        time.Second,
+	})
+	h := &closedStateCheckingHook{}
+	p.AddPoolHook(h)
+
+	ctx := context.Background()
+	cn1, err := p.Get(ctx)
+	if err != nil {
+		t.Fatalf("Get cn1: %v", err)
+	}
+	cn2, err := p.Get(ctx)
+	if err != nil {
+		t.Fatalf("Get cn2: %v", err)
+	}
+	p.Put(ctx, cn1)
+	p.Put(ctx, cn2)
+
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.calls != 2 {
+		t.Fatalf("OnRemove calls on pool Close = %d, want 2", h.calls)
+	}
+	for i := range h.closed {
+		if !h.closed[i] {
+			t.Errorf("OnRemove call %d saw IsClosed()=false, want true", i)
+		}
+		if h.reasons[i] != ErrClosed {
+			t.Errorf("OnRemove call %d reason = %v, want ErrClosed", i, h.reasons[i])
+		}
 	}
 }

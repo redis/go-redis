@@ -38,7 +38,7 @@ func (it *ScanIterator) Next(ctx context.Context) bool {
 		}
 
 		// Fetch next page.
-		switch it.cmd.args[0] {
+		switch it.cmd.Name() {
 		case "scan", "qscan":
 			it.cmd.args[1] = it.cmd.cursor
 		default:
@@ -101,7 +101,7 @@ func (it *ScanIterator) Vals(ctx context.Context) iter.Seq[string] {
 
 			// Fetch next page.
 			var cursorIndex int
-			switch it.cmd.args[0] {
+			switch it.cmd.Name() {
 			case "scan", "qscan":
 				cursorIndex = 1
 			default:

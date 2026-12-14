@@ -403,6 +403,13 @@ func cmdFirstKeyPosWithInfo(cmd Cmder, info *CommandInfo) int {
 		if strings.EqualFold(cmd.stringArg(1), "usage") {
 			return 2
 		}
+	case "json.debug":
+		// JSON.DEBUG MEMORY key [path]. JSONDebugMemory already sets this via
+		// SetFirstKeyPos; this fallback covers raw Do calls, which its doc
+		// suggests for JSONPath array replies.
+		if strings.EqualFold(cmd.stringArg(1), "memory") {
+			return 2
+		}
 	case "msetex":
 		// MSetEX's constructor already sets this via SetFirstKeyPos; this
 		// fallback only covers raw Do("msetex", ...) calls, which aren't
@@ -635,7 +642,7 @@ func (cmd *baseCmd) FullName() string {
 			return name
 		}
 		if s2, ok := cmd.args[1].(string); ok {
-			return name + " " + s2
+			return name + " " + internal.ToLower(s2)
 		}
 		return name
 	default:
@@ -1469,7 +1476,7 @@ func (cmd *SliceCmd) Scan(dst interface{}) error {
 	// Pass the list of keys and values.
 	// Skip the first two args for: HMGET key
 	var args []interface{}
-	if cmd.args[0] == "hmget" {
+	if cmd.Name() == "hmget" {
 		args = cmd.args[2:]
 	} else {
 		// Otherwise, it's: MGET field field ...
@@ -9328,7 +9335,7 @@ func (cmd *ClientInfoCmd) readReply(rd *proto.Reader) (err error) {
 // fmt.Sscanf() cannot handle null values
 func parseClientInfo(txt string) (info *ClientInfo, err error) {
 	info = &ClientInfo{}
-	for _, s := range strings.Split(txt, " ") {
+	for s := range strings.SplitSeq(txt, " ") {
 		key, val, ok := strings.Cut(s, "=")
 		if !ok {
 			return nil, fmt.Errorf("redis: unexpected client info data (%s)", s)

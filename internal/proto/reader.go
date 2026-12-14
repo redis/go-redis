@@ -77,6 +77,12 @@ func ParseErrorReply(line []byte) error {
 // hardening may be removed if its performance cost outweighs the benefit.
 const maxNestingDepth = 1000
 
+// maxAggregatePrealloc caps how much of an aggregate reply's announced
+// element count is turned into an up-front allocation. The count comes
+// from the peer and says nothing about how many elements will actually
+// arrive, so anything above the cap is grown into as elements are read.
+const maxAggregatePrealloc = 1 << 16
+
 var errMaxNestingDepth = errors.New("redis: maximum nesting depth exceeded")
 
 type Reader struct {
@@ -740,21 +746,25 @@ func (r *Reader) readSlice(line []byte) ([]interface{}, error) {
 		return nil, err
 	}
 
-	val := make([]interface{}, n)
-	for i := 0; i < len(val); i++ {
+	// The announced element count is not trusted as an allocation size:
+	// a peer can announce a huge aggregate and send no elements, so the
+	// backing array grows with the elements actually read instead. The
+	// capacity hint is capped; append doubles it as real elements arrive.
+	val := make([]interface{}, 0, min(n, maxAggregatePrealloc))
+	for i := 0; i < n; i++ {
 		v, err := r.ReadReply()
 		if err != nil {
 			if err == Nil {
-				val[i] = nil
+				val = append(val, nil)
 				continue
 			}
 			if isServerError(err) {
-				val[i] = err
+				val = append(val, err)
 				continue
 			}
 			return nil, err
 		}
-		val[i] = v
+		val = append(val, v)
 	}
 	return val, nil
 }
@@ -769,7 +779,9 @@ func (r *Reader) readMap(line []byte) (map[interface{}]interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := make(map[interface{}]interface{}, n)
+	// As in readSlice, the announced pair count only caps the map's
+	// initial capacity hint; the map grows with the pairs actually read.
+	m := make(map[interface{}]interface{}, min(n, maxAggregatePrealloc))
 	for i := 0; i < n; i++ {
 		k, err := r.ReadReply()
 		if err != nil {
@@ -1331,9 +1343,55 @@ func (r *Reader) readRawReplyBuf(buf []byte) ([]byte, error) {
 var crlf = []byte{'\r', '\n'}
 
 // ReadRawReplyWriteTo streams the next RESP reply directly to w without intermediate allocations.
+// The writer must not retain the byte slices passed to Write.
 // Returns the number of bytes written and any error encountered.
 func (r *Reader) ReadRawReplyWriteTo(w io.Writer) (int64, error) {
 	return r.readRawReplyWriteTo(w)
+}
+
+// writeRawBulkTo copies exactly n bytes through the reader's bounded buffer.
+// Unlike io.CopyN it does not allocate a LimitedReader for every bulk value.
+// The writer may use p only during Write, as required by io.Writer; callers that
+// retain a raw frame still own its storage. Never consume bytes beyond this body.
+func (r *Reader) writeRawBulkTo(w io.Writer, n int64) (int64, error) {
+	if n < 0 {
+		return 0, io.EOF
+	}
+	var written int64
+	for n > 0 {
+		available := r.rd.Buffered()
+		if available == 0 {
+			if _, err := r.rd.Peek(1); err != nil {
+				return written, err
+			}
+			available = r.rd.Buffered()
+		}
+		if int64(available) > n {
+			available = int(n)
+		}
+		p, err := r.rd.Peek(available)
+		if err != nil {
+			return written, err
+		}
+		nw, writeErr := w.Write(p)
+		// The body window has been read even if its writer fails, as with io.CopyN.
+		_, _ = r.rd.Discard(available)
+		if nw < 0 || nw > len(p) {
+			nw = 0
+			if writeErr == nil {
+				writeErr = fmt.Errorf("invalid Write result")
+			}
+		}
+		written += int64(nw)
+		if writeErr != nil {
+			return written, writeErr
+		}
+		if nw != len(p) {
+			return written, io.ErrShortWrite
+		}
+		n -= int64(nw)
+	}
+	return written, nil
 }
 
 func (r *Reader) readRawReplyWriteTo(w io.Writer) (int64, error) {
@@ -1373,7 +1431,7 @@ func (r *Reader) readRawReplyWriteTo(w io.Writer) (int64, error) {
 			}
 			return written, err
 		}
-		copied, err := io.CopyN(w, r.rd, int64(dataLen)+2)
+		copied, err := r.writeRawBulkTo(w, int64(dataLen)+2)
 		written += copied
 		return written, err
 

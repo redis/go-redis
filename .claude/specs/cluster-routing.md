@@ -143,7 +143,7 @@ For keyed reads, `ReadOnly`, `RouteRandomly`, and `RouteByLatency` select eligib
 - `RouteRandomly = true`: pick a random healthy master or replica for read-only commands; this enables `ReadOnly`.
 - `RouteByLatency = true`: pick the lowest-latency healthy master or replica; this enables `ReadOnly`. `RouteByLatencyTolerance` distributes reads among nodes within the configured tolerance.
 
-Default direct keyless commands still select masters. Default subcommand read routing retains the parent command's readonly flag; explicit metadata policies use the resolved child flag (for example, `MEMORY USAGE`). Metadata policies also permit eligible keyless reads on replicas. Explicit readonly pipelines retain their existing master/replica selection. `ReplicaOnly` is a Sentinel failover option, not a `ClusterOptions` field.
+Direct keyless commands without a policy (`KEYS`, `DBSIZE`, `RANDOMKEY`) still select masters. Default subcommand read routing retains the parent command's readonly flag; explicit metadata policies use the resolved child flag (for example, `MEMORY USAGE`). Metadata policies also permit eligible keyless reads on replicas. A policy from the built-in Search table or a custom resolver does too when it declares the command read-only with a default request, as in 9.23.0 (`FT.SEARCH`, `FT.AGGREGATE`); 9.24.0 had limited that to metadata policies. Explicit readonly pipelines retain their existing master/replica selection. `ReplicaOnly` is a Sentinel failover option, not a `ClusterOptions` field.
 
 Two history points:
 

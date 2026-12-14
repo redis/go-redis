@@ -109,7 +109,7 @@ func (c cmdable) BZPopMin(ctx context.Context, timeout time.Duration, keys ...st
 func (c cmdable) BZMPop(ctx context.Context, timeout time.Duration, order string, count int64, keys ...string) *ZSliceWithKeyCmd {
 	args := make([]interface{}, 3+len(keys), 6+len(keys))
 	args[0] = "bzmpop"
-	args[1] = formatSec(ctx, timeout)
+	args[1] = timeout.Seconds()
 	args[2] = len(keys)
 	for i, key := range keys {
 		args[3+i] = key

@@ -141,6 +141,9 @@ func getSlowWithDeadline(t *testing.T, rdb *Client) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("GET slow err = %v, want context.DeadlineExceeded", err)
 	}
+	if _, leaked := err.(*errPendingReply); leaked {
+		t.Fatalf("GET slow err is the internal %T, want the bare read error", err)
+	}
 }
 
 // getFast asserts that the next command reads its own reply, not the late one.

@@ -135,7 +135,7 @@ func newClusterFDRouter(parent *AutoPipeliner, cc *ClusterClient, cfg *AutoPipel
 // Not used with ReadOnly: replica reads pick a node per command.
 type fdSlotTable struct {
 	state *clusterState
-	child [16384]atomic.Pointer[AutoPipeliner]
+	child [16384]apPointer
 }
 
 func (r *clusterFDRouter) slotTableLookup(ctx context.Context, cmd Cmder) (*AutoPipeliner, int, *clusterState) {

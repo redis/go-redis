@@ -2,6 +2,7 @@ package rediscensus
 
 import (
 	"context"
+	"errors"
 	"net"
 
 	"go.opencensus.io/trace"
@@ -69,7 +70,7 @@ func (TracingHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.Pro
 }
 
 func recordErrorOnOCSpan(ctx context.Context, span *trace.Span, err error) {
-	if err != redis.Nil {
+	if !errors.Is(err, redis.Nil) {
 		span.AddAttributes(trace.BoolAttribute("error", true))
 		span.Annotate([]trace.Attribute{trace.StringAttribute("Error", "redis error")}, err.Error())
 	}

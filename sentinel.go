@@ -743,6 +743,7 @@ func NewFailoverClient(failoverOpt *FailoverOptions) *Client {
 		},
 	}
 	opt.failoverOwner = rdb.baseClient
+	rdb.selfRef = &clientRef{c: rdb}
 	rdb.rec, rdb.poolMetrics = clientRecorder(opt.OTelRecorder)
 	rdb.init()
 
