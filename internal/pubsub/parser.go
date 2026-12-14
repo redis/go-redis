@@ -12,6 +12,9 @@ type Subscription struct {
 	// connection, the receiving handle's own names across all
 	// namespaces, not the server's connection-wide count.
 	Count int
+	// Ack identifies the SubscribeWithAck call that produced this confirmation.
+	// Ordinary subscriptions and automatic resubscriptions leave it nil.
+	Ack *PubSubAck
 }
 
 func (m *Subscription) String() string {

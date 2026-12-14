@@ -65,6 +65,10 @@ func (f *failedPubSuber) Subscribe(context.Context, ...string) (pubsub.PubSuber,
 	return f, f.opErr()
 }
 
+func (f *failedPubSuber) SubscribeWithAck(context.Context, ...string) (*PubSubAck, error) {
+	return nil, f.opErr()
+}
+
 func (f *failedPubSuber) PSubscribe(context.Context, ...string) (pubsub.PubSuber, error) {
 	return f, f.opErr()
 }

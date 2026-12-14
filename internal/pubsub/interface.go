@@ -28,6 +28,7 @@ type PubSuber interface {
 	ChannelWithSubscriptions(opt ...ChannelOption) <-chan any
 
 	Subscribe(ctx context.Context, channels ...string) (PubSuber, error)
+	SubscribeWithAck(ctx context.Context, channels ...string) (*PubSubAck, error)
 	PSubscribe(ctx context.Context, patterns ...string) (PubSuber, error)
 	SSubscribe(ctx context.Context, channels ...string) (PubSuber, error)
 	Unsubscribe(ctx context.Context, channels ...string) error

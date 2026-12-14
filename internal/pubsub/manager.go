@@ -243,7 +243,8 @@ type replyWaiter struct {
 	// names are the confirmations still owed, one per name written
 	// (nil for pong-shaped entries, which owe exactly one frame).
 	names []string
-	h     *handle // the handle awaiting the reply (nil: nobody awaits it)
+	h     *handle    // the handle awaiting the reply (nil: nobody awaits it)
+	ack   *PubSubAck // shared by all commands written for one SubscribeWithAck
 	// broadcast marks a replay write (reconnect, pending resync): its
 	// confirmations go to every registered owner, not one handle.
 	broadcast bool
@@ -515,10 +516,7 @@ func (m *Manager) handleSubscribe(ctx context.Context, h *handle, redisCommand s
 	// since callers hand out the PubSub without checking this error.
 	switch redisCommand {
 	case "subscribe":
-		for _, ch := range channels {
-			handle.channels[ch] = struct{}{}
-			m.registerHandleLocked(m.subscribers, ch, handle)
-		}
+		handle.registerChannelsLocked(channels)
 	case "psubscribe":
 		for _, pt := range channels {
 			handle.patterns[pt] = struct{}{}
@@ -1067,6 +1065,8 @@ func (m *Manager) releaseIfIdleLocked() {
 // finding subscribers again just means a resubscribe raced it.
 func (m *Manager) fanoutSubscriptionLocked(sub *Subscription) {
 	w, matched := m.consumeConfirmationLocked(sub.Kind, sub.Channel)
+	sub.Ack = w.ack
+	w.ack.resolveLocked(nil)
 	registry := m.registryForKind(sub.Kind)
 	if registry == nil {
 		return
@@ -2178,8 +2178,18 @@ func (m *Manager) handleUnsubscribeLocked(h *handle, redisCommand string, names 
 // forever. Callers must hold m.mu.
 func (m *Manager) failReplyWaitersLocked(err error) {
 	for i := range m.replyQueue {
-		if m.replyQueue[i].kind == replyKindPong && m.replyQueue[i].h != nil {
-			m.replyQueue[i].h.deliverLocked(err)
+		w := &m.replyQueue[i]
+		if w.ack != nil {
+			// Close interrupts the reader before taking the lock. Closing
+			// the last handle also releases the connection before closeLocked.
+			if m.closing.Load() || w.h.closing {
+				w.ack.resolveLocked(pool.ErrClosed)
+			} else {
+				w.ack.resolveLocked(err)
+			}
+		}
+		if w.kind == replyKindPong && w.h != nil {
+			w.h.deliverLocked(err)
 		}
 	}
 	m.settleUnsubscribeWaitersLocked(m.replyQueue)
@@ -2310,6 +2320,7 @@ func (m *Manager) receive(ctx context.Context) (any, *pool.Conn, error) {
 		}
 		w, ok := m.consumeErrorReplyLocked()
 		if ok {
+			w.ack.resolveLocked(err)
 			m.markRejectedLocked(w)
 		}
 		switch {

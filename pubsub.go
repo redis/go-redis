@@ -21,6 +21,8 @@ type (
 	// Subscription received after a successful subscription to a
 	// channel.
 	Subscription = pubsub.Subscription
+	// PubSubAck is the result of one PubSub.SubscribeWithAck call.
+	PubSubAck = pubsub.PubSubAck
 	// Pong received as result of a PING command issued by another
 	// client.
 	Pong = pubsub.Pong
@@ -221,6 +223,21 @@ func (c *PubSub) Subscribe(ctx context.Context, channels ...string) error {
 	}
 	_, err := c.handle.Subscribe(ctx, channels...)
 	return err
+}
+
+// SubscribeWithAck subscribes to one or more channels and returns a receipt
+// for this call. Wait on it before publishing from another connection.
+// The receipt completes when Redis confirms every requested channel on
+// the original connection, or fails on rejection or connection loss.
+// Closing the PubSub or its client ends pending waits with ErrClosed.
+// Automatic resubscription does not turn a failed receipt into success.
+//
+// Waiting does not consume events. Receive and ChannelWithSubscriptions
+// still report the confirmations, each with its Subscription.Ack set.
+// The receipt describes the command, even if a later Unsubscribe has
+// already withdrawn the subscription.
+func (c *PubSub) SubscribeWithAck(ctx context.Context, channels ...string) (*PubSubAck, error) {
+	return c.handle.SubscribeWithAck(ctx, channels...)
 }
 
 // PSubscribe the client to the given patterns. It is a no-op if there
