@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,8 +18,9 @@ import (
 // sentinelCSCDiscovery supplies protocol replies without relying on global Redis
 // fixtures. Real replication and invalidation are covered by the live tests.
 type sentinelCSCDiscovery struct {
-	mu   sync.Mutex
-	addr string
+	mu    sync.Mutex
+	addr  string
+	epoch uint64
 }
 
 func (d *sentinelCSCDiscovery) reply(args []string) string {
@@ -39,6 +41,8 @@ func (d *sentinelCSCDiscovery) reply(args []string) string {
 	switch args[1] {
 	case "get-master-addr-by-name":
 		return "*2\r\n" + bulk(host) + bulk(port)
+	case "master":
+		return "*8\r\n" + bulk("ip") + bulk(host) + bulk("port") + bulk(port) + bulk("config-epoch") + bulk(strconv.FormatUint(d.epoch, 10)) + bulk("runid") + bulk(d.addr)
 	default:
 		return "*0\r\n"
 	}
@@ -47,6 +51,7 @@ func (d *sentinelCSCDiscovery) reply(args []string) string {
 func (d *sentinelCSCDiscovery) switchTo(addr string) {
 	d.mu.Lock()
 	d.addr = addr
+	d.epoch++
 	d.mu.Unlock()
 }
 

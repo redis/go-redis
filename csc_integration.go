@@ -732,7 +732,7 @@ func (c *baseClient) attachCSC(ctx context.Context, cache Cache) {
 			username += " cert " + id
 		}
 	}
-	c.cscKeyPrefix = cscNamespacePrefix(c.opt.DB, username)
+	c.cscKeyPrefix = cscNamespacePrefix(c.opt.DB, username) + c.opt.cscCacheScope
 	switch c.opt.ClientSideCacheStrategy {
 	case CSCStrategySharedTracking:
 		c.attachSharedTrackingCSC(ctx, cache)

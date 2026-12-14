@@ -43,19 +43,22 @@ func (r *countingRecorder) reset() {
 	r.mu.Unlock()
 }
 
-// connCount returns the connections of the registered pools named after
-// perClientAddr, the way an async counter observes them.
 func (r *countingRecorder) connCount() int {
+	return r.connCountForAddr(perClientAddr)
+}
+
+// connCountForAddr sums registered pools for addr, as the async counter does.
+func (r *countingRecorder) connCountForAddr(addr string) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	n := 0
 	for p, name := range r.pools {
-		if strings.HasPrefix(name, perClientAddr+"_") {
+		if strings.HasPrefix(name, addr+"_") {
 			n += int(p.PoolStats().TotalConns)
 		}
 	}
 	for p, name := range r.pubSub {
-		if strings.HasPrefix(name, perClientAddr+"_") {
+		if strings.HasPrefix(name, addr+"_") {
 			n += int(p.Stats().Active)
 		}
 	}
