@@ -1244,10 +1244,13 @@ func (c *sentinelFailover) RandomReplicaAddr(ctx context.Context) (string, error
 }
 
 func (c *sentinelFailover) MasterAddr(ctx context.Context) (string, error) {
+	// Recovery must not join a lookup started before the primary changed or
+	// the endpoint's role was rejected.
+	key := strconv.FormatUint(c.epoch.Load(), 10)
 	// The shared context outlives an individual waiter. Use the initiating
 	// caller's deadline only to budget the preference for another Sentinel.
 	preferenceDeadline, _ := ctx.Deadline()
-	v, err := c.masterAddrFlight.Do(ctx, "master", func(shared context.Context) (interface{}, error) {
+	v, err := c.masterAddrFlight.Do(ctx, key, func(shared context.Context) (interface{}, error) {
 		return c.masterAddrOnce(shared, preferenceDeadline)
 	})
 	if err != nil {

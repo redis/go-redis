@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"weak"
@@ -162,6 +163,53 @@ func TestSentinelRoleMismatchChoosesAnotherObserver(t *testing.T) {
 				t.Fatal("role rejection dispatched data or lost its diagnostic")
 			}
 		})
+	}
+}
+
+func TestSentinelRoleRecoverySkipsObsoleteLookup(t *testing.T) {
+	const oldPrimary = "127.0.0.1:6379"
+	const newPrimary = "127.0.0.1:6380"
+	next := newCSCPolicyServer(t, (&sentinelCSCDiscovery{addr: newPrimary}).reply)
+	host, port, err := net.SplitHostPort(next.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var queries atomic.Int32
+	oldDiscovery := &sentinelCSCDiscovery{addr: oldPrimary}
+	old := newCSCPolicyServer(t, func(args []string) string {
+		if len(args) > 1 && args[0] == "sentinel" {
+			switch args[1] {
+			case "sentinels":
+				return fmt.Sprintf("*1\r\n*4\r\n+ip\r\n$%d\r\n%s\r\n+port\r\n$%d\r\n%s\r\n", len(host), host, len(port), port)
+			case "get-master-addr-by-name":
+				if queries.Add(1) == 2 {
+					close(entered)
+					<-release
+				}
+			}
+		}
+		return oldDiscovery.reply(args)
+	})
+	c := NewFailoverClient(&FailoverOptions{MasterName: "test", SentinelAddrs: []string{old.addr}})
+	defer c.Close()
+	defer close(release)
+
+	f := c.opt.failover
+	ctx := context.Background()
+	if addr, err := f.MasterAddr(ctx); err != nil || addr != oldPrimary {
+		t.Fatalf("initial lookup = %q, %v; want %q", addr, err, oldPrimary)
+	}
+	oldCtx, cancelOld := context.WithCancel(ctx)
+	defer cancelOld()
+	go func() { _, _ = f.MasterAddr(oldCtx) }()
+	waitSentinelCSCSignal(t, entered, "obsolete primary lookup")
+	f.rejectRole(ctx, f.epoch.Load(), "replica", oldPrimary)
+
+	recoveryCtx, cancelRecovery := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelRecovery()
+	if addr, err := f.MasterAddr(recoveryCtx); err != nil || addr != newPrimary {
+		t.Fatalf("recovery lookup = %q, %v; want %q before the obsolete lookup completes", addr, err, newPrimary)
 	}
 }
 
