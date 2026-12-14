@@ -594,3 +594,35 @@ func TestPubSubDropped(t *testing.T) {
 		t.Fatalf("fast subscriber dropped %d messages, want 0", got)
 	}
 }
+
+func TestSubscribeWithAckPublish(t *testing.T) {
+	for _, protocol := range []int{2, 3} {
+		t.Run(fmt.Sprintf("RESP%d", protocol), func(t *testing.T) {
+			client := newTestClient(t, func(o *redis.Options) { o.Protocol = protocol })
+			publisher := newTestClient(t)
+			sub := client.Subscribe(t.Context())
+			defer sub.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ack, err := sub.SubscribeWithAck(ctx, "ack-news")
+			if err != nil {
+				t.Fatal(err)
+			}
+			// No event reader or subscriber-count polling before publishing.
+			if err := ack.Wait(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := publisher.Publish(ctx, "ack-news", "ready").Err(); err != nil {
+				t.Fatal(err)
+			}
+			ev, err := sub.Receive(ctx)
+			if receipt, ok := ev.(*redis.Subscription); err != nil || !ok || receipt.Ack != ack {
+				t.Fatalf("confirmation = %v, err = %v", ev, err)
+			}
+			msg, err := sub.ReceiveMessage(ctx)
+			if err != nil || msg.Channel != "ack-news" || msg.Payload != "ready" {
+				t.Fatalf("message = %v, err = %v", msg, err)
+			}
+		})
+	}
+}

@@ -890,6 +890,14 @@ func (h *clusterShardHandle) Subscribe(ctx context.Context, channels ...string) 
 	return h, nil
 }
 
+func (h *clusterShardHandle) SubscribeWithAck(ctx context.Context, channels ...string) (*PubSubAck, error) {
+	bh, err := h.broadcastPart()
+	if err != nil {
+		return nil, err
+	}
+	return bh.SubscribeWithAck(ctx, channels...)
+}
+
 // PSubscribe adds pattern subscriptions, carried by the broadcast part.
 func (h *clusterShardHandle) PSubscribe(ctx context.Context, patterns ...string) (PubSuber, error) {
 	bh, err := h.broadcastPart()

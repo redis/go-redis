@@ -323,6 +323,13 @@ func (h *handle) deliverPongLocked(pong *Pong) {
 	h.deliverLocked(pong)
 }
 
+func (h *handle) registerChannelsLocked(channels []string) {
+	for _, ch := range channels {
+		h.channels[ch] = struct{}{}
+		h.m.registerHandleLocked(h.m.subscribers, ch, h)
+	}
+}
+
 // Subscribe adds the given channels to the handle's subscriptions and
 // returns the handle itself.
 func (h *handle) Subscribe(ctx context.Context, channels ...string) (PubSuber, error) {
@@ -459,11 +466,13 @@ func (h *handle) closeLocked() {
 	clear(h.schannels)
 	clear(h.confirmed)
 	h.m.forgetLeavingLocked(h)
-	// Nil (don't remove) the handle's pong waits: each entry must still
-	// consume its reply or attribution desyncs for every later waiter.
+	// Detach the handle but keep its place in the ledger. Each entry
+	// must still consume its reply for later waits to match correctly.
 	for i := range h.m.replyQueue {
-		if h.m.replyQueue[i].h == h {
-			h.m.replyQueue[i].h = nil
+		w := &h.m.replyQueue[i]
+		if w.h == h {
+			w.ack.resolveLocked(pool.ErrClosed)
+			w.h, w.ack = nil, nil
 		}
 	}
 	// A running forwarder closes events itself (see forward).
