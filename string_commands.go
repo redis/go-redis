@@ -107,12 +107,12 @@ func (c cmdable) DelExArgs(ctx context.Context, key string, a DelExArgs) *IntCmd
 		args = append(args, a.Mode)
 
 		// Add match value/digest based on mode
-		switch a.Mode {
-		case "ifeq", "IFEQ", "ifne", "IFNE":
+		switch {
+		case strings.EqualFold(a.Mode, "IFEQ"), strings.EqualFold(a.Mode, "IFNE"):
 			if a.MatchValue != nil {
 				args = append(args, a.MatchValue)
 			}
-		case "ifdeq", "IFDEQ", "ifdne", "IFDNE":
+		case strings.EqualFold(a.Mode, "IFDEQ"), strings.EqualFold(a.Mode, "IFDNE"):
 			if a.MatchDigest == 0 {
 				cmd := NewIntCmd(ctx, args...)
 				cmd.SetErr(errZeroMatchDigest)
@@ -571,12 +571,12 @@ func (c cmdable) SetArgs(ctx context.Context, key string, value interface{}, a S
 		args = append(args, a.Mode)
 
 		// Add match value/digest for CAS modes
-		switch a.Mode {
-		case "ifeq", "IFEQ", "ifne", "IFNE":
+		switch {
+		case strings.EqualFold(a.Mode, "IFEQ"), strings.EqualFold(a.Mode, "IFNE"):
 			if a.MatchValue != nil {
 				args = append(args, a.MatchValue)
 			}
-		case "ifdeq", "IFDEQ", "ifdne", "IFDNE":
+		case strings.EqualFold(a.Mode, "IFDEQ"), strings.EqualFold(a.Mode, "IFDNE"):
 			if a.MatchDigest == 0 {
 				cmd := NewStatusCmd(ctx, args...)
 				cmd.SetErr(errZeroMatchDigest)
