@@ -413,7 +413,7 @@ func (cmd *IntPointerSliceCmd) Clone() Cmder {
 // For more information, see https://redis.io/commands/json.arrappend
 func (c cmdable) JSONArrAppend(ctx context.Context, key, path string, values ...interface{}) *IntSliceCmd {
 	args := []interface{}{"JSON.ARRAPPEND", key, path}
-	args = append(args, values...)
+	args = appendElements(args, values)
 	cmd := NewIntSliceCmd(ctx, args...)
 	_ = c(ctx, cmd)
 	return cmd
@@ -451,7 +451,7 @@ func (c cmdable) JSONArrIndexWithArgs(ctx context.Context, key, path string, opt
 // For more information, see https://redis.io/commands/json.arrinsert
 func (c cmdable) JSONArrInsert(ctx context.Context, key, path string, index int64, values ...interface{}) *IntSliceCmd {
 	args := []interface{}{"JSON.ARRINSERT", key, path, index}
-	args = append(args, values...)
+	args = appendElements(args, values)
 	cmd := NewIntSliceCmd(ctx, args...)
 	_ = c(ctx, cmd)
 	return cmd
@@ -626,7 +626,7 @@ func (c cmdable) JSONMSetArgs(ctx context.Context, docs []JSONSetArgs) *StatusCm
 
 func (c cmdable) JSONMSet(ctx context.Context, params ...interface{}) *StatusCmd {
 	args := []interface{}{"JSON.MSET"}
-	args = append(args, params...)
+	args = appendElements(args, params)
 	cmd := NewStatusCmd(ctx, args...)
 	_ = c(ctx, cmd)
 	return cmd
