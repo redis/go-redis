@@ -40,9 +40,7 @@ func startBlockingCancelTestServer(t *testing.T, s *blockingCancelTestServer) st
 	}
 	s.ln = ln
 	s.conns = make(map[net.Conn]struct{})
-	t.Cleanup(func() {
-		s.closeAll()
-	})
+	t.Cleanup(s.closeAll)
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -81,10 +79,10 @@ func (s *blockingCancelTestServer) serve(c net.Conn) {
 	rd := bufio.NewReader(c)
 	for {
 		args, err := readRESPCommand(rd)
-		if err != nil {
-			return
-		}
-		if len(args) == 0 {
+		if err != nil || len(args) == 0 {
+			if err != nil {
+				return
+			}
 			continue
 		}
 		if s.onCommand != nil {
@@ -144,8 +142,10 @@ func (s *blockingCancelTestServer) serve(c net.Conn) {
 	}
 }
 
-func newBlockingCancelClient(addr string, protocol int, ctxTimeout bool) *Client {
-	return NewClient(&Options{
+func setupBlockingCancelClient(t *testing.T, srv *blockingCancelTestServer, protocol int, ctxTimeout bool) *Client {
+	t.Helper()
+	addr := startBlockingCancelTestServer(t, srv)
+	rdb := NewClient(&Options{
 		Addr:                  addr,
 		Protocol:              protocol,
 		DisableIdentity:       true,
@@ -157,14 +157,17 @@ func newBlockingCancelClient(addr string, protocol int, ctxTimeout bool) *Client
 		WriteTimeout:          2 * time.Second,
 		ContextTimeoutEnabled: ctxTimeout,
 	})
+	t.Cleanup(func() { _ = rdb.Close() })
+	if err := rdb.Ping(context.Background()).Err(); err != nil {
+		t.Fatalf("warmup PING failed: %v", err)
+	}
+	return rdb
 }
 
 func awaitErr(t *testing.T, timeout time.Duration, fn func() error, onTimeout func()) error {
 	t.Helper()
 	done := make(chan error, 1)
-	go func() {
-		done <- fn()
-	}()
+	go func() { done <- fn() }()
 	select {
 	case err := <-done:
 		return err
@@ -178,136 +181,57 @@ func awaitErr(t *testing.T, timeout time.Duration, fn func() error, onTimeout fu
 	}
 }
 
-func TestBlockingCommandPureCancelTimeoutZero(t *testing.T) {
-	for _, protocol := range []int{2, 3} {
-		t.Run(fmt.Sprintf("RESP%d", protocol), func(t *testing.T) {
-			unblock := make(chan struct{})
-			defer close(unblock)
-
-			srv := &blockingCancelTestServer{
-				resp3:          protocol == 3,
-				blockingWaitCh: unblock,
-				blockingRecvCh: make(chan string, 4),
-			}
-			addr := startBlockingCancelTestServer(t, srv)
-
-			rdb := newBlockingCancelClient(addr, protocol, true)
-			defer rdb.Close()
-
-			if err := rdb.Ping(context.Background()).Err(); err != nil {
-				t.Fatalf("warmup PING failed: %v", err)
-			}
-			if got := srv.dials.Load(); got != 1 {
-				t.Fatalf("dials after warmup = %d, want 1", got)
-			}
-
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			err := awaitErr(t, time.Second, func() error {
-				go func() {
-					<-srv.blockingRecvCh
-					cancel()
-				}()
-				return rdb.BLPop(ctx, 0, "k").Err()
-			}, func() {
-				srv.closeAll()
-			})
-			if err != context.Canceled {
-				t.Fatalf("BLPop(0) err = %v (%T), want context.Canceled", err, err)
-			}
-			if got := srv.blockingCmds.Load(); got != 1 {
-				t.Fatalf("blocking commands sent = %d, want 1 (must not retry after write)", got)
-			}
-
-			// Connection must have been removed from the pool and not reused.
-			if err := rdb.Ping(context.Background()).Err(); err != nil {
-				t.Fatalf("follow-up PING failed: %v", err)
-			}
-			if got := srv.dials.Load(); got != 2 {
-				t.Fatalf("dials after cancel + PING = %d, want 2 (cancelled conn must not be reused)", got)
-			}
-		})
-	}
-}
-
-func TestBlockingCommandPureCancelTimeoutPositive(t *testing.T) {
-	unblock := make(chan struct{})
-	defer close(unblock)
-
-	srv := &blockingCancelTestServer{
-		blockingWaitCh: unblock,
-		blockingRecvCh: make(chan string, 4),
-	}
-	addr := startBlockingCancelTestServer(t, srv)
-
-	rdb := newBlockingCancelClient(addr, 2, true)
-	defer rdb.Close()
-
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		t.Fatalf("warmup PING failed: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	start := time.Now()
-	err := awaitErr(t, time.Second, func() error {
-		go func() {
-			<-srv.blockingRecvCh
-			cancel()
-		}()
-		// 5s server timeout -> cmdTimeout is 15s; cancel must interrupt promptly.
-		return rdb.BLPop(ctx, 5*time.Second, "k").Err()
-	}, func() {
-		srv.closeAll()
-	})
-	if err != context.Canceled {
-		t.Fatalf("BLPop(5s) err = %v (%T), want context.Canceled", err, err)
-	}
-	if elapsed := time.Since(start); elapsed >= time.Second {
-		t.Fatalf("BLPop(5s) took %v to cancel, want prompt return", elapsed)
-	}
-	if got := srv.blockingCmds.Load(); got != 1 {
-		t.Fatalf("blocking commands sent = %d, want 1 (must not retry after write)", got)
-	}
-
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		t.Fatalf("follow-up PING failed: %v", err)
-	}
-	if got := srv.dials.Load(); got != 2 {
-		t.Fatalf("dials = %d, want 2 (cancelled conn must be removed)", got)
-	}
-}
-
-func TestBlockingCommandPureCancelVariants(t *testing.T) {
+func TestBlockingCommandPureCancel(t *testing.T) {
 	cases := []struct {
-		name string
-		run  func(ctx context.Context, rdb *Client) error
+		name     string
+		protocol int
+		deadline time.Duration
+		run      func(ctx context.Context, rdb *Client) error
 	}{
 		{
-			name: "BLMove_0",
+			name:     "BLPop_0_RESP2",
+			protocol: 2,
+			run:      func(ctx context.Context, rdb *Client) error { return rdb.BLPop(ctx, 0, "k").Err() },
+		},
+		{
+			name:     "BLPop_0_RESP3",
+			protocol: 3,
+			run:      func(ctx context.Context, rdb *Client) error { return rdb.BLPop(ctx, 0, "k").Err() },
+		},
+		{
+			name:     "BLPop_5s",
+			protocol: 2,
+			run:      func(ctx context.Context, rdb *Client) error { return rdb.BLPop(ctx, 5*time.Second, "k").Err() },
+		},
+		{
+			name:     "BLMove_0",
+			protocol: 2,
 			run: func(ctx context.Context, rdb *Client) error {
 				return rdb.BLMove(ctx, "src", "dst", "LEFT", "RIGHT", 0).Err()
 			},
 		},
 		{
-			name: "BZPopMin_5s",
-			run: func(ctx context.Context, rdb *Client) error {
-				return rdb.BZPopMin(ctx, 5*time.Second, "z").Err()
-			},
+			name:     "BZPopMin_5s",
+			protocol: 2,
+			run:      func(ctx context.Context, rdb *Client) error { return rdb.BZPopMin(ctx, 5*time.Second, "z").Err() },
 		},
 		{
-			name: "XRead_Block0",
+			name:     "XRead_Block0",
+			protocol: 2,
 			run: func(ctx context.Context, rdb *Client) error {
 				return rdb.XRead(ctx, &XReadArgs{Streams: []string{"s", "$"}, Block: 0}).Err()
 			},
 		},
 		{
-			name: "Wait_5s",
-			run: func(ctx context.Context, rdb *Client) error {
-				return rdb.Wait(ctx, 1, 5*time.Second).Err()
-			},
+			name:     "Wait_5s",
+			protocol: 2,
+			run:      func(ctx context.Context, rdb *Client) error { return rdb.Wait(ctx, 1, 5*time.Second).Err() },
+		},
+		{
+			name:     "EarlyCancelWithDeadline",
+			protocol: 2,
+			deadline: 10 * time.Second,
+			run:      func(ctx context.Context, rdb *Client) error { return rdb.BLPop(ctx, 0, "k").Err() },
 		},
 	}
 
@@ -317,19 +241,19 @@ func TestBlockingCommandPureCancelVariants(t *testing.T) {
 			defer close(unblock)
 
 			srv := &blockingCancelTestServer{
+				resp3:          tc.protocol == 3,
 				blockingWaitCh: unblock,
 				blockingRecvCh: make(chan string, 4),
 			}
-			addr := startBlockingCancelTestServer(t, srv)
+			rdb := setupBlockingCancelClient(t, srv, tc.protocol, true)
 
-			rdb := newBlockingCancelClient(addr, 2, true)
-			defer rdb.Close()
-
-			if err := rdb.Ping(context.Background()).Err(); err != nil {
-				t.Fatalf("warmup PING failed: %v", err)
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if tc.deadline > 0 {
+				ctx, cancel = context.WithTimeout(context.Background(), tc.deadline)
+			} else {
+				ctx, cancel = context.WithCancel(context.Background())
 			}
-
-			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
 			err := awaitErr(t, time.Second, func() error {
@@ -338,62 +262,20 @@ func TestBlockingCommandPureCancelVariants(t *testing.T) {
 					cancel()
 				}()
 				return tc.run(ctx, rdb)
-			}, func() {
-				srv.closeAll()
-			})
+			}, srv.closeAll)
 			if err != context.Canceled {
 				t.Fatalf("%s err = %v (%T), want context.Canceled", tc.name, err, err)
 			}
 			if got := srv.blockingCmds.Load(); got != 1 {
-				t.Fatalf("%s sent %d times, want 1", tc.name, got)
+				t.Fatalf("%s sent %d times, want 1 (must not retry after write)", tc.name, got)
 			}
 			if err := rdb.Ping(context.Background()).Err(); err != nil {
 				t.Fatalf("follow-up PING failed: %v", err)
 			}
 			if got := srv.dials.Load(); got != 2 {
-				t.Fatalf("dials = %d, want 2", got)
+				t.Fatalf("dials = %d, want 2 (cancelled conn must not be reused)", got)
 			}
 		})
-	}
-}
-
-func TestBlockingCommandEarlyCancelWithDeadlineContext(t *testing.T) {
-	unblock := make(chan struct{})
-	defer close(unblock)
-
-	srv := &blockingCancelTestServer{
-		blockingWaitCh: unblock,
-		blockingRecvCh: make(chan string, 4),
-	}
-	addr := startBlockingCancelTestServer(t, srv)
-
-	rdb := newBlockingCancelClient(addr, 2, true)
-	defer rdb.Close()
-
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		t.Fatalf("warmup PING failed: %v", err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	err := awaitErr(t, time.Second, func() error {
-		go func() {
-			<-srv.blockingRecvCh
-			cancel()
-		}()
-		return rdb.BLPop(ctx, 0, "k").Err()
-	}, func() {
-		srv.closeAll()
-	})
-	if err != context.Canceled {
-		t.Fatalf("early cancel on deadline ctx returned %v, want context.Canceled", err)
-	}
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		t.Fatalf("follow-up PING failed: %v", err)
-	}
-	if got := srv.dials.Load(); got != 2 {
-		t.Fatalf("dials = %d, want 2", got)
 	}
 }
 
@@ -457,223 +339,254 @@ func (c *cancelAfterReadConn) Read(b []byte) (int, error) {
 	return n, err
 }
 
-func TestBlockingCommandCancelStopRaceDeterministic(t *testing.T) {
-	cases := []struct {
-		name      string
-		reply     string
-		wantErr   error
-		wantSlice []string
-	}{
-		{
-			name:      "ValueReply",
-			reply:     "*2\r\n$1\r\nk\r\n$1\r\nv\r\n",
-			wantErr:   nil,
-			wantSlice: []string{"k", "v"},
-		},
-		{
-			name:    "NilReply",
-			reply:   "$-1\r\n",
-			wantErr: Nil,
-		},
-	}
+func newCancelAfterReadDialer() (
+	dial func(ctx context.Context, network, addr string) (net.Conn, error),
+	firstConn func() *cancelAfterReadConn,
+	dialCount *atomic.Int32,
+) {
+	var mu sync.Mutex
+	var first *cancelAfterReadConn
+	var count atomic.Int32
+	base := &net.Dialer{}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := &blockingCancelTestServer{
-				blockingReply: tc.reply,
-			}
-			addr := startBlockingCancelTestServer(t, srv)
-
-			var mu sync.Mutex
-			var wrapped *cancelAfterReadConn
-			dialer := &net.Dialer{}
-
-			rdb := NewClient(&Options{
-				Addr:                  addr,
-				Protocol:              2,
-				DisableIdentity:       true,
-				PoolSize:              1,
-				MaxRetries:            3,
-				ReadTimeout:           5 * time.Second,
-				WriteTimeout:          2 * time.Second,
-				ContextTimeoutEnabled: true,
-				Dialer: func(ctx context.Context, network, address string) (net.Conn, error) {
-					nc, err := dialer.DialContext(ctx, network, address)
-					if err != nil {
-						return nil, err
-					}
-					w := &cancelAfterReadConn{Conn: nc}
-					mu.Lock()
-					if wrapped == nil {
-						wrapped = w
-					}
-					mu.Unlock()
-					return w, nil
-				},
-			})
-			defer rdb.Close()
-
-			// Warm up the pool so we hold the first wrapped conn.
-			if err := rdb.Ping(context.Background()).Err(); err != nil {
-				t.Fatalf("warmup PING failed: %v", err)
-			}
-			if got := srv.dials.Load(); got != 1 {
-				t.Fatalf("dials after warmup = %d, want 1", got)
-			}
-
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
+	dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+		nc, err := base.DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		w := &cancelAfterReadConn{Conn: nc}
+		if count.Add(1) == 1 {
 			mu.Lock()
-			firstConn := wrapped
+			first = w
 			mu.Unlock()
-			firstConn.arm(cancel)
-
-			got, err := rdb.BLPop(ctx, 0, "k").Result()
-			if err != tc.wantErr {
-				t.Fatalf("BLPop err = %v, want %v (must preserve completed reply on stop() race)", err, tc.wantErr)
-			}
-			if tc.wantErr == nil {
-				if len(got) != len(tc.wantSlice) || got[0] != tc.wantSlice[0] || got[1] != tc.wantSlice[1] {
-					t.Fatalf("BLPop result = %v, want %v", got, tc.wantSlice)
-				}
-			}
-			if !firstConn.pastDeadlineSet.Load() {
-				t.Fatalf("expected cancel AfterFunc to set an expired read deadline before returning reply")
-			}
-
-			// Even though the reply succeeded, stop() returned false so the
-			// deadline-poisoned connection must be removed and not reused.
-			if err := rdb.Ping(context.Background()).Err(); err != nil {
-				t.Fatalf("follow-up PING failed: %v", err)
-			}
-			if got := srv.dials.Load(); got != 2 {
-				t.Fatalf("dials after stop() race + PING = %d, want 2 (poisoned conn must be removed)", got)
-			}
-		})
+		}
+		return w, nil
 	}
+	firstConn = func() *cancelAfterReadConn {
+		mu.Lock()
+		defer mu.Unlock()
+		return first
+	}
+	return dial, firstConn, &count
 }
 
-func TestBlockingCommandCancelStopRaceConcurrent(t *testing.T) {
-	srv := &blockingCancelTestServer{
-		blockingReply: "*2\r\n$1\r\nk\r\n$1\r\nv\r\n",
-		blockingDelay: 200 * time.Microsecond,
-	}
-	addr := startBlockingCancelTestServer(t, srv)
+func TestBlockingCommandCancelStopRace(t *testing.T) {
+	t.Run("Pool", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			reply     string
+			wantErr   error
+			wantSlice []string
+		}{
+			{
+				name:      "ValueReply",
+				reply:     "*2\r\n$1\r\nk\r\n$1\r\nv\r\n",
+				wantErr:   nil,
+				wantSlice: []string{"k", "v"},
+			},
+			{
+				name:    "NilReply",
+				reply:   "$-1\r\n",
+				wantErr: Nil,
+			},
+		}
 
-	rdb := newBlockingCancelClient(addr, 2, true)
-	defer rdb.Close()
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := &blockingCancelTestServer{blockingReply: tc.reply}
+				addr := startBlockingCancelTestServer(t, srv)
+				dial, firstConn, _ := newCancelAfterReadDialer()
 
-	for i := 0; i < 60; i++ {
+				rdb := NewClient(&Options{
+					Addr:                  addr,
+					Protocol:              2,
+					DisableIdentity:       true,
+					PoolSize:              1,
+					MaxRetries:            3,
+					ReadTimeout:           5 * time.Second,
+					WriteTimeout:          2 * time.Second,
+					ContextTimeoutEnabled: true,
+					Dialer:                dial,
+				})
+				defer rdb.Close()
+
+				if err := rdb.Ping(context.Background()).Err(); err != nil {
+					t.Fatalf("warmup PING failed: %v", err)
+				}
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				firstConn().arm(cancel)
+
+				got, err := rdb.BLPop(ctx, 0, "k").Result()
+				if err != tc.wantErr {
+					t.Fatalf("BLPop err = %v, want %v (must preserve completed reply on stop() race)", err, tc.wantErr)
+				}
+				if tc.wantErr == nil && (len(got) != len(tc.wantSlice) || got[0] != tc.wantSlice[0] || got[1] != tc.wantSlice[1]) {
+					t.Fatalf("BLPop result = %v, want %v", got, tc.wantSlice)
+				}
+				if !firstConn().pastDeadlineSet.Load() {
+					t.Fatalf("expected cancel AfterFunc to set an expired read deadline before returning reply")
+				}
+				if err := rdb.Ping(context.Background()).Err(); err != nil {
+					t.Fatalf("follow-up PING failed: %v", err)
+				}
+				if got := srv.dials.Load(); got != 2 {
+					t.Fatalf("dials after stop() race + PING = %d, want 2 (poisoned conn must be removed)", got)
+				}
+			})
+		}
+	})
+
+	t.Run("OnConnectSingleConnPool", func(t *testing.T) {
+		srv := &blockingCancelTestServer{blockingReply: "*2\r\n$1\r\nk\r\n$1\r\nv\r\n"}
+		addr := startBlockingCancelTestServer(t, srv)
+		dial, firstConn, dialCount := newCancelAfterReadDialer()
+
+		var onConnectErr error
+		var onConnectVal []string
+		rdb := NewClient(&Options{
+			Addr:                  addr,
+			Protocol:              2,
+			DisableIdentity:       true,
+			PoolSize:              1,
+			MaxRetries:            -1,
+			ReadTimeout:           -2, // skip SetReadDeadline on ordinary reads
+			WriteTimeout:          2 * time.Second,
+			ContextTimeoutEnabled: true,
+			Dialer:                dial,
+			OnConnect: func(ctx context.Context, cn *Conn) error {
+				if dialCount.Load() != 1 {
+					return nil
+				}
+				childCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				firstConn().arm(cancel)
+				onConnectVal, onConnectErr = cn.BLPop(childCtx, 0, "k").Result()
+				return nil
+			},
+		})
+		defer rdb.Close()
+
+		// Even though OnConnect got the reply and returned nil, the underlying
+		// SingleConnPool socket must be retired rather than reused under ReadTimeout: -2.
+		err := rdb.Get(context.Background(), "first").Err()
+		if onConnectErr != nil || len(onConnectVal) != 2 || onConnectVal[0] != "k" || onConnectVal[1] != "v" {
+			t.Fatalf("OnConnect BLPop = %v, %v; want [k v], nil", onConnectVal, onConnectErr)
+		}
+		if !firstConn().pastDeadlineSet.Load() {
+			t.Fatalf("expected OnConnect cancel AfterFunc to set an expired read deadline")
+		}
+		if err == nil {
+			t.Fatalf("expected initial GET on retired OnConnect socket to fail instead of reusing poisoned conn")
+		}
+
+		got, err := rdb.Get(context.Background(), "second").Result()
+		if err != nil || got != "second" {
+			t.Fatalf("follow-up GET = %q, %v; want \"second\", nil", got, err)
+		}
+		if got := srv.dials.Load(); got != 2 {
+			t.Fatalf("dials = %d, want 2 (OnConnect poisoned socket must be retired)", got)
+		}
+	})
+
+	t.Run("Concurrent", func(t *testing.T) {
+		srv := &blockingCancelTestServer{
+			blockingReply: "*2\r\n$1\r\nk\r\n$1\r\nv\r\n",
+			blockingDelay: 200 * time.Microsecond,
+		}
+		rdb := setupBlockingCancelClient(t, srv, 2, true)
+
+		for i := 0; i < 60; i++ {
+			ctx, cancel := context.WithCancel(context.Background())
+			delay := time.Duration(i%5) * 100 * time.Microsecond
+			go func() {
+				time.Sleep(delay)
+				cancel()
+			}()
+
+			val, err := rdb.BLPop(ctx, 0, "k").Result()
+			cancel()
+
+			switch {
+			case err == nil:
+				if len(val) != 2 || val[0] != "k" || val[1] != "v" {
+					t.Fatalf("iter %d: unexpected BLPop value %v", i, val)
+				}
+			case err == context.Canceled:
+			default:
+				t.Fatalf("iter %d: unexpected BLPop err = %v (%T)", i, err, err)
+			}
+
+			got, err := rdb.Get(context.Background(), "health").Result()
+			if err != nil || got != "health" {
+				t.Fatalf("iter %d: follow-up GET = %q, %v; want \"health\", nil", i, got, err)
+			}
+		}
+	})
+}
+
+func TestBlockingCommandUnaffectedPaths(t *testing.T) {
+	t.Run("ContextTimeoutDisabled", func(t *testing.T) {
+		srv := &blockingCancelTestServer{
+			blockingDelay:  60 * time.Millisecond,
+			blockingRecvCh: make(chan string, 4),
+		}
+		rdb := setupBlockingCancelClient(t, srv, 2, false)
+
 		ctx, cancel := context.WithCancel(context.Background())
-		delay := time.Duration(i%5) * 100 * time.Microsecond
+		defer cancel()
 		go func() {
-			time.Sleep(delay)
+			<-srv.blockingRecvCh
 			cancel()
 		}()
 
-		val, err := rdb.BLPop(ctx, 0, "k").Result()
-		cancel()
-
-		switch {
-		case err == nil:
-			if len(val) != 2 || val[0] != "k" || val[1] != "v" {
-				t.Fatalf("iter %d: unexpected BLPop value %v", i, val)
-			}
-		case err == context.Canceled:
-			// Expected when cancellation wins.
-		default:
-			t.Fatalf("iter %d: unexpected BLPop err = %v (%T)", i, err, err)
+		got, err := rdb.BLPop(ctx, 2*time.Second, "k").Result()
+		if err != nil || len(got) != 2 || got[0] != "k" || got[1] != "v" {
+			t.Fatalf("ContextTimeoutEnabled=false: BLPop = %v, %v; want [k v], nil", got, err)
 		}
-
-		// Verify pool health: next command must always get its own clean reply
-		// (never a leftover reply or a poisoned deadline).
-		got, err := rdb.Get(context.Background(), "health").Result()
-		if err != nil || got != "health" {
-			t.Fatalf("iter %d: follow-up GET = %q, %v; want \"health\", nil", i, got, err)
+		if err := rdb.Ping(context.Background()).Err(); err != nil {
+			t.Fatalf("follow-up PING failed: %v", err)
 		}
-	}
-}
-
-func TestBlockingCommandContextTimeoutDisabledUnaffected(t *testing.T) {
-	srv := &blockingCancelTestServer{
-		blockingDelay:  60 * time.Millisecond,
-		blockingRecvCh: make(chan string, 4),
-	}
-	addr := startBlockingCancelTestServer(t, srv)
-
-	rdb := newBlockingCancelClient(addr, 2, false)
-	defer rdb.Close()
-
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		t.Fatalf("warmup PING failed: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
-		<-srv.blockingRecvCh
-		cancel()
-	}()
-
-	got, err := rdb.BLPop(ctx, 2*time.Second, "k").Result()
-	if err != nil {
-		t.Fatalf("ContextTimeoutEnabled=false: BLPop err = %v, want nil (must be unaffected)", err)
-	}
-	if len(got) != 2 || got[0] != "k" || got[1] != "v" {
-		t.Fatalf("BLPop = %v, want [k v]", got)
-	}
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		t.Fatalf("follow-up PING failed: %v", err)
-	}
-	if got := srv.dials.Load(); got != 1 {
-		t.Fatalf("dials = %d, want 1 (conn should be reused when ContextTimeoutEnabled=false)", got)
-	}
-}
-
-func TestNonBlockingCommandPureCancelUnaffected(t *testing.T) {
-	srv := &blockingCancelTestServer{
-		nonBlockingWait: 60 * time.Millisecond,
-	}
-	recv := make(chan struct{}, 2)
-	srv.onCommand = func(cmd []string, _ net.Conn) (string, bool) {
-		if strings.ToUpper(cmd[0]) == "GET" {
-			select {
-			case recv <- struct{}{}:
-			default:
-			}
+		if got := srv.dials.Load(); got != 1 {
+			t.Fatalf("dials = %d, want 1 (conn should be reused when ContextTimeoutEnabled=false)", got)
 		}
-		return "", false
-	}
-	addr := startBlockingCancelTestServer(t, srv)
+	})
 
-	rdb := newBlockingCancelClient(addr, 2, true)
-	defer rdb.Close()
+	t.Run("NonBlockingPureCancel", func(t *testing.T) {
+		recv := make(chan struct{}, 2)
+		srv := &blockingCancelTestServer{
+			nonBlockingWait: 60 * time.Millisecond,
+			onCommand: func(cmd []string, _ net.Conn) (string, bool) {
+				if strings.ToUpper(cmd[0]) == "GET" {
+					select {
+					case recv <- struct{}{}:
+					default:
+					}
+				}
+				return "", false
+			},
+		}
+		rdb := setupBlockingCancelClient(t, srv, 2, true)
 
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		t.Fatalf("warmup PING failed: %v", err)
-	}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			<-recv
+			cancel()
+		}()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
-		<-recv
-		cancel()
-	}()
-
-	got, err := rdb.Get(ctx, "hello").Result()
-	if err != nil {
-		t.Fatalf("non-blocking GET with pure cancel err = %v, want nil (must be unaffected)", err)
-	}
-	if got != "hello" {
-		t.Fatalf("GET = %q, want %q", got, "hello")
-	}
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		t.Fatalf("follow-up PING failed: %v", err)
-	}
-	if got := srv.dials.Load(); got != 1 {
-		t.Fatalf("dials = %d, want 1 (non-blocking conn should be reused)", got)
-	}
+		got, err := rdb.Get(ctx, "hello").Result()
+		if err != nil || got != "hello" {
+			t.Fatalf("non-blocking GET with pure cancel = %q, %v; want \"hello\", nil", got, err)
+		}
+		if err := rdb.Ping(context.Background()).Err(); err != nil {
+			t.Fatalf("follow-up PING failed: %v", err)
+		}
+		if got := srv.dials.Load(); got != 1 {
+			t.Fatalf("dials = %d, want 1 (non-blocking conn should be reused)", got)
+		}
+	})
 }
 
 func TestBlockingCommandPureCancelStickyConn(t *testing.T) {
@@ -684,14 +597,10 @@ func TestBlockingCommandPureCancelStickyConn(t *testing.T) {
 		blockingWaitCh: unblock,
 		blockingRecvCh: make(chan string, 4),
 	}
-	addr := startBlockingCancelTestServer(t, srv)
-
-	rdb := newBlockingCancelClient(addr, 2, true)
-	defer rdb.Close()
+	rdb := setupBlockingCancelClient(t, srv, 2, true)
 
 	conn := rdb.Conn()
 	defer conn.Close()
-
 	if err := conn.Ping(context.Background()).Err(); err != nil {
 		t.Fatalf("warmup conn PING failed: %v", err)
 	}
@@ -705,14 +614,10 @@ func TestBlockingCommandPureCancelStickyConn(t *testing.T) {
 			cancel()
 		}()
 		return conn.BLPop(ctx, 0, "k").Err()
-	}, func() {
-		srv.closeAll()
-	})
+	}, srv.closeAll)
 	if err != context.Canceled {
 		t.Fatalf("Conn.BLPop(0) err = %v, want context.Canceled", err)
 	}
-
-	// StickyConnPool must mark the cancelled connection bad so it is not reused.
 	if err := conn.Ping(context.Background()).Err(); err == nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("follow-up Conn.Ping err = %v, want BadConnError wrapping context.Canceled", err)
 	}
@@ -720,20 +625,12 @@ func TestBlockingCommandPureCancelStickyConn(t *testing.T) {
 
 func TestBlockingCommandPreCanceledContextDoesNotSend(t *testing.T) {
 	srv := &blockingCancelTestServer{}
-	addr := startBlockingCancelTestServer(t, srv)
-
-	rdb := newBlockingCancelClient(addr, 2, true)
-	defer rdb.Close()
-
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		t.Fatalf("warmup PING failed: %v", err)
-	}
+	rdb := setupBlockingCancelClient(t, srv, 2, true)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err := rdb.BLPop(ctx, 0, "k").Err()
-	if !errors.Is(err, context.Canceled) {
+	if err := rdb.BLPop(ctx, 0, "k").Err(); !errors.Is(err, context.Canceled) {
 		t.Fatalf("BLPop with pre-canceled ctx err = %v, want context.Canceled", err)
 	}
 	if got := srv.blockingCmds.Load(); got != 0 {
@@ -745,17 +642,8 @@ func TestBlockingCommandNaturalDeadlinePreserved(t *testing.T) {
 	unblock := make(chan struct{})
 	defer close(unblock)
 
-	srv := &blockingCancelTestServer{
-		blockingWaitCh: unblock,
-	}
-	addr := startBlockingCancelTestServer(t, srv)
-
-	rdb := newBlockingCancelClient(addr, 2, true)
-	defer rdb.Close()
-
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		t.Fatalf("warmup PING failed: %v", err)
-	}
+	srv := &blockingCancelTestServer{blockingWaitCh: unblock}
+	rdb := setupBlockingCancelClient(t, srv, 2, true)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
@@ -773,86 +661,6 @@ func TestBlockingCommandNaturalDeadlinePreserved(t *testing.T) {
 	}
 	if got := srv.dials.Load(); got != 2 {
 		t.Fatalf("dials = %d, want 2 (timed-out blocking conn must be removed)", got)
-	}
-}
-
-func TestBlockingCommandCancelStopRaceOnConnectSingleConnPool(t *testing.T) {
-	srv := &blockingCancelTestServer{
-		blockingReply: "*2\r\n$1\r\nk\r\n$1\r\nv\r\n",
-	}
-	addr := startBlockingCancelTestServer(t, srv)
-
-	var mu sync.Mutex
-	var firstConn *cancelAfterReadConn
-	var dialCount atomic.Int32
-	var onConnectReplyErr error
-	var onConnectReplyVal []string
-	dialer := &net.Dialer{}
-
-	rdb := NewClient(&Options{
-		Addr:                  addr,
-		Protocol:              2,
-		DisableIdentity:       true,
-		PoolSize:              1,
-		MaxRetries:            -1,
-		ReadTimeout:           -2, // skip SetReadDeadline on ordinary reads
-		WriteTimeout:          2 * time.Second,
-		ContextTimeoutEnabled: true,
-		Dialer: func(ctx context.Context, network, address string) (net.Conn, error) {
-			nc, err := dialer.DialContext(ctx, network, address)
-			if err != nil {
-				return nil, err
-			}
-			w := &cancelAfterReadConn{Conn: nc}
-			if dialCount.Add(1) == 1 {
-				mu.Lock()
-				firstConn = w
-				mu.Unlock()
-			}
-			return w, nil
-		},
-		OnConnect: func(ctx context.Context, cn *Conn) error {
-			if dialCount.Load() != 1 {
-				return nil
-			}
-			childCtx, cancel := context.WithCancel(ctx)
-			defer cancel()
-
-			mu.Lock()
-			w := firstConn
-			mu.Unlock()
-			w.arm(cancel)
-
-			onConnectReplyVal, onConnectReplyErr = cn.BLPop(childCtx, 0, "k").Result()
-			return nil
-		},
-	})
-	defer rdb.Close()
-
-	// The first command initializes conn #1 whose OnConnect hits the stop() race.
-	// Even though OnConnect got the reply and returned nil, the underlying socket
-	// must be retired rather than handed to the parent with a poisoned deadline.
-	err := rdb.Get(context.Background(), "first").Err()
-	if onConnectReplyErr != nil || len(onConnectReplyVal) != 2 || onConnectReplyVal[0] != "k" || onConnectReplyVal[1] != "v" {
-		t.Fatalf("OnConnect BLPop = %v, %v; want [k v], nil", onConnectReplyVal, onConnectReplyErr)
-	}
-	mu.Lock()
-	w := firstConn
-	mu.Unlock()
-	if !w.pastDeadlineSet.Load() {
-		t.Fatalf("expected OnConnect cancel AfterFunc to set an expired read deadline")
-	}
-	if err == nil {
-		t.Fatalf("expected initial GET on retired OnConnect socket to fail instead of reusing poisoned conn")
-	}
-
-	// Next command must dial a fresh healthy connection and succeed under ReadTimeout: -2.
-	got, err := rdb.Get(context.Background(), "second").Result()
-	if err != nil || got != "second" {
-		t.Fatalf("follow-up GET = %q, %v; want \"second\", nil", got, err)
-	}
-	if got := srv.dials.Load(); got != 2 {
-		t.Fatalf("dials = %d, want 2 (OnConnect poisoned socket must be retired)", got)
 	}
 }
 
@@ -898,8 +706,9 @@ func (c *memReplyConn) SetDeadline(time.Time) error      { return nil }
 func (c *memReplyConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *memReplyConn) SetWriteDeadline(time.Time) error { return nil }
 
-func newBenchClient(reply string) *Client {
-	return NewClient(&Options{
+func benchProcess(b *testing.B, reply string, withCancel bool, run func(context.Context, *Client) error) {
+	b.Helper()
+	rdb := NewClient(&Options{
 		Addr:                  "127.0.0.1:6379",
 		Protocol:              2,
 		DisableIdentity:       true,
@@ -912,53 +721,46 @@ func newBenchClient(reply string) *Client {
 			return &memReplyConn{reply: []byte(reply)}, nil
 		},
 	})
+	defer rdb.Close()
+
+	ctx := context.Background()
+	if withCancel {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+	}
+	if err := run(ctx, rdb); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := run(ctx, rdb); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 func BenchmarkProcessNonBlockingBackground(b *testing.B) {
-	rdb := newBenchClient("$2\r\nok\r\n")
-	defer rdb.Close()
-	ctx := context.Background()
-	if err := rdb.Get(ctx, "k").Err(); err != nil {
-		b.Fatal(err)
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := rdb.Get(ctx, "k").Err(); err != nil {
-			b.Fatal(err)
-		}
-	}
+	benchProcess(b, "$2\r\nok\r\n", false, func(ctx context.Context, rdb *Client) error {
+		return rdb.Get(ctx, "k").Err()
+	})
 }
 
 func BenchmarkProcessNonBlockingWithCancel(b *testing.B) {
-	rdb := newBenchClient("$2\r\nok\r\n")
-	defer rdb.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := rdb.Get(ctx, "k").Err(); err != nil {
-		b.Fatal(err)
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := rdb.Get(ctx, "k").Err(); err != nil {
-			b.Fatal(err)
-		}
-	}
+	benchProcess(b, "$2\r\nok\r\n", true, func(ctx context.Context, rdb *Client) error {
+		return rdb.Get(ctx, "k").Err()
+	})
 }
 
 func BenchmarkProcessBlockingBackground(b *testing.B) {
-	rdb := newBenchClient("*2\r\n$1\r\nk\r\n$1\r\nv\r\n")
-	defer rdb.Close()
-	ctx := context.Background()
-	if err := rdb.BLPop(ctx, 0, "k").Err(); err != nil {
-		b.Fatal(err)
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := rdb.BLPop(ctx, 0, "k").Err(); err != nil {
-			b.Fatal(err)
-		}
-	}
+	benchProcess(b, "*2\r\n$1\r\nk\r\n$1\r\nv\r\n", false, func(ctx context.Context, rdb *Client) error {
+		return rdb.BLPop(ctx, 0, "k").Err()
+	})
+}
+
+func BenchmarkProcessBlockingWithCancel(b *testing.B) {
+	benchProcess(b, "*2\r\n$1\r\nk\r\n$1\r\nv\r\n", true, func(ctx context.Context, rdb *Client) error {
+		return rdb.BLPop(ctx, 0, "k").Err()
+	})
 }
