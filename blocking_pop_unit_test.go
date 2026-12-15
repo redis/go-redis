@@ -13,13 +13,36 @@ func TestBlockingPopTimeoutArgs(t *testing.T) {
 	c := captureCmdable(&captured)
 	commands := []struct {
 		name string
+		// pos is the index of the timeout argument; -1 means the last argument.
+		pos  int
 		call func(time.Duration) Cmder
 	}{
-		{"BLMPop", func(timeout time.Duration) Cmder {
+		{"BLMPop", 1, func(timeout time.Duration) Cmder {
 			return c.BLMPop(ctx, timeout, "left", 1, "key")
 		}},
-		{"BZMPop", func(timeout time.Duration) Cmder {
+		{"BZMPop", 1, func(timeout time.Duration) Cmder {
 			return c.BZMPop(ctx, timeout, "min", 1, "key")
+		}},
+		{"BLPop", -1, func(timeout time.Duration) Cmder {
+			return c.BLPop(ctx, timeout, "key1", "key2")
+		}},
+		{"BRPop", -1, func(timeout time.Duration) Cmder {
+			return c.BRPop(ctx, timeout, "key1", "key2")
+		}},
+		{"BRPopLPush", -1, func(timeout time.Duration) Cmder {
+			return c.BRPopLPush(ctx, "src", "dst", timeout)
+		}},
+		{"BLMove", -1, func(timeout time.Duration) Cmder {
+			return c.BLMove(ctx, "src", "dst", "left", "right", timeout)
+		}},
+		{"BLMoveM", 5, func(timeout time.Duration) Cmder {
+			return c.BLMoveM(ctx, "src", "dst", "left", "right", timeout, LMoveMArgs{})
+		}},
+		{"BZPopMax", -1, func(timeout time.Duration) Cmder {
+			return c.BZPopMax(ctx, timeout, "key1", "key2")
+		}},
+		{"BZPopMin", -1, func(timeout time.Duration) Cmder {
+			return c.BZPopMin(ctx, timeout, "key1", "key2")
 		}},
 	}
 	tests := []struct {
@@ -35,8 +58,12 @@ func TestBlockingPopTimeoutArgs(t *testing.T) {
 	for _, command := range commands {
 		for _, tt := range tests {
 			t.Run(command.name+"/"+tt.timeout.String(), func(t *testing.T) {
-				cmd := command.call(tt.timeout)
-				if got := fmt.Sprint(cmd.Args()[1]); got != tt.want {
+				args := command.call(tt.timeout).Args()
+				pos := command.pos
+				if pos < 0 {
+					pos = len(args) - 1
+				}
+				if got := fmt.Sprint(args[pos]); got != tt.want {
 					t.Errorf("timeout argument = %q, want %q", got, tt.want)
 				}
 			})

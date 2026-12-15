@@ -992,7 +992,7 @@ func (fd *fdEngine) submitToken(ctx context.Context, cmd Cmder, token fdOutcomeT
 	// With process hooks installed, run the chain on a per-command host goroutine
 	// (see hostHook). Hooks are added before the client serves traffic, so the host
 	// loads live hook state like the synchronous path. hookCount is one atomic load.
-	if fd.ap.pipeliner.hookCount() > 0 {
+	if fd.hasHooks() {
 		hookDone = make(chan struct{})
 	}
 	// Hook-free blocking face: the batch is a single-waiter completion signal
@@ -1097,8 +1097,18 @@ func (fd *fdEngine) submitToken(ctx context.Context, cmd Cmder, token fdOutcomeT
 	}
 }
 
+// hasHooks reports whether commands need a hook host: the client has process
+// hooks, or the owner does (fdOuterHooks).
+func (fd *fdEngine) hasHooks() bool {
+	if fd.ap.pipeliner.hookCount() > 0 {
+		return true
+	}
+	outer := fd.ap.config.fdOuterHooks
+	return outer != nil && outer.hookCount() > 0
+}
+
 // hostHook runs the user process-hook chain for one full-duplex command on its
-// own goroutine, started only when hookCount()>0. The chain starts at ≈ submit
+// own goroutine, started only when hasHooks(). The chain starts at ≈ submit
 // time and its next() blocks until the reader (or a failure/close path) signals
 // hookDone, so an observing hook spans the command's real write→reply latency and
 // a hook that rewrites the result is honored before the waiter wakes. Each
@@ -1149,12 +1159,30 @@ func (fd *fdEngine) hostHook(ctx context.Context, cmd Cmder, b *apBatch, hookDon
 			b.close()
 		}
 	}()
-	err := fd.ap.pipeliner.withProcessHook(ctx, cmd, func(context.Context, Cmder) error {
+	wait := func(context.Context, Cmder) error {
 		<-hookDone // reply landed (or the command was failed)
 		awaited = true
 		return cmd.rawErr() // direct read: cmd.Err() would await batch.done, which
 		//                     this goroutine itself closes below → self-deadlock.
-	})
+	}
+	var err error
+	if outer := fd.ap.config.fdOuterHooks; outer != nil {
+		// Cluster child: the ClusterClient's hooks wrap the node client's.
+		err = outer.withProcessHook(ctx, cmd, func(ctx context.Context, cmd Cmder) error {
+			nodeErr := fd.ap.pipeliner.withProcessHook(ctx, cmd, wait)
+			// A node hook that short-circuited left the reader writing into
+			// cmd. Wait for it, and publish the node chain's result, so an
+			// outer hook that reads cmd.Err() sees a settled command.
+			if !awaited {
+				<-hookDone
+				awaited = true
+				fdSetErrSafe(cmd, nodeErr)
+			}
+			return nodeErr
+		})
+	} else {
+		err = fd.ap.pipeliner.withProcessHook(ctx, cmd, wait)
+	}
 	// A hook that SHORT-CIRCUITS (returns without calling next) never received
 	// hookDone, but the command is already on the wire and the reader will still
 	// write into cmd: await that before releasing the caller. The command still
@@ -1630,8 +1658,12 @@ func (fd *fdEngine) run() {
 				// failed those).
 				fd.rerouteReqs(bg, append(carry, fd.q.drainAll(nil)...), aerr)
 			} else {
+				// Take the backlog before failing the carry: failing it wakes
+				// those callers, and a command one of them submits next must
+				// wait for the next lease, not fail with this stale error.
+				backlog := fd.q.drainAll(nil)
 				fd.failReqs(carry, aerr)
-				fd.failQueue(aerr)
+				fd.failQueue(backlog, aerr)
 			}
 			carry = nil
 			leaseAttempts++
@@ -3698,24 +3730,21 @@ func (fd *fdEngine) flushReqsVia(bg context.Context, reqs []fdReq, maxRetries in
 	return nil
 }
 
-// failQueue fails every command currently buffered in fd.q with err WITHOUT
+// failQueue fails backlog, the commands drained from fd.q, with err WITHOUT
 // closing the engine (unlike takeQueue, the shutdown drain, which sets closed).
-// Used on fdLeaseErr, where the carry goes through failReqs and this drains the
-// accepted backlog — both halves emit the native error metric. The engine stays
-// alive, so a command submitted after this returns is served once the
-// server/pool recovers, or failed when the next lease exhausts its retries.
-// drainAll takes the whole backlog under the queue's lock, so a submit racing
-// this drain either lands before it (failed here) or after it (queued).
-func (fd *fdEngine) failQueue(err error) {
+// Used on fdLeaseErr, where the carry goes through failReqs and this fails the
+// accepted backlog — both halves emit the native error metric. The caller
+// drains fd.q BEFORE failing the carry, so a command submitted after that drain
+// (e.g. by a caller the carry's failure just woke) stays queued. The engine
+// stays alive, so such a command is served once the server/pool recovers, or
+// failed when the next lease exhausts its retries.
+func (fd *fdEngine) failQueue(backlog []fdReq, err error) {
 	rec := fd.recorder()
 	recordErrors := otel.Enabled(rec)
 	var errorType, statusCode string
 	var isInternal bool
 	classified := false
-	// drainAll takes the whole backlog under one lock, replacing the old
-	// drain-until-empty receive loop. The engine stays open, so a command
-	// submitted after this returns is queued normally.
-	for _, r := range fd.q.drainAll(nil) {
+	for _, r := range backlog {
 		// fdSetErrSafe: same hazard as failReqs — a panicking custom Cmder must
 		// not escape on the sole fd.run goroutine with no outer recover.
 		fdSetErrSafe(r.cmd, err)

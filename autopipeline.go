@@ -342,6 +342,11 @@ type AutoPipelineOptions struct {
 	// Never set by users (unexported).
 	fdOwnerRetries bool
 	fdRetryBudget  int
+	// fdOuterHooks is set internally by the cluster full-duplex router to the
+	// ClusterClient. Its process hooks run around each command of the child
+	// engine, outside the node client's own hooks, as on the plain cluster
+	// path. Never set by users (unexported).
+	fdOuterHooks fdHookChain
 
 	// NumShards is the number of independent queue+flusher shards the
 	// autopipeliner runs. 0 (the default) means auto: a single shard, which
@@ -615,6 +620,13 @@ type cmdableClient interface {
 	process(ctx context.Context, cmd Cmder) error
 }
 
+// fdHookChain is a client's process-hook chain, run by a full-duplex child
+// engine around its own client's chain (see AutoPipelineOptions.fdOuterHooks).
+type fdHookChain interface {
+	hookCount() int
+	withProcessHook(ctx context.Context, cmd Cmder, hook ProcessHook) error
+}
+
 // apBatch is the completion signal shared by every command flushed together.
 // Its done channel is closed exactly once, when the batch's pipeline has
 // executed. Closing one channel wakes all waiters in a single operation,
@@ -885,7 +897,7 @@ func (b *apBatch) close() {
 // failing the flush after the permit backstops (see
 // autoPipelinePermitBackstop) expire.
 func (ap *AutoPipeliner) armSelfDeadlockGuard() bool {
-	return ap.pipeliner.hookCount() > 0 || ap.config.contentSharded
+	return ap.pipeliner.hookCount() > 0 || ap.config.contentSharded || ap.config.fdOuterHooks != nil
 }
 
 func curGoroutineID() int64 {

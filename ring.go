@@ -911,8 +911,21 @@ func (c *Ring) cmdShard(cmd Cmder) (*ringShard, error) {
 	if pos == 0 {
 		return c.sharding.Random()
 	}
-	firstKey := cmd.stringArg(pos)
+	firstKey := ringRoutingKey(cmd, pos)
 	return c.sharding.GetByKey(firstKey)
+}
+
+// ringRoutingKey returns the argument whose hash selects the shard of cmd.
+// SCAN has no key: its first argument is the cursor, which changes on every
+// page and is valid only on the shard that returned it. Hashing it would send
+// the pages of one iteration to different shards, so SCAN hashes the empty key
+// and every page reaches one shard. A hash-tag MATCH moves the key position to
+// the pattern (see Scan) and still routes by it.
+func ringRoutingKey(cmd Cmder, pos int) string {
+	if pos == 1 && cmd.Name() == "scan" {
+		return ""
+	}
+	return cmd.stringArg(pos)
 }
 
 func (c *Ring) process(ctx context.Context, cmd Cmder) error {
@@ -1030,7 +1043,7 @@ func (c *Ring) generalProcessPipeline(
 		}
 		// The empty string is a valid key: hash it as cmdShard does, or the
 		// empty shard name sends the command to a random shard.
-		hash := c.sharding.Hash(cmd.stringArg(pos))
+		hash := c.sharding.Hash(ringRoutingKey(cmd, pos))
 		cmdsMap[hash] = append(cmdsMap[hash], cmd)
 	}
 
