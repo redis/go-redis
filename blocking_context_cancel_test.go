@@ -490,6 +490,64 @@ func TestBlockingCommandCancelStopRace(t *testing.T) {
 		}
 	})
 
+	t.Run("OnConnectCanceledBlockingSwallowed", func(t *testing.T) {
+		unblock := make(chan struct{})
+		var unblockOnce sync.Once
+		defer unblockOnce.Do(func() { close(unblock) })
+		srv := &blockingCancelTestServer{
+			blockingWaitCh: unblock,
+			blockingRecvCh: make(chan string, 4),
+			blockingReply:  ":99\r\n",
+		}
+		addr := startBlockingCancelTestServer(t, srv)
+
+		var dialCount atomic.Int32
+		var onConnectErr error
+		rdb := NewClient(&Options{
+			Addr:                  addr,
+			Protocol:              2,
+			DisableIdentity:       true,
+			PoolSize:              1,
+			MaxRetries:            -1,
+			ReadTimeout:           5 * time.Second,
+			WriteTimeout:          2 * time.Second,
+			ContextTimeoutEnabled: true,
+			OnConnect: func(ctx context.Context, cn *Conn) error {
+				if dialCount.Add(1) != 1 {
+					return nil
+				}
+				childCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				go func() {
+					<-srv.blockingRecvCh
+					cancel()
+				}()
+				onConnectErr = cn.Wait(childCtx, 1, 5*time.Second).Err()
+				// Release the server's late reply after cancel so a reused socket
+				// would deliver ":99" to the parent's next command.
+				unblockOnce.Do(func() { close(unblock) })
+				return nil
+			},
+		})
+		defer rdb.Close()
+
+		err := rdb.Get(context.Background(), "first").Err()
+		if !errors.Is(onConnectErr, context.Canceled) {
+			t.Fatalf("OnConnect WAIT err = %v, want context.Canceled", onConnectErr)
+		}
+		if err == nil {
+			t.Fatalf("expected initial GET to fail after OnConnect canceled blocking command (connPool.Removed)")
+		}
+
+		got, err := rdb.Get(context.Background(), "second").Result()
+		if err != nil || got != "second" {
+			t.Fatalf("follow-up GET = %q, %v; want \"second\", nil", got, err)
+		}
+		if got := srv.dials.Load(); got != 2 {
+			t.Fatalf("dials = %d, want 2 (dirty OnConnect socket must be retired)", got)
+		}
+	})
+
 	t.Run("Concurrent", func(t *testing.T) {
 		srv := &blockingCancelTestServer{
 			blockingReply: "*2\r\n$1\r\nk\r\n$1\r\nv\r\n",

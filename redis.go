@@ -1531,7 +1531,8 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 			cn.GetStateMachine().Transition(pool.StateClosed)
 			return initErr
 		}
-		if cn.IsClosed() {
+		if cn.IsClosed() || connPool.Removed() {
+			cn.GetStateMachine().Transition(pool.StateClosed)
 			return pool.ErrClosed
 		}
 	}
