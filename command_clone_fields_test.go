@@ -77,10 +77,28 @@ func TestCloneKeepsAllValueFields(t *testing.T) {
 
 	t.Run("FTSearchCmd", func(t *testing.T) {
 		cmd := newFTSearchCmd(ctx, nil)
-		cmd.SetVal(FTSearchResult{Total: 1, Docs: []Document{{ID: "doc:1", Error: Nil}}})
+		score, payload, sortKey := 0.75, "metadata", "$title"
+		cmd.SetVal(FTSearchResult{Total: 2, Docs: []Document{
+			{
+				ID: "doc:1", Score: &score, Payload: &payload, SortKey: &sortKey,
+				Fields: map[string]string{"title": "original"},
+			},
+			{ID: "doc:2", Error: Nil},
+		}})
 		got := cmd.Clone().(*FTSearchCmd).Val()
 		if !reflect.DeepEqual(got, cmd.Val()) {
-			t.Errorf("got %+v, want %+v", got, cmd.Val())
+			t.Fatalf("got %+v, want %+v", got, cmd.Val())
+		}
+		*got.Docs[0].Score = 0
+		*got.Docs[0].Payload = "changed"
+		*got.Docs[0].SortKey = "changed"
+		got.Docs[0].Fields["title"] = "changed"
+		original := cmd.Val().Docs[0]
+		if original.Fields["title"] != "original" {
+			t.Error("clone shares the fields map with the original")
+		}
+		if *original.Score != 0.75 || *original.Payload != "metadata" || *original.SortKey != "$title" {
+			t.Errorf("changing the clone changed the original: %v %q %q", *original.Score, *original.Payload, *original.SortKey)
 		}
 	})
 }
