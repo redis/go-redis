@@ -19,7 +19,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"weak"
 
 	"github.com/redis/go-redis/v9/auth"
 	"github.com/redis/go-redis/v9/internal"
@@ -2119,6 +2118,10 @@ type ClusterClient struct {
 	closeOnce sync.Once
 	closeErr  error
 	onClose   *onCloseHooks
+
+	// selfRef is the target of weak pointers and GC cleanups for this client
+	// (see weakClusterClient). It lives exactly as long as the client.
+	selfRef *clusterClientRef
 }
 
 // NewClusterClient returns a Redis Cluster client as described in
@@ -2172,6 +2175,7 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 		autopipelinerMu: &sync.Mutex{},
 		onClose:         &onCloseHooks{},
 	}
+	c.selfRef = &clusterClientRef{c: c}
 
 	// Every node client shares the cluster-wide fieldset registry, replicas
 	// included: a promoted replica's connections carry no prepared flags, so
@@ -2183,14 +2187,14 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 
 	c.state = newClusterStateHolder(c.loadState, opt.ClusterStateReloadInterval)
 	// The cluster owns one metadata store; node clients do not start workers.
-	weakClient := weak.Make(c)
+	clusterOwner := makeWeakClusterClient(c)
 	metadataConfig := opt.CommandMetadata
 	if opt.DisableRoutingPolicies {
 		// Disabled policy routing must not use live metadata or overrides.
 		metadataConfig = nil
 	}
 	c.cmdMeta = newCommandMetadataStoreForLive(metadataConfig, func(ctx context.Context) (commandMetadataFetchResult, error) {
-		owner := weakClient.Value()
+		owner := clusterOwner.Value()
 		if owner == nil {
 			return commandMetadataFetchResult{}, pool.ErrClosed
 		}
@@ -2198,7 +2202,7 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 		runtime.KeepAlive(owner)
 		return metadata, err
 	})
-	runtime.AddCleanup(c, func(store *commandMetadataStore) { store.signalStop() }, c.cmdMeta)
+	runtime.AddCleanup(c.selfRef, func(store *commandMetadataStore) { store.signalStop() }, c.cmdMeta)
 	opt.cscMetadataSource = c.cmdMeta
 	// Node callbacks remain dormant until a dynamic resolver requests live metadata.
 	c.nodes.onServerHello = c.cmdMeta.onClusterServerHelloReply
@@ -2229,7 +2233,7 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 	// When a node client receives a SMIGRATED notification, it should trigger
 	// cluster state reload on the parent ClusterClient
 	if opt.MaintNotificationsConfig != nil {
-		clusterWeak := weak.Make(c)
+		clusterWeak := makeWeakClusterClient(c)
 		c.nodes.OnNewNode(func(nodeClient *Client) {
 			manager := nodeClient.GetMaintNotificationsManager()
 			if manager != nil {

@@ -91,3 +91,44 @@ func TestNewFailoverClientSetsSelfRef(t *testing.T) {
 		t.Fatal("NewFailoverClient: want selfRef pointing to the client")
 	}
 }
+
+func TestWeakClusterClient(t *testing.T) {
+	if (weakClusterClient{}).Value() != nil {
+		t.Fatal("zero value: want nil")
+	}
+	if makeWeakClusterClient(&ClusterClient{}).Value() != nil {
+		t.Fatal("client without selfRef: want nil")
+	}
+
+	c := &ClusterClient{}
+	c.selfRef = &clusterClientRef{c: c}
+	w := makeWeakClusterClient(c)
+	runtime.GC()
+	runtime.GC()
+	if w.Value() != c {
+		t.Fatal("live cluster client: weak pointer must resolve to it")
+	}
+	runtime.KeepAlive(c)
+
+	// A collected client clears the weak pointer.
+	w = func() weakClusterClient {
+		c := &ClusterClient{}
+		c.selfRef = &clusterClientRef{c: c}
+		return makeWeakClusterClient(c)
+	}()
+	for i := 0; i < 20 && w.Value() != nil; i++ {
+		runtime.GC()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if w.Value() != nil {
+		t.Fatal("dropped cluster client: weak pointer must clear")
+	}
+}
+
+func TestNewClusterClientSetsSelfRef(t *testing.T) {
+	c := NewClusterClient(&ClusterOptions{Addrs: []string{"127.0.0.1:1"}})
+	defer c.Close()
+	if c.selfRef == nil || c.selfRef.c != c {
+		t.Fatal("NewClusterClient: want selfRef pointing to the client")
+	}
+}
