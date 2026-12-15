@@ -907,8 +907,8 @@ func (c *Ring) cmdShard(cmd Cmder) (*ringShard, error) {
 	}
 	// TODO: populate cmdsInfoCache lazily (via cmdsInfoCache.Get) so that
 	// the warm-cache branch in cmdFirstKeyPosWithInfo is reachable for Ring,
-	// mirroring how ClusterClient.cmdInfo works. For now pass nil
-	pos := cmdFirstKeyPosWithInfo(cmd, nil)
+	// mirroring how ClusterClient.cmdInfo works. For now ringKeyPos passes nil
+	pos := ringKeyPos(cmd)
 	if pos < 0 {
 		return nil, fmt.Errorf("redis: cannot determine the routing key for command %s", cmd.Name())
 	}
@@ -917,6 +917,18 @@ func (c *Ring) cmdShard(cmd Cmder) (*ringShard, error) {
 	}
 	firstKey := ringRoutingKey(cmd, pos)
 	return c.sharding.GetByKey(firstKey)
+}
+
+// ringKeyPos returns the position of the argument whose hash selects the
+// shard of cmd. PUBLISH has no key, so cmdFirstKeyPosWithInfo returns 0 and a
+// ClusterClient sends it to any node. Ring shards do not share messages:
+// Subscribe and Publish use the shard of the channel, so a PUBLISH sent with
+// Do or in a pipeline routes by its channel too.
+func ringKeyPos(cmd Cmder) int {
+	if cmd.Name() == "publish" && len(cmd.Args()) > 1 {
+		return 1
+	}
+	return cmdFirstKeyPosWithInfo(cmd, nil)
 }
 
 // ringRoutingKey returns the argument whose hash selects the shard of cmd.
@@ -1125,7 +1137,7 @@ func (c *Ring) generalProcessPipeline(
 	cmdsMap := make(map[string][]Cmder)
 
 	for _, cmd := range cmds {
-		pos := cmdFirstKeyPosWithInfo(cmd, nil)
+		pos := ringKeyPos(cmd)
 		if pos < 0 {
 			err := fmt.Errorf("redis: cannot determine the routing key for command %s", cmd.Name())
 			cmd.SetErr(err)
