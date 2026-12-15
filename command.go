@@ -5046,6 +5046,9 @@ type ScanCmd struct {
 	// clusterScan is the walk over the masters of a cluster SCAN, kept on the
 	// command because ScanIterator re-sends the same command for every page.
 	clusterScan *clusterScanState
+	// ringScan is the walk over the shards of a Ring SCAN, kept for the same
+	// reason.
+	ringScan *ringScanState
 }
 
 var _ Cmder = (*ScanCmd)(nil)
@@ -5068,7 +5071,7 @@ func (cmd *ScanCmd) SetVal(page []string, cursor uint64) {
 
 // more reports whether the iterator has more pages to fetch.
 func (cmd *ScanCmd) more() bool {
-	return cmd.cursor != 0 || cmd.clusterScan.pending()
+	return cmd.cursor != 0 || cmd.clusterScan.pending() || cmd.ringScan.pending()
 }
 
 func (cmd *ScanCmd) Val() (keys []string, cursor uint64) {
@@ -5122,7 +5125,8 @@ func (cmd *ScanCmd) Clone() Cmder {
 		page:    page,
 		cursor:  cmd.cursor,
 		process: cmd.process,
-		// clusterScan is not copied: a clone is a new command, not the same walk.
+		// clusterScan and ringScan are not copied: a clone is a new command, not
+		// the same walk.
 	}
 }
 
