@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9/internal/otel"
 	"github.com/redis/go-redis/v9/internal/pool"
 	"github.com/redis/go-redis/v9/maintnotifications"
 )
@@ -366,6 +367,53 @@ func TestFullDuplexInitDenialDoesNotSpill(t *testing.T) {
 				t.Fatalf("GET after Limiter recovery = %q, %v; want v, nil", got, err)
 			}
 		})
+	}
+}
+
+// TestFullDuplexLeaseFailureSparesLaterSubmit pins that a lease failure fails
+// only the backlog accepted before it. The error callback runs on the engine
+// goroutine while it fails the denied GET, so the GET it submits lands where a
+// caller woken by that failure submits its next command.
+func TestFullDuplexLeaseFailureSparesLaterSubmit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s := newCSCPolicyServer(t, nil)
+	br := &fakeBreaker{}
+	br.open.Store(true)
+	client := NewClient(&Options{
+		Addr:                     s.addr,
+		Protocol:                 3,
+		PoolSize:                 1,
+		PipelinePoolSize:         1,
+		MaxRetries:               -1,
+		Limiter:                  br,
+		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
+	})
+	defer client.Close()
+	ap, err := client.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{FullDuplex: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ap.Close()
+
+	type firstGet struct{}
+	var second *StringCmd
+	setTestErrorRecorder(func(cctx context.Context, _ string, _ *pool.Conn, _ string, _ bool, _ int) {
+		if cctx.Value(firstGet{}) != nil && second == nil {
+			br.open.Store(false)
+			second = ap.Get(ctx, "key")
+		}
+	})
+	defer otel.SetGlobalRecorder(nil)
+
+	if err := ap.Get(context.WithValue(ctx, firstGet{}, true), "key").Err(); err != errBreakerOpen {
+		t.Fatalf("GET error = %v, want the Limiter denial %v", err, errBreakerOpen)
+	}
+	if second == nil {
+		t.Fatal("the error callback did not run for the denied GET")
+	}
+	if got, err := second.Result(); err != nil || got != "v" {
+		t.Fatalf("GET submitted after the denial = %q, %v; want v, nil", got, err)
 	}
 }
 

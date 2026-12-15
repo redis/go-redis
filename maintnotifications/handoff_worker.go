@@ -178,6 +178,9 @@ func (hwm *handoffWorkerManager) onDemandWorker() {
 				}
 				// Clean up the request before exiting
 				hwm.pending.CompareAndDelete(request.ConnID, request.SeqID)
+				if hwm.poolHook != nil && hwm.poolHook.operationsManager != nil {
+					hwm.poolHook.operationsManager.UntrackOperationWithConnID(request.SeqID, request.ConnID)
+				}
 				return
 			default:
 				// Process the request
@@ -392,11 +395,23 @@ func (hwm *handoffWorkerManager) shutdownWorkers(ctx context.Context) error {
 		}
 	})
 
-	// Wait for workers to complete
+	// Wait for workers to complete, then drain any queued requests that were
+	// never picked up so their pending/MOVING tracking does not leak.
 	done := make(chan struct{})
 	go func() {
 		hwm.workerWg.Wait()
-		close(done)
+		for {
+			select {
+			case request := <-hwm.handoffQueue:
+				hwm.pending.CompareAndDelete(request.ConnID, request.SeqID)
+				if hwm.poolHook != nil && hwm.poolHook.operationsManager != nil {
+					hwm.poolHook.operationsManager.UntrackOperationWithConnID(request.SeqID, request.ConnID)
+				}
+			default:
+				close(done)
+				return
+			}
+		}
 	}()
 
 	select {

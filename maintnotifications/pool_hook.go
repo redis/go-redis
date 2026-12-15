@@ -154,6 +154,10 @@ func (ph *PoolHook) OnPut(ctx context.Context, conn *pool.Conn) (shouldPool bool
 	if err := ph.workerManager.queueHandoff(conn); err != nil {
 		// Failed to queue handoff, remove the connection
 		internal.Logger.Printf(ctx, "%s", logs.FailedToQueueHandoff(conn.GetID(), err))
+		// No worker will run to untrack this MOVING operation.
+		if ph.operationsManager != nil {
+			ph.operationsManager.UntrackOperationWithConnID(seqID, conn.GetID())
+		}
 		// Don't pool, remove connection, no error to caller
 		return false, true, nil
 	}
@@ -183,7 +187,15 @@ func (ph *PoolHook) OnPut(ctx context.Context, conn *pool.Conn) (shouldPool bool
 }
 
 func (ph *PoolHook) OnRemove(_ context.Context, conn *pool.Conn, _ error) {
-	if tracker, ok := ph.operationsManager.(maintNotificationsConnTracker); ok && conn != nil {
+	if conn == nil {
+		return
+	}
+	if ph.operationsManager != nil {
+		if shouldHandoff, endpoint, seqID := conn.GetHandoffInfo(); shouldHandoff || endpoint != "" {
+			ph.operationsManager.UntrackOperationWithConnID(seqID, conn.GetID())
+		}
+	}
+	if tracker, ok := ph.operationsManager.(maintNotificationsConnTracker); ok {
 		tracker.UntrackMaintNotificationsConn(conn.GetID())
 	}
 }
