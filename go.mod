@@ -6,8 +6,8 @@ require (
 	github.com/bsm/ginkgo/v2 v2.12.0
 	github.com/bsm/gomega v1.27.10
 	github.com/cespare/xxhash/v2 v2.3.0
-	github.com/zeebo/xxh3 v1.2.0
-	golang.org/x/sys v0.50.0
+	github.com/zeebo/xxh3 v1.2.0	
+  golang.org/x/sys v0.51.0
 )
 
 retract (
