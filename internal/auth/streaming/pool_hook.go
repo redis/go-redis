@@ -2,6 +2,7 @@ package streaming
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -284,14 +285,22 @@ func (r *ReAuthPoolHook) OnPut(_ context.Context, conn *pool.Conn) (bool, bool, 
 		r.shouldReAuthLock.Unlock()
 		go func() {
 			r.workers.AcquireBlocking()
+			acquired := false
+			scheduledCleared := false
+			var stateMachine *pool.ConnStateMachine
 			defer func() {
 				if rec := recover(); rec != nil {
 					// once again - safety first
 					internal.Logger.Printf(context.Background(), "panic in reauth worker: %v", rec)
 				}
-				r.scheduledLock.Lock()
-				delete(r.scheduledReAuth, connID)
-				r.scheduledLock.Unlock()
+				if !scheduledCleared {
+					r.scheduledLock.Lock()
+					delete(r.scheduledReAuth, connID)
+					r.scheduledLock.Unlock()
+				}
+				if acquired && stateMachine != nil {
+					_, _ = stateMachine.TryTransition([]pool.ConnState{pool.StateUnusable}, pool.StateIdle)
+				}
 				r.workers.Release()
 			}()
 			if conn.IsClosed() {
@@ -307,7 +316,7 @@ func (r *ReAuthPoolHook) OnPut(_ context.Context, conn *pool.Conn) (bool, bool, 
 			// We need to ensure the connection is IDLE (not IN_USE) before transitioning to UNUSABLE
 			// This prevents re-authentication from interfering with active commands
 			// Use AwaitAndTransition to wait for the connection to become IDLE
-			stateMachine := conn.GetStateMachine()
+			stateMachine = conn.GetStateMachine()
 			if stateMachine == nil {
 				// No state machine - should not happen, but handle gracefully
 				reAuthFn(pool.ErrConnUnusableTimeout)
@@ -317,20 +326,72 @@ func (r *ReAuthPoolHook) OnPut(_ context.Context, conn *pool.Conn) (bool, bool, 
 			// Use predefined slice to avoid allocation
 			_, err := stateMachine.AwaitAndTransition(ctx, pool.ValidFromIdle(), pool.StateUnusable)
 			if err != nil {
+				// Connection was closed while waiting for IDLE: do not report
+				// a spurious re-auth error for a dead connection.
+				if errors.Is(err, pool.ErrStateMachineClosed) || conn.IsClosed() {
+					return
+				}
 				// Timeout or other error occurred, cannot acquire connection
 				reAuthFn(err)
 				return
 			}
+			acquired = true
 
-			// safety first
-			if !conn.IsClosed() {
-				// Successfully acquired the connection, perform reauth
-				reAuthFn(nil)
+			// If a newer rotation arrived while waiting for a worker slot or
+			// for the connection to become IDLE, apply it directly instead of
+			// running superseded credentials first.
+			r.shouldReAuthLock.Lock()
+			if newer, hasNewer := r.shouldReAuth[connID]; hasNewer {
+				delete(r.shouldReAuth, connID)
+				reAuthFn = newer
+			}
+			r.shouldReAuthLock.Unlock()
+
+			for {
+				if !conn.IsClosed() {
+					// Isolate panics per rotation so a panicking callback neither
+					// wedges the connection in UNUSABLE nor drops a newer rotation.
+					func() {
+						defer func() {
+							if rec := recover(); rec != nil {
+								internal.Logger.Printf(context.Background(), "panic in reauth worker: %v", rec)
+							}
+						}()
+						reAuthFn(nil)
+					}()
+				}
+
+				// Atomically drain any newer rotation that arrived while this one ran,
+				// or clear scheduledReAuth BEFORE transitioning UNUSABLE -> IDLE so
+				// OnGet never spuriously rejects the freshly re-authenticated conn.
+				r.shouldReAuthLock.Lock()
+				r.scheduledLock.Lock()
+				if conn.IsClosed() {
+					delete(r.shouldReAuth, connID)
+					delete(r.scheduledReAuth, connID)
+					scheduledCleared = true
+					r.scheduledLock.Unlock()
+					r.shouldReAuthLock.Unlock()
+					break
+				}
+				if nextFn, hasNext := r.shouldReAuth[connID]; hasNext {
+					delete(r.shouldReAuth, connID)
+					r.scheduledLock.Unlock()
+					r.shouldReAuthLock.Unlock()
+					reAuthFn = nextFn
+					continue
+				}
+				delete(r.scheduledReAuth, connID)
+				scheduledCleared = true
+				r.scheduledLock.Unlock()
+				r.shouldReAuthLock.Unlock()
+				break
 			}
 
 			// Release the connection: UNUSABLE back to IDLE. A conn closed during
 			// reAuthFn (e.g. onAuthenticationErr after a rejected AUTH) stays CLOSED.
 			_, _ = stateMachine.TryTransition([]pool.ConnState{pool.StateUnusable}, pool.StateIdle)
+			acquired = false
 		}()
 	}
 
