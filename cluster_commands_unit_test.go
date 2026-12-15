@@ -282,8 +282,10 @@ func TestClusterSlotsRange_InvalidRange(t *testing.T) {
 					t.Errorf("range %d..%d: err = %q, want it to mention %q",
 						tc.min, tc.max, cmd.Err(), tc.errSub)
 				}
-				if captured != nil {
-					t.Errorf("range %d..%d: dispatched %v despite the error", tc.min, tc.max, captured.Args())
+				if captured == nil {
+					t.Errorf("range %d..%d: failed command was not reported to the process hook", tc.min, tc.max)
+				} else if captured.rawErr() == nil {
+					t.Errorf("range %d..%d: reported command has nil error", tc.min, tc.max)
 				}
 			})
 		}

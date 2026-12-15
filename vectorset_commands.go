@@ -330,6 +330,8 @@ func (c cmdable) VSetAttr(ctx context.Context, key, element string, attr interfa
 			// If marshalling fails, create the command and set the error; this command won't be executed.
 			cmd := NewBoolCmd(ctx, "vsetattr", key, element, "")
 			cmd.SetErr(err)
+			cmd.base().preFailed = true
+			_ = c(ctx, cmd)
 			return cmd
 		}
 		attrStr = string(bytes)

@@ -64,6 +64,8 @@ func (c *Client) HotKeysStart(ctx context.Context, args *HotKeysStartArgs) *Stat
 	if args == nil || len(args.Metrics) == 0 {
 		cmd := NewStatusCmd(ctx, cmdArgs...)
 		cmd.SetErr(ErrHotKeysNoMetrics)
+		cmd.base().preFailed = true
+		_ = c.Process(ctx, cmd)
 		return cmd
 	}
 

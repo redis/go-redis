@@ -1248,6 +1248,8 @@ func (c cmdable) FTAggregateWithArgs(ctx context.Context, index string, query st
 		if err := validateFTAggregateOptions(options); err != nil {
 			cmd := NewAggregateCmd(ctx, args...)
 			cmd.SetErr(err)
+			cmd.base().preFailed = true
+			_ = c(ctx, cmd)
 			return cmd
 		}
 		if options.Verbatim {
@@ -1285,6 +1287,8 @@ func (c cmdable) FTAggregateWithArgs(ctx context.Context, index string, query st
 				if err != nil {
 					cmd := NewAggregateCmd(ctx, args...)
 					cmd.SetErr(err)
+					cmd.base().preFailed = true
+					_ = c(ctx, cmd)
 					return cmd
 				}
 			}
@@ -1323,6 +1327,8 @@ func (c cmdable) FTAggregateWithArgs(ctx context.Context, index string, query st
 					if sortBy.Asc && sortBy.Desc {
 						cmd := NewAggregateCmd(ctx, args...)
 						cmd.SetErr(fmt.Errorf("FT.AGGREGATE: ASC and DESC are mutually exclusive"))
+						cmd.base().preFailed = true
+						_ = c(ctx, cmd)
 						return cmd
 					}
 					if sortBy.Asc {
@@ -1488,6 +1494,8 @@ func (c cmdable) FTCreate(ctx context.Context, index string, options *FTCreateOp
 		if options.OnHash && options.OnJSON {
 			cmd := NewStatusCmd(ctx, args...)
 			cmd.SetErr(fmt.Errorf("FT.CREATE: ON HASH and ON JSON are mutually exclusive"))
+			cmd.base().preFailed = true
+			_ = c(ctx, cmd)
 			return cmd
 		}
 		if options.Prefix != nil {
@@ -1542,6 +1550,8 @@ func (c cmdable) FTCreate(ctx context.Context, index string, options *FTCreateOp
 	if schema == nil {
 		cmd := NewStatusCmd(ctx, args...)
 		cmd.SetErr(fmt.Errorf("FT.CREATE: SCHEMA is required"))
+		cmd.base().preFailed = true
+		_ = c(ctx, cmd)
 		return cmd
 	}
 	args = append(args, "SCHEMA")
@@ -1549,6 +1559,8 @@ func (c cmdable) FTCreate(ctx context.Context, index string, options *FTCreateOp
 		if schema.FieldName == "" || schema.FieldType == SearchFieldTypeInvalid {
 			cmd := NewStatusCmd(ctx, args...)
 			cmd.SetErr(fmt.Errorf("FT.CREATE: SCHEMA FieldName and FieldType are required"))
+			cmd.base().preFailed = true
+			_ = c(ctx, cmd)
 			return cmd
 		}
 		args = append(args, schema.FieldName)
@@ -1560,6 +1572,8 @@ func (c cmdable) FTCreate(ctx context.Context, index string, options *FTCreateOp
 			if schema.FieldType != SearchFieldTypeVector {
 				cmd := NewStatusCmd(ctx, args...)
 				cmd.SetErr(fmt.Errorf("FT.CREATE: SCHEMA FieldType VECTOR is required for VectorArgs"))
+				cmd.base().preFailed = true
+				_ = c(ctx, cmd)
 				return cmd
 			}
 			// Check mutual exclusivity of vector options
@@ -1576,6 +1590,8 @@ func (c cmdable) FTCreate(ctx context.Context, index string, options *FTCreateOp
 			if optionCount != 1 {
 				cmd := NewStatusCmd(ctx, args...)
 				cmd.SetErr(fmt.Errorf("FT.CREATE: SCHEMA VectorArgs must have exactly one of FlatOptions, HNSWOptions, or VamanaOptions"))
+				cmd.base().preFailed = true
+				_ = c(ctx, cmd)
 				return cmd
 			}
 			if schema.VectorArgs.FlatOptions != nil {
@@ -1583,6 +1599,8 @@ func (c cmdable) FTCreate(ctx context.Context, index string, options *FTCreateOp
 				if schema.VectorArgs.FlatOptions.Type == "" || schema.VectorArgs.FlatOptions.Dim == 0 || schema.VectorArgs.FlatOptions.DistanceMetric == "" {
 					cmd := NewStatusCmd(ctx, args...)
 					cmd.SetErr(fmt.Errorf("FT.CREATE: Type, Dim and DistanceMetric are required for VECTOR FLAT"))
+					cmd.base().preFailed = true
+					_ = c(ctx, cmd)
 					return cmd
 				}
 				flatArgs := []interface{}{
@@ -1604,6 +1622,8 @@ func (c cmdable) FTCreate(ctx context.Context, index string, options *FTCreateOp
 				if schema.VectorArgs.HNSWOptions.Type == "" || schema.VectorArgs.HNSWOptions.Dim == 0 || schema.VectorArgs.HNSWOptions.DistanceMetric == "" {
 					cmd := NewStatusCmd(ctx, args...)
 					cmd.SetErr(fmt.Errorf("FT.CREATE: Type, Dim and DistanceMetric are required for VECTOR HNSW"))
+					cmd.base().preFailed = true
+					_ = c(ctx, cmd)
 					return cmd
 				}
 				hnswArgs := []interface{}{
@@ -1648,6 +1668,8 @@ func (c cmdable) FTCreate(ctx context.Context, index string, options *FTCreateOp
 				if schema.VectorArgs.VamanaOptions.Type == "" || schema.VectorArgs.VamanaOptions.Dim == 0 || schema.VectorArgs.VamanaOptions.DistanceMetric == "" {
 					cmd := NewStatusCmd(ctx, args...)
 					cmd.SetErr(fmt.Errorf("FT.CREATE: Type, Dim and DistanceMetric are required for VECTOR VAMANA"))
+					cmd.base().preFailed = true
+					_ = c(ctx, cmd)
 					return cmd
 				}
 				vamanaArgs := []interface{}{
@@ -1684,6 +1706,8 @@ func (c cmdable) FTCreate(ctx context.Context, index string, options *FTCreateOp
 			if schema.FieldType != SearchFieldTypeGeoShape {
 				cmd := NewStatusCmd(ctx, args...)
 				cmd.SetErr(fmt.Errorf("FT.CREATE: SCHEMA FieldType GEOSHAPE is required for GeoShapeFieldType"))
+				cmd.base().preFailed = true
+				_ = c(ctx, cmd)
 				return cmd
 			}
 			args = append(args, schema.GeoShapeFieldType)
@@ -3705,6 +3729,8 @@ func (c cmdable) FTSearchWithArgs(ctx context.Context, index string, query strin
 				if sortBy.Asc && sortBy.Desc {
 					cmd := newFTSearchCmd(ctx, options, args...)
 					cmd.SetErr(fmt.Errorf("FT.SEARCH: ASC and DESC are mutually exclusive"))
+					cmd.base().preFailed = true
+					_ = c(ctx, cmd)
 					return cmd
 				}
 				if sortBy.Asc {
@@ -4068,6 +4094,8 @@ func (c cmdable) FTHybridWithArgs(ctx context.Context, index string, options *FT
 			if err != nil {
 				cmd := newFTHybridCmd(ctx, options, args...)
 				cmd.SetErr(err)
+				cmd.base().preFailed = true
+				_ = c(ctx, cmd)
 				return cmd
 			}
 
@@ -4084,6 +4112,8 @@ func (c cmdable) FTHybridWithArgs(ctx context.Context, index string, options *FT
 			if vectorExpr.Rerank != FTRerankDefault && vectorExpr.Method == "" {
 				cmd := newFTHybridCmd(ctx, options, args...)
 				cmd.SetErr(fmt.Errorf("FT.HYBRID: RERANK requires a KNN or RANGE method"))
+				cmd.base().preFailed = true
+				_ = c(ctx, cmd)
 				return cmd
 			}
 			methodParams := vectorExpr.MethodParams
@@ -4095,11 +4125,15 @@ func (c cmdable) FTHybridWithArgs(ctx context.Context, index string, options *FT
 				if vectorExpr.Method != "KNN" {
 					cmd := newFTHybridCmd(ctx, options, args...)
 					cmd.SetErr(fmt.Errorf("FT.HYBRID: SHARD_K_RATIO requires KNN method"))
+					cmd.base().preFailed = true
+					_ = c(ctx, cmd)
 					return cmd
 				}
 				if vectorExpr.ShardKRatio < 0.1 || vectorExpr.ShardKRatio > 1.0 {
 					cmd := newFTHybridCmd(ctx, options, args...)
 					cmd.SetErr(fmt.Errorf("FT.HYBRID: SHARD_K_RATIO must be between 0.1 and 1.0"))
+					cmd.base().preFailed = true
+					_ = c(ctx, cmd)
 					return cmd
 				}
 				methodParams = append(append([]interface{}{}, methodParams...), "SHARD_K_RATIO", vectorExpr.ShardKRatio)
@@ -4192,6 +4226,8 @@ func (c cmdable) FTHybridWithArgs(ctx context.Context, index string, options *FT
 				if sortBy.Asc && sortBy.Desc {
 					cmd := newFTHybridCmd(ctx, options, args...)
 					cmd.SetErr(fmt.Errorf("FT.HYBRID: ASC and DESC are mutually exclusive"))
+					cmd.base().preFailed = true
+					_ = c(ctx, cmd)
 					return cmd
 				}
 				if sortBy.Asc {

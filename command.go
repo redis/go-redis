@@ -510,6 +510,12 @@ type baseCmd struct {
 	// before the command is handed to an execution path, never concurrently.
 	noRetry bool
 
+	// preFailed marks a command rejected by client-side argument validation
+	// before it was handed to an execution path. It is set by command builders
+	// (never concurrently) and distinguishes such a rejection from an error
+	// left on a command by an earlier execution or hook call.
+	preFailed bool
+
 	// ready, when non-nil, is the batch whose done channel closes once the
 	// command has executed. It is set only by the deferred (async)
 	// autopipeliner, which hands the command back to the caller before it
@@ -802,6 +808,7 @@ func (cmd *baseCmd) cloneBaseCmd() baseCmd {
 		_readTimeout: readTimeout,
 		cmdType:      cmd.cmdType,
 		noRetry:      cmd.noRetry,
+		preFailed:    cmd.preFailed,
 	}
 }
 

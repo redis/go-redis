@@ -152,8 +152,8 @@ func TestFTHybridWithArgsRejectsUnsupportedVectors(t *testing.T) {
 			if !strings.Contains(cmd.Err().Error(), tt.wantErr) {
 				t.Fatalf("expected error containing %q, got %q", tt.wantErr, cmd.Err().Error())
 			}
-			if m.lastCmd != nil {
-				t.Fatalf("expected command not to be executed")
+			if m.lastCmd == nil {
+				t.Fatalf("failed command was not reported to the process hook")
 			}
 		})
 	}

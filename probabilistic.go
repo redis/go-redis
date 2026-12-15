@@ -954,6 +954,8 @@ func (c cmdable) CMSInitByDimCellSize(ctx context.Context, key string, width, de
 	cmd := NewStatusCmd(ctx, args...)
 	if !isValidCMSCellSize(cellSize) {
 		cmd.SetErr(errCMSInvalidCellSize)
+		cmd.base().preFailed = true
+		_ = c(ctx, cmd)
 		return cmd
 	}
 	_ = c(ctx, cmd)
@@ -976,6 +978,8 @@ func (c cmdable) CMSInitByProbCellSize(ctx context.Context, key string, errorRat
 	cmd := NewStatusCmd(ctx, args...)
 	if !isValidCMSCellSize(cellSize) {
 		cmd.SetErr(errCMSInvalidCellSize)
+		cmd.base().preFailed = true
+		_ = c(ctx, cmd)
 		return cmd
 	}
 	_ = c(ctx, cmd)

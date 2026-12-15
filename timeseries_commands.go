@@ -826,6 +826,8 @@ func (c cmdable) TSRevRangeWithArgs(ctx context.Context, key string, fromTimesta
 		if err != nil {
 			cmd := newTSTimestampValueSliceCmd(ctx, args...)
 			cmd.SetErr(err)
+			cmd.base().preFailed = true
+			_ = c(ctx, cmd)
 			return cmd
 		}
 		if aggregationArg != "" {
@@ -888,6 +890,8 @@ func (c cmdable) TSRangeWithArgs(ctx context.Context, key string, fromTimestamp 
 		if err != nil {
 			cmd := newTSTimestampValueSliceCmd(ctx, args...)
 			cmd.SetErr(err)
+			cmd.base().preFailed = true
+			_ = c(ctx, cmd)
 			return cmd
 		}
 		if aggregationArg != "" {
@@ -1100,6 +1104,8 @@ func (c cmdable) TSMRangeWithArgs(ctx context.Context, fromTimestamp int, toTime
 		if err != nil {
 			cmd := NewMapStringSliceInterfaceCmd(ctx, args...)
 			cmd.SetErr(err)
+			cmd.base().preFailed = true
+			_ = c(ctx, cmd)
 			return cmd
 		}
 		multiAggregationCount = count
@@ -1127,11 +1133,15 @@ func (c cmdable) TSMRangeWithArgs(ctx context.Context, fromTimestamp int, toTime
 		if options.ExcludeEmpty && (options.GroupByLabel != nil || options.Reducer != nil) {
 			cmd := NewMapStringSliceInterfaceCmd(ctx, args...)
 			cmd.SetErr(errTSExcludeEmptyGroupBy)
+			cmd.base().preFailed = true
+			_ = c(ctx, cmd)
 			return cmd
 		}
 		if multiAggregationCount > 1 && (options.GroupByLabel != nil || options.Reducer != nil) {
 			cmd := NewMapStringSliceInterfaceCmd(ctx, args...)
 			cmd.SetErr(errTSMultiAggregationGroupBy)
+			cmd.base().preFailed = true
+			_ = c(ctx, cmd)
 			return cmd
 		}
 		if options.GroupByLabel != nil {
@@ -1197,6 +1207,8 @@ func (c cmdable) TSMRevRangeWithArgs(ctx context.Context, fromTimestamp int, toT
 		if err != nil {
 			cmd := NewMapStringSliceInterfaceCmd(ctx, args...)
 			cmd.SetErr(err)
+			cmd.base().preFailed = true
+			_ = c(ctx, cmd)
 			return cmd
 		}
 		multiAggregationCount = count
@@ -1224,11 +1236,15 @@ func (c cmdable) TSMRevRangeWithArgs(ctx context.Context, fromTimestamp int, toT
 		if options.ExcludeEmpty && (options.GroupByLabel != nil || options.Reducer != nil) {
 			cmd := NewMapStringSliceInterfaceCmd(ctx, args...)
 			cmd.SetErr(errTSExcludeEmptyGroupBy)
+			cmd.base().preFailed = true
+			_ = c(ctx, cmd)
 			return cmd
 		}
 		if multiAggregationCount > 1 && (options.GroupByLabel != nil || options.Reducer != nil) {
 			cmd := NewMapStringSliceInterfaceCmd(ctx, args...)
 			cmd.SetErr(errTSMultiAggregationGroupBy)
+			cmd.base().preFailed = true
+			_ = c(ctx, cmd)
 			return cmd
 		}
 		if options.GroupByLabel != nil {
@@ -1503,6 +1519,8 @@ func (c cmdable) TSNRangeWithArgs(ctx context.Context, keys []string, fromTimest
 		if err != nil {
 			cmd := newTSNRangePivotRowSliceCmd(ctx, args...)
 			cmd.SetErr(err)
+			cmd.base().preFailed = true
+			_ = c(ctx, cmd)
 			return cmd
 		}
 	}
@@ -1549,6 +1567,8 @@ func (c cmdable) TSNRevRangeWithArgs(ctx context.Context, keys []string, fromTim
 		if err != nil {
 			cmd := newTSNRangePivotRowSliceCmd(ctx, args...)
 			cmd.SetErr(err)
+			cmd.base().preFailed = true
+			_ = c(ctx, cmd)
 			return cmd
 		}
 	}

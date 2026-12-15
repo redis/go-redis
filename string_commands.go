@@ -116,6 +116,8 @@ func (c cmdable) DelExArgs(ctx context.Context, key string, a DelExArgs) *IntCmd
 			if a.MatchDigest == 0 {
 				cmd := NewIntCmd(ctx, args...)
 				cmd.SetErr(errZeroMatchDigest)
+				cmd.base().preFailed = true
+				_ = c(ctx, cmd)
 				return cmd
 			}
 			args = append(args, fmt.Sprintf("%016x", a.MatchDigest))
@@ -580,6 +582,8 @@ func (c cmdable) SetArgs(ctx context.Context, key string, value interface{}, a S
 			if a.MatchDigest == 0 {
 				cmd := NewStatusCmd(ctx, args...)
 				cmd.SetErr(errZeroMatchDigest)
+				cmd.base().preFailed = true
+				_ = c(ctx, cmd)
 				return cmd
 			}
 			args = append(args, fmt.Sprintf("%016x", a.MatchDigest))
