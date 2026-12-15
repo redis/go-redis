@@ -16,19 +16,32 @@ import (
 // PoolNameMain is the name used for the main connection pool in metrics.
 const PoolNameMain = "main"
 
+type retryTimerEntry struct {
+	timer   *time.Timer
+	request HandoffRequest
+}
+
 // handoffWorkerManager manages background workers and queue for connection handoffs
 type handoffWorkerManager struct {
 	// Event-driven handoff support
 	handoffQueue chan HandoffRequest // Queue for handoff requests
 	shutdown     chan struct{}       // Shutdown signal
+	shutdownDone chan struct{}       // Closed when workers, retries, and queue drain complete
 	shutdownOnce sync.Once           // Ensure clean shutdown
-	workerWg     sync.WaitGroup      // Track worker goroutines
+	workerWg     sync.WaitGroup      // Track worker goroutines and active retry callbacks
+	enqueueWg    sync.WaitGroup      // Track in-flight enqueueHandoff calls
+
+	// mu synchronizes shutdown transitions with worker spawning, enqueue
+	// admission, and pending retry timer tracking so WaitGroup.Add never
+	// races with WaitGroup.Wait and retry timers stop cleanly on shutdown.
+	mu          sync.RWMutex
+	isShutdown  bool
+	retryTimers map[*retryTimerEntry]struct{}
 
 	// On-demand worker management
-	maxWorkers     int
-	activeWorkers  atomic.Int32
-	workerTimeout  time.Duration // How long workers wait for work before exiting
-	workersScaling atomic.Bool
+	maxWorkers    int
+	activeWorkers atomic.Int32
+	workerTimeout time.Duration // How long workers wait for work before exiting
 
 	// Simple state tracking
 	pending sync.Map // map[uint64]int64 (connID -> seqID)
@@ -48,6 +61,8 @@ func newHandoffWorkerManager(config *Config, poolHook *PoolHook) *handoffWorkerM
 	return &handoffWorkerManager{
 		handoffQueue:          make(chan HandoffRequest, config.HandoffQueueSize),
 		shutdown:              make(chan struct{}),
+		shutdownDone:          make(chan struct{}),
+		retryTimers:           make(map[*retryTimerEntry]struct{}),
 		maxWorkers:            config.MaxWorkers,
 		activeWorkers:         atomic.Int32{},   // Start with no workers - create on demand
 		workerTimeout:         15 * time.Second, // Workers exit after 15s of inactivity
@@ -107,26 +122,16 @@ func (hwm *handoffWorkerManager) isHandoffSeqPending(connID uint64, seqID int64)
 // ensureWorkerAvailable ensures at least one worker is available to process requests
 // Creates a new worker if needed and under the max limit
 func (hwm *handoffWorkerManager) ensureWorkerAvailable() {
-	select {
-	case <-hwm.shutdown:
+	hwm.mu.Lock()
+	defer hwm.mu.Unlock()
+	if hwm.isShutdown {
 		return
-	default:
-		if hwm.workersScaling.CompareAndSwap(false, true) {
-			defer hwm.workersScaling.Store(false)
-			// Check if we need a new worker
-			currentWorkers := hwm.activeWorkers.Load()
-			workersWas := currentWorkers
-			for currentWorkers < int32(hwm.maxWorkers) {
-				hwm.workerWg.Add(1)
-				go hwm.onDemandWorker()
-				currentWorkers++
-			}
-			// workersWas is always <= currentWorkers
-			// currentWorkers will be maxWorkers, but if we have a worker that was closed
-			// while we were creating new workers, just add the difference between
-			// the currentWorkers and the number of workers we observed initially (i.e. the number of workers we created)
-			hwm.activeWorkers.Add(currentWorkers - workersWas)
-		}
+	}
+	needed := int32(hwm.maxWorkers) - hwm.activeWorkers.Load()
+	for i := int32(0); i < needed; i++ {
+		hwm.activeWorkers.Add(1)
+		hwm.workerWg.Add(1)
+		go hwm.onDemandWorker()
 	}
 }
 
@@ -244,25 +249,13 @@ func (hwm *handoffWorkerManager) processHandoffRequest(request HandoffRequest) {
 				internal.Logger.Printf(context.Background(), "%s", logs.HandoffFailed(request.ConnID, request.Endpoint, currentRetries, maxRetries, err))
 			}
 			// Schedule retry - keep connection in pending map across backoff and retry.
-			time.AfterFunc(afterTime, func() {
-				if err := hwm.requeueHandoff(request.Conn); err != nil {
-					if internal.LogLevel.WarnOrAbove() {
-						internal.Logger.Printf(context.Background(), "%s", logs.CannotQueueHandoffForRetry(err))
-					}
-					// Failed to queue retry - remove from pending and close connection
-					hwm.pending.CompareAndDelete(request.ConnID, request.SeqID)
-					hwm.closeConnFromRequest(context.Background(), request, err)
-					// No retry will run, so nothing else untracks the operation.
-					if hwm.poolHook.operationsManager != nil {
-						hwm.poolHook.operationsManager.UntrackOperationWithConnID(request.SeqID, request.ConnID)
-					}
-				}
-			})
+			hwm.scheduleRetry(request, afterTime)
 			return
 		} else {
-			// Won't retry - remove from pending and close connection
+			// Won't retry - remove from pending and close connection synchronously
+			// with a live context (ctx is cancelled when this function returns).
 			hwm.pending.CompareAndDelete(request.ConnID, request.SeqID)
-			go hwm.closeConnFromRequest(ctx, request, err)
+			hwm.closeConnFromRequest(context.Background(), request, err)
 		}
 	} else {
 		// Success - remove from pending map
@@ -272,7 +265,7 @@ func (hwm *handoffWorkerManager) processHandoffRequest(request HandoffRequest) {
 	// The handoff is over (succeeded or will not be retried): untrack the
 	// operation. The request carries the seqID; the connection's handoff
 	// state is already cleared after a success.
-	if hwm.poolHook.operationsManager != nil {
+	if hwm.poolHook != nil && hwm.poolHook.operationsManager != nil {
 		hwm.poolHook.operationsManager.UntrackOperationWithConnID(request.SeqID, request.ConnID)
 	}
 }
@@ -300,11 +293,14 @@ func (hwm *handoffWorkerManager) enqueueHandoff(conn *pool.Conn, isRetry bool) e
 		return errors.New(logs.ConnectionNotMarkedForHandoffError(conn.GetID()))
 	}
 
-	select {
-	case <-hwm.shutdown:
+	hwm.mu.RLock()
+	if hwm.isShutdown {
+		hwm.mu.RUnlock()
 		return ErrShutdown
-	default:
 	}
+	hwm.enqueueWg.Add(1)
+	hwm.mu.RUnlock()
+	defer hwm.enqueueWg.Done()
 
 	// Create handoff request with atomically retrieved data
 	request := HandoffRequest{
@@ -359,6 +355,8 @@ func (hwm *handoffWorkerManager) enqueueHandoff(conn *pool.Conn, isRetry bool) e
 			hwm.ensureWorkerAvailable()
 			return nil
 		default:
+			timer := time.NewTimer(100 * time.Millisecond)
+			defer timer.Stop()
 			select {
 			case <-hwm.shutdown:
 				return ErrShutdown
@@ -367,7 +365,7 @@ func (hwm *handoffWorkerManager) enqueueHandoff(conn *pool.Conn, isRetry bool) e
 				// Ensure we have a worker to process this request
 				hwm.ensureWorkerAvailable()
 				return nil
-			case <-time.After(100 * time.Millisecond): // give workers a chance to process
+			case <-timer.C: // give workers a chance to process
 				// Queue is full - log and attempt scaling
 				queueLen := len(hwm.handoffQueue)
 				queueCap := cap(hwm.handoffQueue)
@@ -383,39 +381,99 @@ func (hwm *handoffWorkerManager) enqueueHandoff(conn *pool.Conn, isRetry bool) e
 	return ErrHandoffQueueFull
 }
 
+// scheduleRetry schedules a delayed handoff requeue tracked by the worker
+// manager so shutdownWorkers can stop and clean up armed retry timers.
+func (hwm *handoffWorkerManager) scheduleRetry(request HandoffRequest, delay time.Duration) {
+	entry := &retryTimerEntry{request: request}
+
+	hwm.mu.Lock()
+	if hwm.isShutdown {
+		hwm.mu.Unlock()
+		hwm.abortRetryRequest(request, ErrShutdown)
+		return
+	}
+	hwm.retryTimers[entry] = struct{}{}
+	entry.timer = time.AfterFunc(delay, func() {
+		hwm.mu.Lock()
+		if _, ok := hwm.retryTimers[entry]; !ok {
+			hwm.mu.Unlock()
+			return
+		}
+		delete(hwm.retryTimers, entry)
+		if hwm.isShutdown {
+			hwm.mu.Unlock()
+			return
+		}
+		hwm.workerWg.Add(1)
+		hwm.mu.Unlock()
+		defer hwm.workerWg.Done()
+
+		if err := hwm.requeueHandoff(request.Conn); err != nil {
+			if internal.LogLevel.WarnOrAbove() {
+				internal.Logger.Printf(context.Background(), "%s", logs.CannotQueueHandoffForRetry(err))
+			}
+			hwm.abortRetryRequest(request, err)
+		}
+	})
+	hwm.mu.Unlock()
+}
+
+func (hwm *handoffWorkerManager) abortRetryRequest(request HandoffRequest, err error) {
+	hwm.pending.CompareAndDelete(request.ConnID, request.SeqID)
+	hwm.closeConnFromRequest(context.Background(), request, err)
+	if hwm.poolHook != nil && hwm.poolHook.operationsManager != nil {
+		hwm.poolHook.operationsManager.UntrackOperationWithConnID(request.SeqID, request.ConnID)
+	}
+}
+
 // shutdownWorkers gracefully shuts down the worker manager, waiting for workers to complete
 func (hwm *handoffWorkerManager) shutdownWorkers(ctx context.Context) error {
 	hwm.shutdownOnce.Do(func() {
+		hwm.mu.Lock()
+		hwm.isShutdown = true
 		close(hwm.shutdown)
-		// workers will exit when they finish their current request
-
-		// Shutdown circuit breaker manager cleanup goroutine
-		if hwm.circuitBreakerManager != nil {
-			hwm.circuitBreakerManager.Shutdown()
+		pendingRetries := make([]*retryTimerEntry, 0, len(hwm.retryTimers))
+		for entry := range hwm.retryTimers {
+			delete(hwm.retryTimers, entry)
+			pendingRetries = append(pendingRetries, entry)
 		}
+		hwm.mu.Unlock()
+
+		for _, entry := range pendingRetries {
+			entry.timer.Stop()
+		}
+
+		go func() {
+			defer close(hwm.shutdownDone)
+			// Wait for all in-flight enqueues and active workers/retry callbacks
+			// before draining queued requests so nothing can arrive after drain.
+			hwm.enqueueWg.Wait()
+			hwm.workerWg.Wait()
+
+			for _, entry := range pendingRetries {
+				hwm.abortRetryRequest(entry.request, ErrShutdown)
+			}
+
+			for {
+				select {
+				case request := <-hwm.handoffQueue:
+					hwm.pending.CompareAndDelete(request.ConnID, request.SeqID)
+					if hwm.poolHook != nil && hwm.poolHook.operationsManager != nil {
+						hwm.poolHook.operationsManager.UntrackOperationWithConnID(request.SeqID, request.ConnID)
+					}
+				default:
+					// Shutdown circuit breaker manager cleanup goroutine
+					if hwm.circuitBreakerManager != nil {
+						hwm.circuitBreakerManager.Shutdown()
+					}
+					return
+				}
+			}
+		}()
 	})
 
-	// Wait for workers to complete, then drain any queued requests that were
-	// never picked up so their pending/MOVING tracking does not leak.
-	done := make(chan struct{})
-	go func() {
-		hwm.workerWg.Wait()
-		for {
-			select {
-			case request := <-hwm.handoffQueue:
-				hwm.pending.CompareAndDelete(request.ConnID, request.SeqID)
-				if hwm.poolHook != nil && hwm.poolHook.operationsManager != nil {
-					hwm.poolHook.operationsManager.UntrackOperationWithConnID(request.SeqID, request.ConnID)
-				}
-			default:
-				close(done)
-				return
-			}
-		}
-	}()
-
 	select {
-	case <-done:
+	case <-hwm.shutdownDone:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
