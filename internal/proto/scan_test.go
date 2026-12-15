@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	. "github.com/bsm/ginkgo/v2"
 	. "github.com/bsm/gomega"
@@ -17,6 +18,24 @@ import (
 type testScanSliceStruct struct {
 	ID   int
 	Name string
+}
+
+func TestScanPreservesDestinationOnParseError(t *testing.T) {
+	n := 42
+	if err := proto.Scan([]byte("invalid"), &n); !errors.Is(err, strconv.ErrSyntax) || n != 42 {
+		t.Errorf("scanning invalid int: got %d, %v, want 42 and a syntax error", n, err)
+	}
+
+	f := 1.5
+	if err := proto.Scan([]byte("1e400"), &f); !errors.Is(err, strconv.ErrRange) || f != 1.5 {
+		t.Errorf("scanning overflowing float64: got %g, %v, want 1.5 and a range error", f, err)
+	}
+
+	before := time.Unix(123, 0).UTC()
+	stamp := before
+	if err := proto.Scan([]byte("invalid"), &stamp); err == nil || stamp != before {
+		t.Errorf("scanning invalid time: got %v, %v, want %v and a parse error", stamp, err, before)
+	}
 }
 
 func TestScanUint(t *testing.T) {
