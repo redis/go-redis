@@ -292,13 +292,11 @@ func IsLoadingError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var loadingErr *LoadingError
-	if errors.As(err, &loadingErr) {
+	if _, ok := errors.AsType[*LoadingError](err); ok {
 		return true
 	}
 	// Check if wrapped error is a RedisError with LOADING prefix
-	var redisErr RedisError
-	if errors.As(err, &redisErr) && strings.HasPrefix(redisErr.Error(), "LOADING ") {
+	if redisErr, ok := errors.AsType[RedisError](err); ok && strings.HasPrefix(redisErr.Error(), "LOADING ") {
 		return true
 	}
 	// Fallback to string checking for backward compatibility
@@ -310,13 +308,11 @@ func IsReadOnlyError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var readOnlyErr *ReadOnlyError
-	if errors.As(err, &readOnlyErr) {
+	if _, ok := errors.AsType[*ReadOnlyError](err); ok {
 		return true
 	}
 	// Check if wrapped error is a RedisError with READONLY prefix or Lua script READONLY
-	var redisErr RedisError
-	if errors.As(err, &redisErr) {
+	if redisErr, ok := errors.AsType[RedisError](err); ok {
 		s := redisErr.Error()
 		if strings.HasPrefix(s, "READONLY ") {
 			return true
@@ -341,8 +337,7 @@ func IsMovedError(err error) (*MovedError, bool) {
 	if err == nil {
 		return nil, false
 	}
-	var movedErr *MovedError
-	if errors.As(err, &movedErr) {
+	if movedErr, ok := errors.AsType[*MovedError](err); ok {
 		return movedErr, true
 	}
 	// Fallback to string checking for backward compatibility
@@ -363,8 +358,7 @@ func IsAskError(err error) (*AskError, bool) {
 	if err == nil {
 		return nil, false
 	}
-	var askErr *AskError
-	if errors.As(err, &askErr) {
+	if askErr, ok := errors.AsType[*AskError](err); ok {
 		return askErr, true
 	}
 	// Fallback to string checking for backward compatibility
@@ -384,13 +378,11 @@ func IsClusterDownError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var clusterDownErr *ClusterDownError
-	if errors.As(err, &clusterDownErr) {
+	if _, ok := errors.AsType[*ClusterDownError](err); ok {
 		return true
 	}
 	// Check if wrapped error is a RedisError with CLUSTERDOWN prefix
-	var redisErr RedisError
-	if errors.As(err, &redisErr) && strings.HasPrefix(redisErr.Error(), "CLUSTERDOWN ") {
+	if redisErr, ok := errors.AsType[RedisError](err); ok && strings.HasPrefix(redisErr.Error(), "CLUSTERDOWN ") {
 		return true
 	}
 	// Fallback to string checking for backward compatibility
@@ -402,13 +394,11 @@ func IsTryAgainError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var tryAgainErr *TryAgainError
-	if errors.As(err, &tryAgainErr) {
+	if _, ok := errors.AsType[*TryAgainError](err); ok {
 		return true
 	}
 	// Check if wrapped error is a RedisError with TRYAGAIN prefix
-	var redisErr RedisError
-	if errors.As(err, &redisErr) && strings.HasPrefix(redisErr.Error(), "TRYAGAIN ") {
+	if redisErr, ok := errors.AsType[RedisError](err); ok && strings.HasPrefix(redisErr.Error(), "TRYAGAIN ") {
 		return true
 	}
 	// Fallback to string checking for backward compatibility
@@ -420,13 +410,11 @@ func IsMasterDownError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var masterDownErr *MasterDownError
-	if errors.As(err, &masterDownErr) {
+	if _, ok := errors.AsType[*MasterDownError](err); ok {
 		return true
 	}
 	// Check if wrapped error is a RedisError with MASTERDOWN prefix
-	var redisErr RedisError
-	if errors.As(err, &redisErr) && strings.HasPrefix(redisErr.Error(), "MASTERDOWN ") {
+	if redisErr, ok := errors.AsType[RedisError](err); ok && strings.HasPrefix(redisErr.Error(), "MASTERDOWN ") {
 		return true
 	}
 	// Fallback to string checking for backward compatibility
@@ -438,13 +426,11 @@ func IsMaxClientsError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var maxClientsErr *MaxClientsError
-	if errors.As(err, &maxClientsErr) {
+	if _, ok := errors.AsType[*MaxClientsError](err); ok {
 		return true
 	}
 	// Check if wrapped error is a RedisError with max clients prefix
-	var redisErr RedisError
-	if errors.As(err, &redisErr) && strings.HasPrefix(redisErr.Error(), maxClientsPrefix) {
+	if redisErr, ok := errors.AsType[RedisError](err); ok && strings.HasPrefix(redisErr.Error(), maxClientsPrefix) {
 		return true
 	}
 	// Fallback to string checking for backward compatibility
@@ -456,13 +442,11 @@ func IsAuthError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var authErr *AuthError
-	if errors.As(err, &authErr) {
+	if _, ok := errors.AsType[*AuthError](err); ok {
 		return true
 	}
 	// Check if wrapped error is a RedisError with auth error prefix
-	var redisErr RedisError
-	if errors.As(err, &redisErr) {
+	if redisErr, ok := errors.AsType[RedisError](err); ok {
 		s := redisErr.Error()
 		return strings.HasPrefix(s, "NOAUTH ") || strings.HasPrefix(s, "WRONGPASS ") || strings.Contains(s, "unauthenticated")
 	}
@@ -476,13 +460,11 @@ func IsPermissionError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var permErr *PermissionError
-	if errors.As(err, &permErr) {
+	if _, ok := errors.AsType[*PermissionError](err); ok {
 		return true
 	}
 	// Check if wrapped error is a RedisError with NOPERM prefix
-	var redisErr RedisError
-	if errors.As(err, &redisErr) && strings.HasPrefix(redisErr.Error(), "NOPERM ") {
+	if redisErr, ok := errors.AsType[RedisError](err); ok && strings.HasPrefix(redisErr.Error(), "NOPERM ") {
 		return true
 	}
 	// Fallback to string checking for backward compatibility
@@ -494,13 +476,11 @@ func IsExecAbortError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var execAbortErr *ExecAbortError
-	if errors.As(err, &execAbortErr) {
+	if _, ok := errors.AsType[*ExecAbortError](err); ok {
 		return true
 	}
 	// Check if wrapped error is a RedisError with EXECABORT prefix
-	var redisErr RedisError
-	if errors.As(err, &redisErr) && strings.HasPrefix(redisErr.Error(), "EXECABORT ") {
+	if redisErr, ok := errors.AsType[RedisError](err); ok && strings.HasPrefix(redisErr.Error(), "EXECABORT ") {
 		return true
 	}
 	// Fallback to string checking for backward compatibility
@@ -512,13 +492,11 @@ func IsOOMError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var oomErr *OOMError
-	if errors.As(err, &oomErr) {
+	if _, ok := errors.AsType[*OOMError](err); ok {
 		return true
 	}
 	// Check if wrapped error is a RedisError with OOM prefix
-	var redisErr RedisError
-	if errors.As(err, &redisErr) && strings.HasPrefix(redisErr.Error(), "OOM ") {
+	if redisErr, ok := errors.AsType[RedisError](err); ok && strings.HasPrefix(redisErr.Error(), "OOM ") {
 		return true
 	}
 	// Fallback to string checking for backward compatibility
@@ -530,13 +508,11 @@ func IsNoReplicasError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var noReplicasErr *NoReplicasError
-	if errors.As(err, &noReplicasErr) {
+	if _, ok := errors.AsType[*NoReplicasError](err); ok {
 		return true
 	}
 	// Check if wrapped error is a RedisError with NOREPLICAS prefix
-	var redisErr RedisError
-	if errors.As(err, &redisErr) && strings.HasPrefix(redisErr.Error(), "NOREPLICAS ") {
+	if redisErr, ok := errors.AsType[RedisError](err); ok && strings.HasPrefix(redisErr.Error(), "NOREPLICAS ") {
 		return true
 	}
 	// Fallback to string checking for backward compatibility
