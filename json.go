@@ -395,7 +395,11 @@ func (cmd *IntPointerSliceCmd) Clone() Cmder {
 	var val []*int64
 	if cmd.val != nil {
 		val = make([]*int64, len(cmd.val))
-		copy(val, cmd.val)
+		for i, v := range cmd.val {
+			if v != nil {
+				val[i] = new(*v)
+			}
+		}
 	}
 	return &IntPointerSliceCmd{
 		baseCmd: cmd.cloneBaseCmd(),
