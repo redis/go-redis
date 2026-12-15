@@ -97,24 +97,52 @@ type commandMetadataView struct {
 	serverVersion string
 }
 
+// The metadata tables below are built on first use, by functions. A
+// package-level sync.OnceValue runs at init, so the linker would keep their
+// builders and the command snapshot in every binary that imports go-redis.
+var (
+	defaultCommandMetadataViewOnce struct {
+		sync.Once
+		v *commandMetadataView
+	}
+	commandInfoSnapshotByNameOnce struct {
+		sync.Once
+		v map[string]*CommandInfo
+	}
+	commandMetadataPre810CorrectionsOnce struct {
+		sync.Once
+		v map[string]commandMetadataCompatibilityCorrection
+	}
+)
+
 // defaultCommandMetadataView is built only when CSC or metadata routing needs
 // it, and is shared by clients without overrides or live mode.
-var defaultCommandMetadataView = sync.OnceValue(func() *commandMetadataView {
-	return buildCommandMetadataView(nil, nil)
-})
+func defaultCommandMetadataView() *commandMetadataView {
+	defaultCommandMetadataViewOnce.Do(func() {
+		defaultCommandMetadataViewOnce.v = buildCommandMetadataView(nil, nil)
+	})
+	return defaultCommandMetadataViewOnce.v
+}
 
 var commandMetadataGeneration atomic.Uint64
 
 // The snapshot itself is static data. Only live compatibility resolution needs
 // a name index; ordinary static view construction can iterate the records.
-var commandInfoSnapshotByName = sync.OnceValue(func() map[string]*CommandInfo {
+func commandInfoSnapshotByName() map[string]*CommandInfo {
+	commandInfoSnapshotByNameOnce.Do(func() {
+		commandInfoSnapshotByNameOnce.v = buildCommandInfoSnapshotByName()
+	})
+	return commandInfoSnapshotByNameOnce.v
+}
+
+func buildCommandInfoSnapshotByName() map[string]*CommandInfo {
 	index := make(map[string]*CommandInfo, len(commandInfoSnapshotRecords))
 	for i := range commandInfoSnapshotRecords {
 		info := &commandInfoSnapshotRecords[i]
 		index[info.Name] = info
 	}
 	return index
-})
+}
 
 // commandMetadataCompatibilityCorrection adds CSC exclusions missing before
 // Redis 8.10.
@@ -125,7 +153,14 @@ type commandMetadataCompatibilityCorrection struct {
 
 // commandMetadataPre810Corrections contains only pre-8.10 CSC exclusions.
 // Redis 8.10+ metadata stays authoritative except for built-in corrections.
-var commandMetadataPre810Corrections = sync.OnceValue(func() map[string]commandMetadataCompatibilityCorrection {
+func commandMetadataPre810Corrections() map[string]commandMetadataCompatibilityCorrection {
+	commandMetadataPre810CorrectionsOnce.Do(func() {
+		commandMetadataPre810CorrectionsOnce.v = buildCommandMetadataPre810Corrections()
+	})
+	return commandMetadataPre810CorrectionsOnce.v
+}
+
+func buildCommandMetadataPre810Corrections() map[string]commandMetadataCompatibilityCorrection {
 	corrections := make(map[string]commandMetadataCompatibilityCorrection)
 	for i := range commandInfoSnapshotRecords {
 		info := &commandInfoSnapshotRecords[i]
@@ -151,7 +186,7 @@ var commandMetadataPre810Corrections = sync.OnceValue(func() map[string]commandM
 		}
 	}
 	return corrections
-})
+}
 
 // buildCommandMetadataView builds a view, treating live input as Redis 8.10.
 func buildCommandMetadataView(live, overrides map[string]*CommandInfo) *commandMetadataView {

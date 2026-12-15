@@ -208,7 +208,7 @@ func TestRoutingMetadataScanSpecialPolicy(t *testing.T) {
 	if !supported || policy.Request != routing.ReqSpecial || policy.Response != routing.RespSpecial {
 		t.Fatalf("snapshot scan policy = %#v, supported = %v; want supported (special, special)", policy, supported)
 	}
-	if clusterSpecialRequestHandlers["scan"] == nil {
+	if clusterSpecialRequestHandlerFor("scan") == nil {
 		t.Fatal("no special request handler for scan")
 	}
 }

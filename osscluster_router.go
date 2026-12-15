@@ -50,10 +50,17 @@ var clusterFanoutResponseHandlers = map[clusterFanoutResponseHandlerKey]clusterF
 // Pass a value across the callback boundary so ordinary routing decisions stay on the stack.
 type clusterSpecialRequestHandler func(*ClusterClient, context.Context, Cmder, *clusterNode, clusterRoutingDecision) error
 
-var clusterSpecialRequestHandlers = map[string]clusterSpecialRequestHandler{
-	"ft.cursor|del":  (*ClusterClient).executeCursorCommand,
-	"ft.cursor|read": (*ClusterClient).executeCursorCommand,
-	"scan":           (*ClusterClient).executeScanCommand,
+// clusterSpecialRequestHandlerFor uses a switch so that only binaries that
+// route cluster commands link the ClusterClient execution path. A package-level
+// map is built at init and would link it into every importer.
+func clusterSpecialRequestHandlerFor(name string) clusterSpecialRequestHandler {
+	switch name {
+	case "ft.cursor|del", "ft.cursor|read":
+		return (*ClusterClient).executeCursorCommand
+	case "scan":
+		return (*ClusterClient).executeScanCommand
+	}
+	return nil
 }
 
 // slotResult represents the result of executing a command on a specific slot
@@ -501,7 +508,7 @@ func (c *ClusterClient) executeSpecialCommand(
 	node *clusterNode,
 	decision *clusterRoutingDecision,
 ) error {
-	if handler := clusterSpecialRequestHandlers[decision.meta.name]; handler != nil {
+	if handler := clusterSpecialRequestHandlerFor(decision.meta.name); handler != nil {
 		return handler(c, ctx, cmd, node, *decision)
 	}
 	return errUnsupportedRoutingPolicy

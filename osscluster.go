@@ -3366,7 +3366,7 @@ func (c *ClusterClient) pipelineRoutingError(cmd Cmder, decision *clusterRouting
 	}
 	// FT.CURSOR READ/DEL stay node-local in pipelines, as on master.
 	if decision.policy.Request == routing.ReqSpecial && decision.meta != nil &&
-		clusterSpecialRequestHandlers[decision.meta.name] != nil {
+		clusterSpecialRequestHandlerFor(decision.meta.name) != nil {
 		return nil
 	}
 	if decision.policy.Request != routing.ReqDefault {
