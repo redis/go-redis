@@ -25,7 +25,8 @@ var errRingShardsDown = errors.New("redis: all ring shards are down")
 // defaultHeartbeatFn is the default function used to check the shard liveness
 var defaultHeartbeatFn = func(ctx context.Context, client *Client) bool {
 	err := client.Ping(ctx).Err()
-	return err == nil || err == pool.ErrPoolTimeout
+	// A pool with no free connection is busy, not down.
+	return err == nil || errors.Is(err, pool.ErrPoolTimeout) || errors.Is(err, pool.ErrPoolExhausted)
 }
 
 //------------------------------------------------------------------------------
