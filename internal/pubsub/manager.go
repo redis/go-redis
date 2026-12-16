@@ -1270,19 +1270,11 @@ func (m *NodeManager) healthCheck() {
 		default:
 		}
 
-		// A non-positive PingTimeout removes the probe's own deadline (the
-		// write still honours WriteTimeout) and, below, the reply
-		// requirement; a born-expired context would fail every write and
-		// drop a healthy connection on each tick.
-		ctx, cancel := timeoutCtx(pingTimeout)
-		cn, pingErr := m.healthPing(ctx)
-		cancel()
+		m.mu.Lock()
+		cn, pingErr := m.pingLocked(context.Background(), pingTimeout, nil, nil, false)
+		m.mu.Unlock()
 
-		if errors.Is(pingErr, errPubSubNoConn) || errors.Is(pingErr, errPingNotSent) {
-			// No conn (possibly released since the tick started) means
-			// nothing to health-check; a probe that never got the lock (a
-			// stalled write held it for the whole window) has no verdict
-			// either - that write reports its own failure.
+		if errors.Is(pingErr, errPubSubNoConn) {
 			continue
 		}
 		if pingErr != nil {
@@ -1313,29 +1305,6 @@ func (m *NodeManager) healthCheck() {
 			return
 		}
 	}
-}
-
-// healthPing writes the health-check PING without dialing, returning
-// the connection it went out on so the reply wait can target it
-// (errPubSubNoConn when there is none).
-func (m *NodeManager) healthPing(ctx context.Context) (*pool.Conn, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// The lock may have come free only after the probe's deadline (a
-	// stalled write held it): a write with a born-expired deadline fails
-	// before sending a byte, and writeLocked would drop a healthy
-	// connection for every subscriber.
-	if ctx.Err() != nil {
-		return nil, errPingNotSent
-	}
-	// What remains of the probe's own PingTimeout bounds its write (a
-	// manager policy; nothing does without a deadline).
-	budget := time.Duration(0)
-	if deadline, ok := ctx.Deadline(); ok {
-		budget = time.Until(deadline)
-	}
-	return m.pingLocked(ctx, budget, nil, nil, false)
 }
 
 // retryRejected re-sends, on a fixed cadence, the subscriptions the

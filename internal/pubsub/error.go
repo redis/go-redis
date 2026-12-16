@@ -40,12 +40,6 @@ const (
 	// failed without reporting an error.
 	errPingTimeout pubSubError = "redis: pubsub: health-check ping got no reply in time"
 
-	// errPingNotSent is the health probe's "no verdict": the manager
-	// lock stayed busy (a stalled write) for the whole PingTimeout, so
-	// the PING was never written and the connection is neither known
-	// good nor bad. The health checker skips that tick.
-	errPingNotSent pubSubError = "redis: pubsub: health-check ping not sent: manager busy"
-
 	// Subscribe-argument validation, one per namespace. Exported so the
 	// root package's client-level validation (e.g. Ring, which must pick
 	// a shard before it can delegate) returns the same error values.

@@ -865,13 +865,14 @@ func TestReadFailureNoSubscribersReleasesConn(t *testing.T) {
 // sections, so the last unsubscribe can release the connection in
 // between — a dialing ping would resurrect a connection with no
 // subscribers that nothing ever closes, and whose own later pings keep
-// it alive. The checker's ping (healthPing) must report errPubSubNoConn
+// it alive. The checker's ping (pingLocked, no dial) must report errPubSubNoConn
 // instead, and still ping normally on a live conn.
 func TestHealthCheckPingDoesNotRedial(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeServer()
 	srv.autoConfirm = true
-	m := newTestManager(t, srv, testConfig("node:6379"))
+	cfg := testConfig("node:6379")
+	m := newTestManager(t, srv, cfg)
 
 	h := m.NewHandle()
 	err := h.Subscribe(ctx, "ch")
@@ -889,8 +890,11 @@ func TestHealthCheckPingDoesNotRedial(t *testing.T) {
 
 	// The health-check ping landing after the release (the racy
 	// interleaving this pins) must skip, not dial.
-	if _, err := m.healthPing(ctx); !errors.Is(err, errPubSubNoConn) {
-		t.Fatalf("non-dialing ping on a released conn = %v, want errPubSubNoConn", err)
+	m.mu.Lock()
+	_, pingErr := m.pingLocked(context.Background(), cfg.PingTimeout, nil, nil, false)
+	m.mu.Unlock()
+	if !errors.Is(pingErr, errPubSubNoConn) {
+		t.Fatalf("non-dialing ping on a released conn = %v, want errPubSubNoConn", pingErr)
 	}
 	select {
 	case <-srv.dialCh:
@@ -904,8 +908,11 @@ func TestHealthCheckPingDoesNotRedial(t *testing.T) {
 	}
 	fsc2 := srv.waitDial(t)
 	fsc2.expectCmd(t, "subscribe", "ch2")
-	if _, err := m.healthPing(ctx); err != nil {
-		t.Fatalf("non-dialing ping with a live conn: %v", err)
+	m.mu.Lock()
+	_, pingErr = m.pingLocked(context.Background(), cfg.PingTimeout, nil, nil, false)
+	m.mu.Unlock()
+	if pingErr != nil {
+		t.Fatalf("non-dialing ping with a live conn: %v", pingErr)
 	}
 	fsc2.expectCmd(t, "ping")
 	// Answer it: the ping queued a nil pong slot that must consume its
