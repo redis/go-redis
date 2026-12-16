@@ -1104,6 +1104,39 @@ func TestLostConnectionRestoreFollowsHandoff(t *testing.T) {
 	waitForConfirmation(t, h.Events(), "subscribe", "ch")
 }
 
+// Test scenario: the connection is lost unexpectedly and the next dial
+// succeeds at once; the read loop must read the new connection
+// immediately, not after backing off once.
+func TestRestoredConnectionIsReadAtOnce(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeServer()
+	srv.autoConfirm = true
+	cfg := testConfig("node:6379")
+	cfg.MinRetryBackoff = time.Minute
+	cfg.ReconnectMaxBackoff = time.Minute
+	m := newTestManager(t, srv, cfg)
+
+	h, err := m.Subscribe(ctx, "ch")
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	fsc1 := srv.waitDial(t)
+	fsc1.expectCmd(t, "subscribe", "ch")
+	waitForConfirmation(t, h.Events(), "subscribe", "ch")
+
+	// Lose the connection: the read loop restores it, and the replay's
+	// confirmation arrives without a backoff.
+	_ = fsc1.conn.Close()
+	fsc2 := srv.waitDial(t)
+	fsc2.expectCmd(t, "subscribe", "ch")
+	waitForConfirmation(t, h.Events(), "subscribe", "ch")
+
+	fsc2.sendMessage(t, "message", "ch", "after-reconnect")
+	if msg := drainToMessage(t, h.Events()); msg.Payload != "after-reconnect" {
+		t.Fatalf("got %q, want the message published after the reconnect", msg.Payload)
+	}
+}
+
 // TestForegroundRestoreFollowsHandoff pins the same for the other
 // restoration path: with nothing subscribed the read loop has no reason
 // to redial, so the next Subscribe restores the connection itself —
