@@ -359,7 +359,7 @@ type multidbCore struct {
 	// created on first use. psHooks are its hooks. Both guarded by
 	// pubsubMu.
 	pubsubMu  sync.Mutex
-	psManager *pubsub.Manager
+	psManager *pubsub.NodeManager
 	psHooks   *multidbPubSubHooks
 
 	stopCh chan struct{}

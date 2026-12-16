@@ -68,7 +68,7 @@ func newMultidbPubSubHooks(c *multidbCore, addr string) *multidbPubSubHooks {
 // member and cancels a dial still in flight to it, so a dial stuck on a
 // superseded member does not hold the replacement back until its
 // timeout. Non-blocking.
-func (h *multidbPubSubHooks) activeChanged(m *pubsub.Manager) {
+func (h *multidbPubSubHooks) activeChanged(m *pubsub.NodeManager) {
 	h.gen.Add(1)
 	h.mu.Lock()
 	close(h.switched)
@@ -169,8 +169,8 @@ func (h *multidbPubSubHooks) ProcessPush(ctx context.Context, cn *pool.Conn, rd 
 	return info.owner.pubsubProcessPush(ctx, cn, rd)
 }
 
-func (h *multidbPubSubHooks) IsBadConn(err error, allowTimeout bool) bool {
-	return isBadConn(err, allowTimeout, h.addr)
+func (h *multidbPubSubHooks) IsBadConn(err error) bool {
+	return isBadConn(err, false, h.addr)
 }
 
 // RequestTopologyRefresh is a no-op: members refresh their own topology.
@@ -226,13 +226,13 @@ func (c *multidbCore) pubSubOptions() *Options {
 // pubSubManagerLocked returns the shared pub/sub manager, creating it on
 // first use. On a closed core the manager is born closed, so its handles
 // are too. Callers must hold c.pubsubMu.
-func (c *multidbCore) pubSubManagerLocked() *pubsub.Manager {
+func (c *multidbCore) pubSubManagerLocked() *pubsub.NodeManager {
 	if c.psManager == nil {
 		opt := c.pubSubOptions()
 		hooks := newMultidbPubSubHooks(c, opt.Addr)
 		cfg := pubSubConfigFromOptions(opt)
 		cfg.Recorder = c.recorder()
-		c.psManager = pubsub.NewManager(cfg, hooks)
+		c.psManager = pubsub.NewNodeManager(cfg, hooks)
 		c.psHooks = hooks
 		if c.closed.Load() {
 			_ = c.psManager.Close()

@@ -12,16 +12,9 @@ import (
 	"github.com/redis/go-redis/v9/internal/pool"
 )
 
-// handle is one subscriber's view of the manager's shared connection:
-// it owns a set of subscription names and the events stream the manager
-// fans matching deliveries into. All fields are guarded by the
-// manager's mu unless noted.
+// handle is one subscriber's view of the manager's shared connection.
 type handle struct {
-	m *Manager
-
-	// mu guards only the consumer-view fields (pump, msgCh, allCh); it
-	// is never held together with the manager's mu.
-	mu sync.Mutex
+	m *NodeManager
 
 	// Names this handle is subscribed to, one set per namespace.
 	channels  map[string]struct{}
@@ -29,15 +22,12 @@ type handle struct {
 	schannels map[string]struct{}
 
 	// confirmed holds the names whose subscribe confirmation the handle
-	// was delivered, with no unsubscribe confirmation since: the running
-	// Count its confirmations carry, as a dedicated connection's server
-	// would report it (see deliverSubscriptionLocked). It also gates
-	// message delivery: an owned name not in it is still joining, and
-	// gets no messages until its confirmation (see deliverMessageLocked).
+	// was delivered, with no unsubscribe confirmation since.
+	// Guarded by m.mu.
 	confirmed map[confirmKey]struct{}
-	// nConfirmed counts the confirmed channels and patterns,
-	// nConfirmedShard the confirmed shard channels: Redis counts the two
-	// apart.
+	// nConfirmed and nConfirmedShard count the confirmed channels and
+	// patterns, and shard channels (Redis counts the two apart).
+	// Guarded by m.mu.
 	nConfirmed, nConfirmedShard int
 
 	// closing is set while Close detaches the handle: the confirmations
@@ -51,13 +41,14 @@ type handle struct {
 	events chan any
 	done   chan struct{}
 
-	// backlog holds the events that did not fit in events, in order,
-	// so the shared read loop never blocks on a slow handle and never
-	// drops a confirmation, pong or error. While it is non-empty a
-	// forwarder goroutine moves it into events and every new event goes
-	// behind it. Only messages count against backlogLimit (bytes); a
-	// message over the limit is dropped. qmu guards the backlog fields
-	// and qclosed; it is a leaf lock, taken under the manager's mu.
+	// backlog holds the events that did not fit in events, in arrival
+	// order. The shared read loop therefore never blocks on a slow
+	// handle, and it never drops a confirmation, pong or error. While
+	// the backlog is not empty, a forwarder goroutine moves it into
+	// events, and every new event is appended to it. Only messages
+	// count against backlogLimit, which is a number of bytes. A message
+	// that would push the backlog past the limit is dropped. qmu guards
+	// the backlog fields and qclosed.
 	qmu          sync.Mutex
 	backlog      []any
 	backlogBytes int
@@ -66,10 +57,13 @@ type handle struct {
 	qclosed      bool
 
 	// batched holds the handle's share of the listen goroutine's
-	// current batch (see Manager.batch); listen goroutine only.
+	// current batch (see NodeManager.batch); listen goroutine only.
 	batched []*Message
 
-	// The lazily started consumer view over events (guarded by mu).
+	// The lazily started consumer view over events. pmu guards only
+	// these fields (pump, msgCh, allCh); it is never held together
+	// with the manager's pmu.
+	pmu   sync.Mutex
 	pump  pumpMode
 	msgCh chan *Message
 	allCh chan any
@@ -83,7 +77,6 @@ type handle struct {
 	closed bool
 }
 
-// Events returns the raw delivery stream (see PubSuber.Events).
 func (h *handle) Events() <-chan any {
 	return h.events
 }
@@ -100,13 +93,11 @@ func (h *handle) Channel(opt ...ChannelOption) <-chan *Message {
 	size, sendTimeout := h.m.consumerSettings()
 	cc := newChannelConfig(h, size, sendTimeout, opt)
 
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.pmu.Lock()
+	defer h.pmu.Unlock()
 
 	switch h.pump {
 	case pumpAll:
-		// A closed channel instead of a panic, so callers can recover
-		// (issue #3761).
 		internal.Logger.Printf(context.Background(),
 			"redis: Channel can't be called after ChannelWithSubscriptions")
 		ch := make(chan *Message)
@@ -129,12 +120,11 @@ func (h *handle) ChannelWithSubscriptions(opt ...ChannelOption) <-chan any {
 	size, sendTimeout := h.m.consumerSettings()
 	cc := newChannelConfig(h, size, sendTimeout, opt)
 
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.pmu.Lock()
+	defer h.pmu.Unlock()
 
 	switch h.pump {
 	case pumpMessages:
-		// A closed channel instead of a panic (issue #3761).
 		internal.Logger.Printf(context.Background(),
 			"redis: ChannelWithSubscriptions can't be called after Channel")
 		ch := make(chan any)
@@ -156,9 +146,6 @@ func (h *handle) pumpAll(sendTimeout time.Duration) {
 	pump(h.events, h.done, h.allCh, sendTimeout, h.m.cfg.LogInterval, h.drops, allEventsFilter)
 }
 
-// The connConfiger methods update the shared connection's settings,
-// which every subscriber of the client uses.
-
 // UpdatePingTimeout sets the manager-wide health-check ping timeout.
 func (h *handle) UpdatePingTimeout(newTimeout time.Duration) {
 	h.m.updatePingTimeout(newTimeout)
@@ -171,16 +158,15 @@ func (h *handle) UpdateHealthCheckInterval(newInterval time.Duration) {
 	h.m.updateHealthCheckInterval(newInterval)
 }
 
-// UpdateReconnectTimeout sets the manager-wide timeout for the health
-// checker's re-dial after a failed ping.
+// UpdateReconnectTimeout sets the manager-wide timeout for each dial
+// attempt of the shared connection.
 func (h *handle) UpdateReconnectTimeout(newTimeout time.Duration) {
 	h.m.updateReconnectTimeout(newTimeout)
 }
 
-// deliverLocked sends an event into the handle's stream without
-// blocking: a blocking send would stall the shared fan-out for every
-// handle. An event that does not fit goes to the backlog (see
-// handle.backlog). Callers must hold the manager lock.
+// deliverLocked sends an event into the handle's events channel
+// without blocking. An event that does not fit goes to the backlog.
+// Callers must hold the manager lock.
 func (h *handle) deliverLocked(ev any) {
 	if h.closed {
 		return
@@ -198,7 +184,7 @@ func (h *handle) deliverLocked(ev any) {
 		size := messageSize(msg)
 		if h.backlogBytes+size > h.backlogLimit {
 			h.drops.Add(1)
-			h.dropLog.Printf(context.TODO(),
+			h.dropLog.Printf(context.Background(),
 				"redis: pubsub: dropped a message to a slow subscriber (%d bytes queued)",
 				h.backlogBytes)
 			return
@@ -271,16 +257,10 @@ func confirmKeyFor(kind, name string) confirmKey {
 	return confirmKey{name: name}
 }
 
-// deliverSubscriptionLocked delivers the handle its own copy of a
-// subscription confirmation: handles are independent consumers, and a
-// broadcast fan-out must not share one mutable value across them (see
-// deliverLocked). Count is the handle's own running count, never the
-// server's: that one is connection-wide and counts other handles' names
-// too. Like the server's, it moves with each confirmation — a SUBSCRIBE
-// of two channels confirms with 1, then 2 — and counts shard channels
-// apart from channels and patterns. Every confirmation passes through
-// here, server-sent or synthesized, so all of them agree. A closing
-// handle gets none (see handle.closing).
+// deliverSubscriptionLocked delivers to the handle its own copy of a
+// subscription confirmation. Handles are independent consumers, and a
+// broadcast fan-out must not share one mutable value across them.
+// Callers must hold the manager's write lock.
 func (h *handle) deliverSubscriptionLocked(sub *Subscription) {
 	if h.closing {
 		return
@@ -318,36 +298,16 @@ func (h *handle) countConfirmed(key confirmKey, delta int) {
 	}
 }
 
-// deliverPongLocked delivers a pong like any other event.
-func (h *handle) deliverPongLocked(pong *Pong) {
-	h.deliverLocked(pong)
+func (h *handle) Subscribe(ctx context.Context, channels ...string) error {
+	return h.m.handleSubscribe(ctx, h, "subscribe", channels...)
 }
 
-// Subscribe adds the given channels to the handle's subscriptions and
-// returns the handle itself.
-func (h *handle) Subscribe(ctx context.Context, channels ...string) (PubSuber, error) {
-	if _, err := h.m.handleSubscribe(ctx, h, "subscribe", channels...); err != nil {
-		return nil, err
-	}
-	return h, nil
+func (h *handle) PSubscribe(ctx context.Context, patterns ...string) error {
+	return h.m.handleSubscribe(ctx, h, "psubscribe", patterns...)
 }
 
-// PSubscribe adds the given patterns to the handle's subscriptions and
-// returns the handle itself (see Subscribe).
-func (h *handle) PSubscribe(ctx context.Context, patterns ...string) (PubSuber, error) {
-	if _, err := h.m.handleSubscribe(ctx, h, "psubscribe", patterns...); err != nil {
-		return nil, err
-	}
-	return h, nil
-}
-
-// SSubscribe adds the given shard channels to the handle's
-// subscriptions and returns the handle itself (see Subscribe).
-func (h *handle) SSubscribe(ctx context.Context, schannels ...string) (PubSuber, error) {
-	if _, err := h.m.handleSubscribe(ctx, h, "ssubscribe", schannels...); err != nil {
-		return nil, err
-	}
-	return h, nil
+func (h *handle) SSubscribe(ctx context.Context, schannels ...string) error {
+	return h.m.handleSubscribe(ctx, h, "ssubscribe", schannels...)
 }
 
 // Unsubscribe removes the handle's subscription to the given channels,
@@ -380,7 +340,7 @@ func (h *handle) Subscriptions() (channels, patterns, schannels []string) {
 }
 
 // Ping writes a PING on the shared connection; the pong surfaces on
-// this handle's Events (see Manager.replyQueue).
+// this handle's Events (see NodeManager.replyQueue).
 func (h *handle) Ping(ctx context.Context, payload ...string) error {
 	return h.m.ping(ctx, h, false, payload...)
 }
@@ -398,7 +358,6 @@ func (h *handle) ClientSetName(ctx context.Context, name string) error {
 	return h.m.clientSetName(ctx, h, name)
 }
 
-// DeliverError puts err on the handle's Events (see PubSuber).
 func (h *handle) DeliverError(err error) {
 	h.m.mu.Lock()
 	defer h.m.mu.Unlock()
@@ -444,7 +403,7 @@ func (h *handle) Close() error {
 
 // closeLocked ends the handle's delivery stream (closing events also
 // terminates the consumer pump) and its ownership: a closed handle owns
-// nothing, whichever path closed it — Close detached every name before
+// nothing, whichever path closed it - Close detached every name before
 // getting here, the manager's teardown has not. Callers must hold the
 // manager lock, so no delivery can race with the close; no-op if
 // already closed.

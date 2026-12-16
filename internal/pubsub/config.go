@@ -12,7 +12,7 @@ import (
 // subscriber's dedicated connection before the connection was shared.
 const DefaultBacklogLimit = 32 << 20
 
-// Config carries the settings the Manager reads from the client's
+// Config carries the settings the NodeManager reads from the client's
 // Options. The root redis package applies option defaulting
 // (Options.init) before building a Config, so every field arrives
 // resolved: the manager applies no defaults of its own.
@@ -21,8 +21,11 @@ type Config struct {
 	// global recorder. The root package passes the owning client's.
 	Recorder otel.Recorder
 
-	// Addr is the target every (re)connect dials; a handoff can redirect
-	// the manager by rewriting it.
+	// Addr is the address of every dial of the shared connection.
+	// Before a dial other than the first, the ResolveAddress hook of
+	// the owner can give the manager a new address. The manager stores
+	// a non-empty answer in Addr. A maintenance handoff uses the hook to
+	// redirect the dials.
 	Addr string
 
 	// WriteTimeout bounds every command write on the shared connection.
@@ -30,20 +33,27 @@ type Config struct {
 	// <= 0 means fallbackWriteTimeout, never "no deadline".
 	WriteTimeout time.Duration
 
-	// MinRetryBackoff and ReconnectMaxBackoff bound the read loop's
-	// exponential reconnect backoff between dials.
+	// MinRetryBackoff and ReconnectMaxBackoff are the lower and the
+	// upper bound of the backoff of listen. listen waits for that
+	// backoff before it tries to receive again after errors. The dialer
+	// replaces a MinRetryBackoff of 0 or less with 10 milliseconds. The
+	// dialer also raises ReconnectMaxBackoff to MinRetryBackoff when
+	// ReconnectMaxBackoff is smaller.
 	MinRetryBackoff     time.Duration
 	ReconnectMaxBackoff time.Duration
 
 	// DialRetries is the number of extra attempts a dial makes after a
 	// failed one before the failure is reported; <= 0 means none.
 	DialRetries int
-	// DialRetryBackoff is the pause between a dial's attempts; attempt is
-	// 0-based (0: the pause after the first failed attempt), and a
-	// negative result means none. The root package passes the client's
-	// dial retry policy (Options.DialerRetryBackoff / DialerRetryTimeout),
-	// so the shared connection is dialed like the pool's. nil falls back
-	// to the reconnect backoff above.
+	// DialRetryBackoff returns the pause between two attempts of a
+	// dial. The argument is the number of the failed attempt. The count
+	// starts at 0, so the pause after the first failed attempt is
+	// DialRetryBackoff(0). A negative result means no pause. The root
+	// package passes Options.DialerRetryBackoff, or a constant pause
+	// from Options.DialerRetryTimeout when that option is nil. The
+	// shared connection is then dialed like the connections of the pool.
+	// A nil DialRetryBackoff makes the dialer use the backoff of
+	// MinRetryBackoff and ReconnectMaxBackoff.
 	DialRetryBackoff func(attempt int) time.Duration
 
 	// HealthCheckInterval is how long the shared connection may stay
@@ -81,7 +91,10 @@ type Config struct {
 	// subscribe family and PING are refused while it is subscribed.
 	RESP2 bool
 
-	// LogInterval rate-limits recurring warning logs.
+	// LogInterval is the minimum time between two lines of a recurring
+	// warning log. The log line about a dropped message and the log line
+	// about a skipped frame are examples. A LogInterval of 0 or less
+	// makes the logger write every line.
 	LogInterval time.Duration
 
 	// ChanSize is the buffer size of a handle's events stream and of the

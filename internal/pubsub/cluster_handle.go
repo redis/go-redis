@@ -22,7 +22,7 @@ type shardPart struct {
 	handle    PubSuber
 	schannels map[string]struct{}
 	// leaving holds the shard channels unsubscribed on this part whose
-	// confirmation is still owed (see leaveLocked). A slot part with
+	// confirmation is still owed (see releaseLocked). A slot part with
 	// nothing placed and nothing leaving is detached and closed (see
 	// drainedLocked): closing it earlier would end its stream before
 	// the confirmations the consumer is owed came through, keeping it
@@ -31,9 +31,9 @@ type shardPart struct {
 	leaving map[string]struct{}
 	// pending counts, per shard channel, the subscribe writes of it in
 	// flight on this part. A channel is placed under the composite's
-	// locks but written with them released — the write dials the node
+	// locks but written with them released - the write dials the node
 	// when it has no connection, and a dial must not stall the
-	// composite's other operations — so a release can overtake the
+	// composite's other operations - so a release can overtake the
 	// write. The releaser then leaves the unsubscribe to the writer (see
 	// releaseLocked, settleLocked): sent by the releaser, it could reach
 	// the node's manager before the subscribe and leave the channel
@@ -53,28 +53,23 @@ func (p *shardPart) placeLocked(chs map[string]struct{}) {
 	}
 }
 
-// leaveLocked moves ch from placed to leaving. Callers must hold the
-// composite's mu.
-func (p *shardPart) leaveLocked(ch string) {
-	delete(p.schannels, ch)
-	if p.leaving == nil {
-		p.leaving = make(map[string]struct{})
-	}
-	p.leaving[ch] = struct{}{}
-}
-
 // releaseLocked moves ch from placed to leaving and reports whether its
 // unsubscribe is the caller's to write: it is not while a subscribe
 // write of ch is in flight, whose writer then writes it (see pending).
 // Callers must hold the composite's mu.
 func (p *shardPart) releaseLocked(ch string) bool {
-	p.leaveLocked(ch)
+	delete(p.schannels, ch)
+	if p.leaving == nil {
+		p.leaving = make(map[string]struct{})
+	}
+	p.leaving[ch] = struct{}{}
 	return p.pending[ch] == 0
 }
 
-// settleLocked ends a subscribe write of chs and returns, sorted, the
-// channels released while it was in flight, whose unsubscribe the
-// writer now owes (see pending). Callers must hold the composite's mu.
+// settleLocked ends a subscribe write of chs and returns the channels
+// that were released while the write was in flight, in unspecified
+// order. The writer must now write their unsubscribe (see pending).
+// Callers must hold the composite's mu.
 func (p *shardPart) settleLocked(chs map[string]struct{}) []string {
 	var release []string
 	for ch := range chs {
@@ -89,7 +84,6 @@ func (p *shardPart) settleLocked(chs map[string]struct{}) []string {
 			release = append(release, ch)
 		}
 	}
-	slices.Sort(release)
 	return release
 }
 
@@ -99,7 +93,7 @@ func (p *shardPart) drained() bool {
 }
 
 // shardHandleState is the composite handle's lifecycle state. It only
-// moves forward: open → closing (Close called) → closed (last forwarder
+// moves forward: open -> closing (Close called) -> closed (last forwarder
 // and re-route done; events stream ended).
 type shardHandleState uint8
 
@@ -125,13 +119,13 @@ type clusterShardHandle struct {
 
 	// ops is the handle's operation lock (a slot: full means held),
 	// serializing SSubscribe, SUnsubscribe and the re-route sweep's work
-	// on this handle with each other — see lockOps. It covers the
+	// on this handle with each other - see lockOps. It covers the
 	// bookkeeping of an operation (placement snapshot, owner resolve,
 	// placement), never a subscribe write: the write dials the node when
 	// it has no connection yet, and a dial to a node that stopped
 	// answering must stall neither this handle's other operations nor
 	// another handle's (see shardPart.pending for what guards the write
-	// instead). Lock order: the manager's sweepMu → ops → deliverMu → mu.
+	// instead). Lock order: ops -> deliverMu -> mu.
 	ops chan struct{}
 
 	// mu guards the fields below it up to the consumer view (lock order
@@ -144,7 +138,7 @@ type clusterShardHandle struct {
 	// retried by the re-route sweep until it lands.
 	schannels map[string]struct{}
 	// moving maps a shard channel mid-move to the part it moves to. The
-	// part it leaves keeps the channel — and keeps delivering — until
+	// part it leaves keeps the channel - and keeps delivering - until
 	// the new part confirms the subscription (see landedLocked): the
 	// two nodes act on different connections, so an unsubscribe sent
 	// before that confirmation could outrun it and open a delivery gap.
@@ -250,8 +244,6 @@ func (h *clusterShardHandle) Channel(opt ...ChannelOption) <-chan *Message {
 
 	switch h.pump {
 	case pumpAll:
-		// A closed channel instead of a panic, so callers can recover
-		// (issue #3761).
 		internal.Logger.Printf(context.Background(),
 			"redis: Channel can't be called after ChannelWithSubscriptions")
 		ch := make(chan *Message)
@@ -280,7 +272,6 @@ func (h *clusterShardHandle) ChannelWithSubscriptions(opt ...ChannelOption) <-ch
 
 	switch h.pump {
 	case pumpMessages:
-		// A closed channel instead of a panic (issue #3761).
 		internal.Logger.Printf(context.Background(),
 			"redis: ChannelWithSubscriptions can't be called after Channel")
 		ch := make(chan any)
@@ -293,9 +284,6 @@ func (h *clusterShardHandle) ChannelWithSubscriptions(opt ...ChannelOption) <-ch
 	}
 	return h.allCh
 }
-
-// The PubSubConfiger methods update the cluster-wide config: the seed
-// plus every owned node manager (see ClusterManager.updateAll).
 
 // UpdatePingTimeout sets the health-check ping timeout of every owned
 // manager.
@@ -412,7 +400,7 @@ func (h *clusterShardHandle) landedLocked(p *shardPart, ev any) (release map[*sh
 // held them and closes the parts landedLocked emptied: closing the
 // handle ends its stream, and the exiting forwarder runs the close
 // accounting. The old part's unsubscribe confirmation is then
-// suppressed by stampLocked — the composite stays subscribed. Callers
+// suppressed by stampLocked - the composite stays subscribed. Callers
 // must not hold h.mu.
 func (h *clusterShardHandle) releaseParts(release map[*shardPart][]string, emptied []*shardPart) {
 	if len(release) == 0 {
@@ -435,7 +423,7 @@ func (h *clusterShardHandle) releaseParts(release map[*shardPart][]string, empti
 // Count, as handle.deliverSubscriptionLocked does for a standalone
 // handle, and reports whether the event is delivered at all: the
 // unsubscribe confirmation a shard channel's old part produces when the
-// channel moved to another part (see landedLocked) is not — the
+// channel moved to another part (see landedLocked) is not - the
 // composite is still subscribed, and a consumer watching
 // ChannelWithSubscriptions sees the resubscription on the new node (a
 // confirmation with an unchanged Count, like a reconnect replay's),
@@ -527,9 +515,9 @@ func (h *clusterShardHandle) shouldCloseLocked() bool {
 	return h.state == shardHandleClosing && h.active == 0 && h.rerouting == 0
 }
 
-// placement snapshots where every shard channel lives: the part and
+// placementLocked snapshots where every shard channel lives: the part and
 // addr per placed channel, plus the full list of channels a sweep must
-// resolve (placed ∪ desired). A channel mid-move is placed on the part
+// resolve (placed + desired). A channel mid-move is placed on the part
 // it moves to; the part it leaves is released once that one confirms.
 // Callers must hold h.mu.
 func (h *clusterShardHandle) placementLocked() (current map[string]*shardPart, currentAddrs map[string]string, all []string) {
@@ -558,10 +546,11 @@ func (h *clusterShardHandle) placementLocked() (current map[string]*shardPart, c
 // reroute moves every shard channel whose slot owner no longer matches
 // the part it lives on to the current owner: subscribe on the new node,
 // and release the channel on the old part only once the new node
-// confirmed it — overlap beats a delivery gap. The events stream is
+// confirmed it - overlap beats a delivery gap. The events stream is
 // untouched. Serialized with the handle's own operations by its
 // operation lock, held through the placement and released for the
-// writes (see ops); callers hold the manager's sweepMu.
+// writes (see ops). rerouteShards is its only caller; sweeps never
+// overlap (see ClusterManager.rerouteShards).
 func (h *clusterShardHandle) reroute(ctx context.Context) error {
 	if err := h.lockOps(ctx); err != nil {
 		return err
@@ -631,7 +620,7 @@ type placement struct {
 	// fresh marks a target created for this placement; nm is then its
 	// node manager, forgotten if the write finds it closed.
 	fresh bool
-	nm    *Manager
+	nm    *NodeManager
 	// moved are the channels to subscribe on target: those of the group
 	// not placed on the node already. old maps each of them that moves
 	// off another part to that part.
@@ -644,8 +633,8 @@ type placement struct {
 // they were resolved with, and returns the placements for
 // writePlacements. Nothing is written here: placing under the locks and
 // writing with them released is what keeps a dial from stalling the
-// handle's other operations (see ops), and placing BEFORE the write —
-// the part registered, its forwarder running — is what makes a release
+// handle's other operations (see ops), and placing BEFORE the write -
+// the part registered, its forwarder running - is what makes a release
 // or a confirmation that lands mid-write see the channels (see
 // shardPart.pending, drainedLocked). Callers must hold ops and must not
 // hold h.mu.
@@ -688,8 +677,8 @@ func (h *clusterShardHandle) placeGroups(groups map[string]map[string]struct{}, 
 // placeLocked places pl's channels on the handle's part of pl.addr,
 // joining the existing one (a fresh part per call would leak one
 // emptied part per migration cycle) or creating it: registered and
-// forwarding before anything is written, so a confirmation — which may
-// arrive before the write returns — finds it. A relocated channel is
+// forwarding before anything is written, so a confirmation - which may
+// arrive before the write returns - finds it. A relocated channel is
 // marked moving to the target if the part it leaves still carries it
 // (one that ended meanwhile left it unplaced: nothing to release), and
 // stays on that part until the target confirms it (see landedLocked).
@@ -752,17 +741,17 @@ func (h *clusterShardHandle) writePlacements(ctx context.Context, placements []*
 // writePlacement subscribes pl's channels on its part and settles the
 // write: a channel released while it was in flight is unsubscribed
 // here, by the writer (see shardPart.pending). A fresh part whose node
-// manager closed under it — pruned between the lookup and the write,
-// handing out a handle born closed — is replaced and the write retried,
+// manager closed under it - pruned between the lookup and the write,
+// handing out a handle born closed - is replaced and the write retried,
 // with the channels still desired: one released while the write was in
 // flight must not come back subscribed on the replacement. A failed
-// dial leaves the channels placed — the engine keeps their
+// dial leaves the channels placed - the engine keeps their
 // registration for its reconnect replay, and a part they move off keeps
-// delivering meanwhile — and is reported. Callers must hold no lock.
+// delivering meanwhile - and is reported. Callers must hold no lock.
 func (h *clusterShardHandle) writePlacement(ctx context.Context, pl *placement) error {
 	for {
 		target := pl.target
-		_, err := target.handle.SSubscribe(ctx, slices.Sorted(maps.Keys(pl.moved))...)
+		err := target.handle.SSubscribe(ctx, slices.Sorted(maps.Keys(pl.moved))...)
 
 		h.mu.Lock()
 		release := target.settleLocked(pl.moved)
@@ -879,34 +868,28 @@ func (h *clusterShardHandle) broadcastPart() (PubSuber, error) {
 
 // Subscribe adds regular channel subscriptions, carried by the
 // broadcast part.
-func (h *clusterShardHandle) Subscribe(ctx context.Context, channels ...string) (PubSuber, error) {
+func (h *clusterShardHandle) Subscribe(ctx context.Context, channels ...string) error {
 	bh, err := h.broadcastPart()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if _, err := bh.Subscribe(ctx, channels...); err != nil {
-		return nil, err
-	}
-	return h, nil
+	return bh.Subscribe(ctx, channels...)
 }
 
 // PSubscribe adds pattern subscriptions, carried by the broadcast part.
-func (h *clusterShardHandle) PSubscribe(ctx context.Context, patterns ...string) (PubSuber, error) {
+func (h *clusterShardHandle) PSubscribe(ctx context.Context, patterns ...string) error {
 	bh, err := h.broadcastPart()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if _, err := bh.PSubscribe(ctx, patterns...); err != nil {
-		return nil, err
-	}
-	return h, nil
+	return bh.PSubscribe(ctx, patterns...)
 }
 
 // Unsubscribe removes regular channel subscriptions from the broadcast
 // part, created for the purpose (no dial) if the handle has none: a
 // handle that owns none of the channels still gets the confirmations
-// the server would have answered with — synthesized by the part's
-// manager, as for a standalone handle — so a Receive awaiting them
+// the server would have answered with - synthesized by the part's
+// manager, as for a standalone handle - so a Receive awaiting them
 // returns instead of blocking.
 func (h *clusterShardHandle) Unsubscribe(ctx context.Context, channels ...string) error {
 	bh, err := h.broadcastPart()
@@ -931,9 +914,9 @@ func (h *clusterShardHandle) PUnsubscribe(ctx context.Context, patterns ...strin
 // not be placed are retried by the reload-driven re-route sweep, so the
 // subscription self-heals even though the root client discards this
 // error.
-func (h *clusterShardHandle) SSubscribe(ctx context.Context, channels ...string) (PubSuber, error) {
+func (h *clusterShardHandle) SSubscribe(ctx context.Context, channels ...string) error {
 	if len(channels) == 0 {
-		return nil, ErrNoShardChannels
+		return ErrNoShardChannels
 	}
 
 	// Serialized with the handle's other operations and the re-route
@@ -941,7 +924,7 @@ func (h *clusterShardHandle) SSubscribe(ctx context.Context, channels ...string)
 	// channel on two parts of one node), released for the writes (see
 	// ops). The wait honors ctx.
 	if err := h.lockOps(ctx); err != nil {
-		return nil, err
+		return err
 	}
 	unlock := sync.OnceFunc(h.unlockOps)
 	defer unlock()
@@ -952,7 +935,7 @@ func (h *clusterShardHandle) SSubscribe(ctx context.Context, channels ...string)
 	h.mu.Lock()
 	if h.state != shardHandleOpen {
 		h.mu.Unlock()
-		return nil, pool.ErrClosed
+		return pool.ErrClosed
 	}
 	for _, ch := range channels {
 		h.schannels[ch] = struct{}{}
@@ -966,24 +949,24 @@ func (h *clusterShardHandle) SSubscribe(ctx context.Context, channels ...string)
 		// The channels stay desired-but-unplaced; the reload's sweep
 		// retries them.
 		h.m.hooks.RequestReload()
-		return nil, err
+		return err
 	}
 
 	placements, err := h.placeGroups(groups, current)
 	unlock()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := h.writePlacements(ctx, placements); err != nil {
 		if errors.Is(err, pool.ErrClosed) {
-			return nil, err
+			return err
 		}
 		// A failed dial: the part is attached and recovers on its own,
 		// and the reload's sweep retries the placement.
 		h.m.hooks.RequestReload()
-		return nil, err
+		return err
 	}
-	return h, nil
+	return nil
 }
 
 // SUnsubscribe removes the handle's subscription to the given shard
@@ -999,7 +982,7 @@ func (h *clusterShardHandle) SUnsubscribe(ctx context.Context, channels ...strin
 		return err
 	}
 	defer h.unlockOps()
-	// A cancelled caller gets nothing done on its behalf — before any
+	// A cancelled caller gets nothing done on its behalf - before any
 	// state changes: the parts are written with the cancellation
 	// detached (below), so this is the one place ctx is honored.
 	if err := ctx.Err(); err != nil {
@@ -1015,7 +998,7 @@ func (h *clusterShardHandle) SUnsubscribe(ctx context.Context, channels ...strin
 	// detached once its last confirmation came through (see
 	// drainedLocked). A channel whose subscribe write is in flight is
 	// left to that writer to unsubscribe (see shardPart.pending). A
-	// channel on no part — never placed, or released already — gets its
+	// channel on no part - never placed, or released already - gets its
 	// confirmation synthesized, as the server would have answered and
 	// as a standalone handle does for a channel it does not own, so a
 	// Receive awaiting it returns; so does a bare release that finds
@@ -1102,8 +1085,8 @@ func (h *clusterShardHandle) SUnsubscribe(ctx context.Context, channels ...strin
 	// bowed out on a cancellation that landed meanwhile would keep the
 	// node subscribed to channels nothing here places any more, with no
 	// retry to release them (a retry finds nothing placed). Writes are
-	// bounded by the write timeout, not by ctx. The errors left — a
-	// closed part, a failed write — leave nothing to roll back: the
+	// bounded by the write timeout, not by ctx. The errors left - a
+	// closed part, a failed write - leave nothing to roll back: the
 	// engine has dropped the registration either way and settles the
 	// confirmations owed itself.
 	writeCtx := context.WithoutCancel(ctx)
@@ -1117,7 +1100,7 @@ func (h *clusterShardHandle) SUnsubscribe(ctx context.Context, channels ...strin
 }
 
 // Subscriptions returns the names the composite is subscribed to;
-// shard channels are desired ∪ placed (a channel awaiting placement is
+// shard channels are desired + placed (a channel awaiting placement is
 // registered intent).
 func (h *clusterShardHandle) Subscriptions() (channels, patterns, schannels []string) {
 	h.mu.Lock()
@@ -1178,13 +1161,12 @@ func (h *clusterShardHandle) PingSilent(ctx context.Context, payload ...string) 
 	return nil
 }
 
-// pingParts returns the parts a ping goes to: the handle's parts, or —
-// for a handle with none — its broadcast part, created for the purpose.
-// Pinging through a part of this handle, never the manager, keeps the
-// pong attributed to it (a manager-level ping consumes the pong
-// silently, and Receive would wait for the next event instead) and the
-// dialed connection owned by it, so Close releases the connection
-// instead of leaving it to the cluster client's own Close.
+// pingParts returns the parts a ping goes to: the handle's parts, or -
+// for a handle with none - its broadcast part, created for the purpose.
+// Pinging through a part of this handle keeps the pong attributed to
+// it, so Receive gets it, and keeps the dialed connection owned by
+// it, so Close releases the connection instead of leaving it to the
+// cluster client's own Close.
 func (h *clusterShardHandle) pingParts() ([]*shardPart, error) {
 	parts, err := h.openParts()
 	if err != nil {
@@ -1202,8 +1184,7 @@ func (h *clusterShardHandle) pingParts() ([]*shardPart, error) {
 
 // ClientSetName names the broadcast connection through this handle's
 // broadcast part, so the +OK reply surfaces on the composite Events as
-// a Pong like the standalone handle's does (the manager-level call
-// would consume it silently).
+// a Pong like the standalone handle's does.
 func (h *clusterShardHandle) ClientSetName(ctx context.Context, name string) error {
 	bh, err := h.broadcastPart()
 	if err != nil {

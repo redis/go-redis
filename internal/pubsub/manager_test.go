@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"runtime"
 	"slices"
 	"strings"
@@ -24,7 +23,8 @@ func TestManagerFanout(t *testing.T) {
 		srv := newFakeServer()
 		m := newTestManager(t, srv, testConfig("node:6379"))
 
-		h, err := m.Subscribe(ctx, "ch1")
+		h := m.NewHandle()
+		err := h.Subscribe(ctx, "ch1")
 		if err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
@@ -48,11 +48,13 @@ func TestManagerFanout(t *testing.T) {
 		srv := newFakeServer()
 		m := newTestManager(t, srv, testConfig("node:6379"))
 
-		h1, err := m.Subscribe(ctx, "shared")
+		h1 := m.NewHandle()
+		err := h1.Subscribe(ctx, "shared")
 		if err != nil {
 			t.Fatalf("Subscribe h1: %v", err)
 		}
-		h2, err := m.Subscribe(ctx, "shared")
+		h2 := m.NewHandle()
+		err = h2.Subscribe(ctx, "shared")
 		if err != nil {
 			t.Fatalf("Subscribe h2: %v", err)
 		}
@@ -77,11 +79,13 @@ func TestManagerFanout(t *testing.T) {
 		srv := newFakeServer()
 		m := newTestManager(t, srv, testConfig("node:6379"))
 
-		hp, err := m.PSubscribe(ctx, "news.*")
+		hp := m.NewHandle()
+		err := hp.PSubscribe(ctx, "news.*")
 		if err != nil {
 			t.Fatalf("PSubscribe: %v", err)
 		}
-		hs, err := m.SSubscribe(ctx, "news.tech")
+		hs := m.NewHandle()
+		err = hs.SSubscribe(ctx, "news.tech")
 		if err != nil {
 			t.Fatalf("SSubscribe: %v", err)
 		}
@@ -119,7 +123,8 @@ func TestManagerFanout(t *testing.T) {
 		srv := newFakeServer()
 		m := newTestManager(t, srv, testConfig("node:6379"))
 
-		owner, err := m.Subscribe(ctx, "live")
+		owner := m.NewHandle()
+		err := owner.Subscribe(ctx, "live")
 		if err != nil {
 			t.Fatalf("Subscribe owner: %v", err)
 		}
@@ -130,7 +135,8 @@ func TestManagerFanout(t *testing.T) {
 			t.Fatalf("owner event = %#v, want the live confirmation", sub)
 		}
 
-		joiner, err := m.Subscribe(ctx, "live")
+		joiner := m.NewHandle()
+		err = joiner.Subscribe(ctx, "live")
 		if err != nil {
 			t.Fatalf("Subscribe joiner: %v", err)
 		}
@@ -159,7 +165,8 @@ func TestManagerFanout(t *testing.T) {
 		srv := newFakeServer()
 		m := newTestManager(t, srv, testConfig("node:6379"))
 
-		h, err := m.Subscribe(ctx, "conf")
+		h := m.NewHandle()
+		err := h.Subscribe(ctx, "conf")
 		if err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
@@ -184,7 +191,8 @@ func TestManagerFanout(t *testing.T) {
 		srv := newFakeServer()
 		m := newTestManager(t, srv, testConfig("node:6379"))
 
-		h, err := m.Subscribe(ctx, "modes")
+		h := m.NewHandle()
+		err := h.Subscribe(ctx, "modes")
 		if err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
@@ -204,15 +212,17 @@ func TestManagerUnsubscribe(t *testing.T) {
 	srv := newFakeServer()
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h1, err := m.Subscribe(ctx, "shared")
+	h1 := m.NewHandle()
+	err := h1.Subscribe(ctx, "shared")
 	if err != nil {
 		t.Fatalf("Subscribe h1: %v", err)
 	}
-	h2, err := m.Subscribe(ctx, "shared")
+	h2 := m.NewHandle()
+	err = h2.Subscribe(ctx, "shared")
 	if err != nil {
 		t.Fatalf("Subscribe h2: %v", err)
 	}
-	if _, err := h2.Subscribe(ctx, "keep"); err != nil {
+	if err := h2.Subscribe(ctx, "keep"); err != nil {
 		t.Fatalf("Subscribe keep: %v", err)
 	}
 	ch2 := h2.Channel()
@@ -231,7 +241,7 @@ func TestManagerUnsubscribe(t *testing.T) {
 	fsc.expectCmd(t, "ping")
 	fsc.pong([]string{"ping"})
 	fsc.expectNoCmd(t, 100*time.Millisecond)
-	if _, err := h1.Subscribe(ctx, "revived"); err != nil {
+	if err := h1.Subscribe(ctx, "revived"); err != nil {
 		t.Fatalf("Subscribe after drain: %v", err)
 	}
 	fsc.expectCmd(t, "subscribe", "revived")
@@ -281,13 +291,14 @@ func TestManagerUnsubscribe(t *testing.T) {
 	if err := h2.Close(); err != nil {
 		t.Fatalf("h2 Close: %v", err)
 	}
-	if _, err := h2.Subscribe(ctx, "again"); !errors.Is(err, pool.ErrClosed) {
+	if err := h2.Subscribe(ctx, "again"); !errors.Is(err, pool.ErrClosed) {
 		t.Fatalf("Subscribe on closed handle = %v, want pool.ErrClosed", err)
 	}
 	expectChanClosed(t, ch2)
 
 	// The next Subscribe redials lazily (un-parking the read loop).
-	h3, err := m.Subscribe(ctx, "fresh")
+	h3 := m.NewHandle()
+	err = h3.Subscribe(ctx, "fresh")
 	if err != nil {
 		t.Fatalf("Subscribe after idle: %v", err)
 	}
@@ -308,11 +319,12 @@ func TestManagerReconnect(t *testing.T) {
 		srv := newFakeServer()
 		m := newTestManager(t, srv, testConfig("node:6379"))
 
-		h, err := m.Subscribe(ctx, "ch1")
+		h := m.NewHandle()
+		err := h.Subscribe(ctx, "ch1")
 		if err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
-		if _, err := h.PSubscribe(ctx, "pat.*"); err != nil {
+		if err := h.PSubscribe(ctx, "pat.*"); err != nil {
 			t.Fatalf("PSubscribe: %v", err)
 		}
 		ch := h.Channel()
@@ -344,7 +356,8 @@ func TestManagerReconnect(t *testing.T) {
 		srv := newFakeServer()
 		m := newTestManager(t, srv, testConfig("node:6379"))
 
-		h, err := m.SSubscribe(ctx, "{a}ch")
+		h := m.NewHandle()
+		err := h.SSubscribe(ctx, "{a}ch")
 		if err != nil {
 			t.Fatalf("SSubscribe: %v", err)
 		}
@@ -373,10 +386,10 @@ func TestManagerReconnect(t *testing.T) {
 			default:
 			}
 		}
-		m := NewManager(testConfig("node:6379"), hooks)
+		m := NewNodeManager(testConfig("node:6379"), hooks)
 		t.Cleanup(func() { _ = m.Close() })
 
-		if _, err := m.Subscribe(ctx, "ch1"); err != nil {
+		if err := m.NewHandle().Subscribe(ctx, "ch1"); err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
 		fsc1 := srv.waitDial(t)
@@ -402,7 +415,8 @@ func TestManagerReconnect(t *testing.T) {
 		srv := newFakeServer()
 		m := newTestManager(t, srv, testConfig("node:6379"))
 
-		h, err := m.Subscribe(ctx, "ch1")
+		h := m.NewHandle()
+		err := h.Subscribe(ctx, "ch1")
 		if err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
@@ -413,7 +427,7 @@ func TestManagerReconnect(t *testing.T) {
 		if sub, ok := recvEvent(t, h.Events()).(*Subscription); !ok || sub.Channel != "ch1" {
 			t.Fatalf("event = %#v, want the ch1 confirmation", sub)
 		}
-		if _, err := h.Subscribe(ctx, "denied"); err != nil {
+		if err := h.Subscribe(ctx, "denied"); err != nil {
 			t.Fatalf("Subscribe denied: %v", err)
 		}
 		fsc.expectCmd(t, "subscribe", "denied")
@@ -459,7 +473,8 @@ func TestManagerUnsubscribeWriteFailureSelfHeals(t *testing.T) {
 	m := newTestManager(t, srv, testConfig("node:6379"))
 	t.Cleanup(func() { _ = m.Close() })
 
-	h, err := m.Subscribe(ctx, "ch1")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch1")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -474,7 +489,7 @@ func TestManagerUnsubscribeWriteFailureSelfHeals(t *testing.T) {
 	// frame — a sacrificial ping — so the orphan UNSUBSCRIBE write then
 	// blocks on the synchronous pipe and hits the write timeout.
 	fsc.pauseAfterNext()
-	if err := m.Ping(ctx); err != nil {
+	if err := h.PingSilent(ctx); err != nil {
 		t.Fatalf("arming ping: %v", err)
 	}
 	if err := h.Unsubscribe(ctx, "ch1"); err == nil {
@@ -492,7 +507,7 @@ func TestManagerUnsubscribeWriteFailureSelfHeals(t *testing.T) {
 	// With nothing registered the manager stays disconnected (the read
 	// loop parks idle); the next Subscribe redials, and the fresh
 	// connection replays nothing beyond it — the handle is revivable.
-	if _, err := h.Subscribe(ctx, "ch2"); err != nil {
+	if err := h.Subscribe(ctx, "ch2"); err != nil {
 		t.Fatalf("Subscribe after self-heal: %v", err)
 	}
 	fsc2 := srv.waitDial(t)
@@ -517,7 +532,8 @@ func TestManagerRedirectReplyRequestsReload(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = m.Close() })
 
-	h, err := m.SSubscribe(ctx, "{a}ch")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "{a}ch")
 	if err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
@@ -561,7 +577,8 @@ func TestManagerAskReplyDoesNotRequestReload(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = m.Close() })
 
-	h, err := m.SSubscribe(ctx, "{a}ch")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "{a}ch")
 	if err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
@@ -612,7 +629,7 @@ func TestManagerSubscribeSelfHeals(t *testing.T) {
 	ch := h.Channel()
 
 	srv.setDialErr(errors.New("node is down"))
-	if _, err := h.Subscribe(ctx, "ch1"); err == nil {
+	if err := h.Subscribe(ctx, "ch1"); err == nil {
 		t.Fatal("Subscribe with failing dial succeeded, want error")
 	}
 
@@ -628,73 +645,6 @@ func TestManagerSubscribeSelfHeals(t *testing.T) {
 	}
 }
 
-// TestManagerSubscribeRollsBackFreshHandle pins the counterpart: a
-// handle created by the failing Manager.Subscribe call itself is
-// returned as nil, so nobody could consume or Close it — its
-// registration must be rolled back, leaving the manager idle.
-func TestManagerSubscribeRollsBackFreshHandle(t *testing.T) {
-	ctx := context.Background()
-	srv := newFakeServer()
-	m := newTestManager(t, srv, testConfig("node:6379"))
-
-	srv.setDialErr(errors.New("node is down"))
-	if _, err := m.Subscribe(ctx, "ch1"); err == nil {
-		t.Fatal("Subscribe with failing dial succeeded, want error")
-	}
-
-	m.mu.Lock()
-	handles, subs := len(m.handles), len(m.subscribers)
-	m.mu.Unlock()
-	if handles != 0 || subs != 0 {
-		t.Fatalf("after rolled-back Subscribe: %d handles, %d subscriptions registered, want 0, 0", handles, subs)
-	}
-	if !m.CloseIfIdle() {
-		t.Fatal("manager not idle after rolled-back Subscribe")
-	}
-}
-
-// TestManagerSubscribeWriteFailureRollsBackFreshHandle is
-// TestManagerSubscribeRollsBackFreshHandle for the other failure leg:
-// the dial succeeds but the subscribe WRITE fails. The caller still gets
-// (nil, err), so the fresh handle's registration must be rolled back —
-// otherwise the reconnect replay would resubscribe channels nobody
-// drains and the manager could never go idle.
-func TestManagerSubscribeWriteFailureRollsBackFreshHandle(t *testing.T) {
-	ctx := context.Background()
-	cfg := testConfig("node:6379")
-	// Dials hand out a conn whose server end is already closed: the dial
-	// itself succeeds, the subscribe write then fails.
-	deadDial := func(ctx context.Context, addr string) (*pool.Conn, error) {
-		client, server := net.Pipe()
-		_ = server.Close()
-		return pool.NewConn(client), nil
-	}
-	m := NewManager(cfg, funcHooks{
-		newConn:           deadDial,
-		shouldReplaceConn: testShouldHandoff,
-		resolveAddress:    testResolveHandoff,
-	})
-	t.Cleanup(func() { _ = m.Close() })
-
-	h, err := m.Subscribe(ctx, "ch1")
-	if err == nil {
-		t.Fatal("Subscribe with failing write succeeded, want error")
-	}
-	if h != nil {
-		t.Fatal("Subscribe returned a handle alongside the error, want nil")
-	}
-
-	m.mu.Lock()
-	handles, subs := len(m.handles), len(m.subscribers)
-	m.mu.Unlock()
-	if handles != 0 || subs != 0 {
-		t.Fatalf("after rolled-back Subscribe: %d handles, %d subscriptions registered, want 0, 0", handles, subs)
-	}
-	if !m.CloseIfIdle() {
-		t.Fatal("manager not idle after rolled-back Subscribe")
-	}
-}
-
 // TestManagerHandoff pins the maintenance-notification reaction: a
 // connection marked for handoff (MOVING) makes the manager redirect to
 // the handoff endpoint on the next read and replay the subscriptions
@@ -704,7 +654,8 @@ func TestManagerHandoff(t *testing.T) {
 	srv := newFakeServer()
 	m := newTestManager(t, srv, testConfig("old:6379"))
 
-	h, err := m.Subscribe(ctx, "ch1")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch1")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -762,7 +713,7 @@ func TestManagerShardedSlotSplit(t *testing.T) {
 	srv := newFakeServer()
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	if _, err := m.SSubscribe(ctx, "{a}one", "{a}two", "{b}one"); err != nil {
+	if err := m.NewHandle().SSubscribe(ctx, "{a}one", "{a}two", "{b}one"); err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
 	fsc := srv.waitDial(t)
@@ -780,9 +731,10 @@ func TestManagerPing(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeServer()
 	m := newTestManager(t, srv, testConfig("node:6379"))
+	h := m.NewHandle()
 
-	// Ping dials lazily.
-	if err := m.Ping(ctx); err != nil {
+	// A silent ping dials lazily.
+	if err := h.PingSilent(ctx); err != nil {
 		t.Fatalf("Ping without conn: %v", err)
 	}
 	fsc := srv.waitDial(t)
@@ -792,7 +744,7 @@ func TestManagerPing(t *testing.T) {
 	// PING).
 	fsc.sendMessage(t, "pong", "")
 
-	h, err := m.Subscribe(ctx, "ch1")
+	err := h.Subscribe(ctx, "ch1")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -817,10 +769,9 @@ func TestManagerPing(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	// A manager-level ping (the health check's) has no waiter: its pong
-	// is consumed silently.
-	if err := m.Ping(ctx); err != nil {
-		t.Fatalf("manager Ping: %v", err)
+	// A silent ping has no waiter: its pong is consumed silently.
+	if err := h.PingSilent(ctx); err != nil {
+		t.Fatalf("silent Ping: %v", err)
 	}
 	fsc.expectCmd(t, "ping")
 	fsc.sendMessage(t, "pong", "")
@@ -902,7 +853,7 @@ func TestReadFailureNoSubscribersReleasesConn(t *testing.T) {
 	}
 
 	// A later Subscribe must dial fresh rather than reuse the corpse.
-	if _, err := m.Subscribe(ctx, "ch1"); err != nil {
+	if err := m.NewHandle().Subscribe(ctx, "ch1"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	fsc2 := srv.waitDial(t)
@@ -914,15 +865,17 @@ func TestReadFailureNoSubscribersReleasesConn(t *testing.T) {
 // sections, so the last unsubscribe can release the connection in
 // between — a dialing ping would resurrect a connection with no
 // subscribers that nothing ever closes, and whose own later pings keep
-// it alive. The checker's ping (healthPing) must report errPubSubNoConn
+// it alive. The checker's ping (pingLocked, no dial) must report errPubSubNoConn
 // instead, and still ping normally on a live conn.
 func TestHealthCheckPingDoesNotRedial(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeServer()
 	srv.autoConfirm = true
-	m := newTestManager(t, srv, testConfig("node:6379"))
+	cfg := testConfig("node:6379")
+	m := newTestManager(t, srv, cfg)
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -937,8 +890,11 @@ func TestHealthCheckPingDoesNotRedial(t *testing.T) {
 
 	// The health-check ping landing after the release (the racy
 	// interleaving this pins) must skip, not dial.
-	if _, err := m.healthPing(ctx); !errors.Is(err, errPubSubNoConn) {
-		t.Fatalf("non-dialing ping on a released conn = %v, want errPubSubNoConn", err)
+	m.mu.Lock()
+	_, pingErr := m.pingLocked(context.Background(), cfg.PingTimeout, nil, nil, false)
+	m.mu.Unlock()
+	if !errors.Is(pingErr, errPubSubNoConn) {
+		t.Fatalf("non-dialing ping on a released conn = %v, want errPubSubNoConn", pingErr)
 	}
 	select {
 	case <-srv.dialCh:
@@ -947,13 +903,16 @@ func TestHealthCheckPingDoesNotRedial(t *testing.T) {
 	}
 
 	// With a live connection the health-check ping writes as before.
-	if _, err := m.Subscribe(ctx, "ch2"); err != nil {
+	if err := m.NewHandle().Subscribe(ctx, "ch2"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	fsc2 := srv.waitDial(t)
 	fsc2.expectCmd(t, "subscribe", "ch2")
-	if _, err := m.healthPing(ctx); err != nil {
-		t.Fatalf("non-dialing ping with a live conn: %v", err)
+	m.mu.Lock()
+	_, pingErr = m.pingLocked(context.Background(), cfg.PingTimeout, nil, nil, false)
+	m.mu.Unlock()
+	if pingErr != nil {
+		t.Fatalf("non-dialing ping with a live conn: %v", pingErr)
 	}
 	fsc2.expectCmd(t, "ping")
 	// Answer it: the ping queued a nil pong slot that must consume its
@@ -975,11 +934,13 @@ func TestManagerSlowConsumerBacklog(t *testing.T) {
 	cfg.ChanSize = 2 // events buffer size: the confirmation and one message
 	m := newTestManager(t, srv, cfg)
 
-	slow, err := m.Subscribe(ctx, "slow")
+	slow := m.NewHandle()
+	err := slow.Subscribe(ctx, "slow")
 	if err != nil {
 		t.Fatalf("Subscribe slow: %v", err)
 	}
-	fence, err := m.Subscribe(ctx, "fence")
+	fence := m.NewHandle()
+	err = fence.Subscribe(ctx, "fence")
 	if err != nil {
 		t.Fatalf("Subscribe fence: %v", err)
 	}
@@ -1025,11 +986,13 @@ func TestManagerBacklogLimitDropsMessagesOnly(t *testing.T) {
 	cfg.BacklogLimit = 3 * messageSize(&Message{Channel: "lim", Payload: "m1"})
 	m := newTestManager(t, srv, cfg)
 
-	h, err := m.Subscribe(ctx, "lim")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "lim")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	fence, err := m.Subscribe(ctx, "fence")
+	fence := m.NewHandle()
+	err = fence.Subscribe(ctx, "fence")
 	if err != nil {
 		t.Fatalf("Subscribe fence: %v", err)
 	}
@@ -1044,7 +1007,7 @@ func TestManagerBacklogLimitDropsMessagesOnly(t *testing.T) {
 	for i := 1; i <= 9; i++ {
 		fsc.sendMessage(t, "message", "lim", fmt.Sprintf("m%d", i))
 	}
-	if _, err := h.Subscribe(ctx, "lim2"); err != nil {
+	if err := h.Subscribe(ctx, "lim2"); err != nil {
 		t.Fatalf("Subscribe lim2: %v", err)
 	}
 	fsc.expectCmd(t, "subscribe", "lim2")
@@ -1089,7 +1052,7 @@ func TestManagerHealthCheck(t *testing.T) {
 	cfg.WriteTimeout = 100 * time.Millisecond
 	m := newTestManager(t, srv, cfg)
 
-	if _, err := m.Subscribe(ctx, "hc"); err != nil {
+	if err := m.NewHandle().Subscribe(ctx, "hc"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	fsc1 := srv.waitDial(t)
@@ -1129,7 +1092,8 @@ func TestHealthCheckRuntimeUpdates(t *testing.T) {
 		cfg.HealthCheckInterval = interval
 		m := newTestManager(t, srv, cfg)
 
-		h, err := m.Subscribe(ctx, "hc")
+		h := m.NewHandle()
+		err := h.Subscribe(ctx, "hc")
 		if err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
@@ -1205,7 +1169,8 @@ func TestPingTimeoutAppliesAtRuntime(t *testing.T) {
 	cfg.PingTimeout = 30 * time.Second
 	m := newTestManager(t, srv, cfg)
 
-	h, err := m.Subscribe(ctx, "pt")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "pt")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1256,7 +1221,8 @@ func TestReconnectTimeoutAppliesAtRuntime(t *testing.T) {
 		}
 	})
 
-	h, err := m.Subscribe(ctx, "rt")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "rt")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1315,7 +1281,8 @@ func TestCloseSubscribeRaceLeavesNoOrphan(t *testing.T) {
 			}
 		}
 
-		h, err := m.Subscribe(ctx, "seed")
+		h := m.NewHandle()
+		err := h.Subscribe(ctx, "seed")
 		if err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
@@ -1323,7 +1290,7 @@ func TestCloseSubscribeRaceLeavesNoOrphan(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_, _ = h.Subscribe(ctx, "raced")
+			h.Subscribe(ctx, "raced")
 		}()
 		go func() {
 			defer wg.Done()
@@ -1360,7 +1327,7 @@ func TestReadFailureReconnectBounded(t *testing.T) {
 		}
 	})
 
-	if _, err := m.Subscribe(ctx, "rb"); err != nil {
+	if err := m.NewHandle().Subscribe(ctx, "rb"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	fsc := srv.waitDial(t)
@@ -1386,86 +1353,6 @@ func TestReadFailureReconnectBounded(t *testing.T) {
 	}
 }
 
-// TestManagerLevelUnsubscribe pins the manager-level (all handles)
-// unsubscribe variants and the reconnect-failure hook setter.
-func TestManagerLevelUnsubscribe(t *testing.T) {
-	ctx := context.Background()
-	srv := newFakeServer()
-	hookCalls := make(chan struct{}, 100)
-	m := newTestManagerReload(t, srv, testConfig("node:6379"), func() {
-		select {
-		case hookCalls <- struct{}{}:
-		default:
-		}
-	})
-
-	h1, err := m.Subscribe(ctx, "x")
-	if err != nil {
-		t.Fatalf("Subscribe h1: %v", err)
-	}
-	ch1 := h1.Channel()
-	h2, err := m.Subscribe(ctx, "x")
-	if err != nil {
-		t.Fatalf("Subscribe h2: %v", err)
-	}
-	if _, err := h2.Subscribe(ctx, "y"); err != nil {
-		t.Fatalf("Subscribe y: %v", err)
-	}
-	if _, err := h2.PSubscribe(ctx, "p.*"); err != nil {
-		t.Fatalf("PSubscribe: %v", err)
-	}
-	if _, err := h2.SSubscribe(ctx, "s1"); err != nil {
-		t.Fatalf("SSubscribe: %v", err)
-	}
-
-	fsc := srv.waitDial(t)
-	fsc.expectCmd(t, "subscribe", "x")
-	fsc.expectCmd(t, "subscribe", "x")
-	fsc.expectCmd(t, "subscribe", "y")
-	fsc.expectCmd(t, "psubscribe", "p.*")
-	fsc.expectCmd(t, "ssubscribe", "s1")
-
-	// Manager-level Unsubscribe removes the channel from every handle:
-	// one server-side UNSUBSCRIBE for the last live owner (h1 leaves
-	// synthetically, its channel stays open).
-	if err := m.Unsubscribe(ctx, "x"); err != nil {
-		t.Fatalf("Unsubscribe: %v", err)
-	}
-	fsc.expectCmd(t, "unsubscribe", "x")
-	fsc.sendConfirm(t, "unsubscribe", "x", 3)
-	select {
-	case _, ok := <-ch1:
-		if !ok {
-			t.Fatal("h1 channel closed by an unsubscribe (only Close ends it)")
-		}
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	// No names means every pattern of every handle.
-	if err := m.PUnsubscribe(ctx); err != nil {
-		t.Fatalf("PUnsubscribe: %v", err)
-	}
-	fsc.expectCmd(t, "punsubscribe", "p.*")
-	fsc.sendConfirm(t, "punsubscribe", "p.*", 2)
-
-	if err := m.SUnsubscribe(ctx, "s1"); err != nil {
-		t.Fatalf("SUnsubscribe: %v", err)
-	}
-	fsc.expectCmd(t, "sunsubscribe", "s1")
-	fsc.sendConfirm(t, "sunsubscribe", "s1", 1)
-
-	// h2 still owns "y", so the connection stays up and the
-	// reconnect-failure hook fires when it breaks while dials fail.
-	srv.setDialErr(errors.New("node is down"))
-	_ = fsc.conn.Close()
-	select {
-	case <-hookCalls:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for the reconnect-failure hook")
-	}
-	srv.setDialErr(nil)
-}
-
 // TestManagerPumpExitsOnClose pins the pump lifecycle: a pump parked on
 // a send to an abandoned consumer channel must exit when the handle
 // closes — nobody will ever drain the channel, so without the done
@@ -1477,7 +1364,8 @@ func TestManagerPumpExitsOnClose(t *testing.T) {
 	m := newTestManager(t, srv, testConfig("node:6379"))
 	t.Cleanup(func() { _ = m.Close() })
 
-	h, err := m.Subscribe(ctx, "ch1")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch1")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1537,10 +1425,11 @@ func TestManagerClosedGuards(t *testing.T) {
 		if err := m.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		if err := m.Ping(ctx); !errors.Is(err, pool.ErrClosed) {
+		h := m.NewHandle()
+		if err := h.PingSilent(ctx); !errors.Is(err, pool.ErrClosed) {
 			t.Fatalf("Ping after Close = %v, want pool.ErrClosed", err)
 		}
-		if err := m.ClientSetName(ctx, "name"); !errors.Is(err, pool.ErrClosed) {
+		if err := h.ClientSetName(ctx, "name"); !errors.Is(err, pool.ErrClosed) {
 			t.Fatalf("ClientSetName after Close = %v, want pool.ErrClosed", err)
 		}
 		select {
@@ -1575,7 +1464,8 @@ func TestManagerClose(t *testing.T) {
 		srv := newFakeServer()
 		m := newTestManager(t, srv, testConfig("node:6379"))
 
-		h, err := m.Subscribe(ctx, "ch1")
+		h := m.NewHandle()
+		err := h.Subscribe(ctx, "ch1")
 		if err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
@@ -1589,7 +1479,7 @@ func TestManagerClose(t *testing.T) {
 		fsc.expectClosed(t)
 		expectChanClosed(t, ch)
 
-		if _, err := m.Subscribe(ctx, "again"); !errors.Is(err, pool.ErrClosed) {
+		if err := m.NewHandle().Subscribe(ctx, "again"); !errors.Is(err, pool.ErrClosed) {
 			t.Fatalf("Subscribe after Close = %v, want pool.ErrClosed", err)
 		}
 		if err := m.Close(); !errors.Is(err, pool.ErrClosed) {
@@ -1602,7 +1492,8 @@ func TestManagerClose(t *testing.T) {
 		srv.autoConfirm = true
 		m := newTestManager(t, srv, testConfig("node:6379"))
 
-		h, err := m.Subscribe(ctx, "ch1")
+		h := m.NewHandle()
+		err := h.Subscribe(ctx, "ch1")
 		if err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
@@ -1623,7 +1514,7 @@ func TestManagerClose(t *testing.T) {
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-		if _, err := m.Subscribe(ctx, "again"); !errors.Is(err, pool.ErrClosed) {
+		if err := m.NewHandle().Subscribe(ctx, "again"); !errors.Is(err, pool.ErrClosed) {
 			t.Fatalf("Subscribe after CloseIfIdle = %v, want pool.ErrClosed", err)
 		}
 	})
@@ -1641,7 +1532,8 @@ func TestHandoffDropsStaleProtocolFrames(t *testing.T) {
 	cfg.SubscribeRetryInterval = 50 * time.Millisecond
 	m := newTestManager(t, srv, cfg)
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1651,7 +1543,7 @@ func TestHandoffDropsStaleProtocolFrames(t *testing.T) {
 	waitForConfirmation(t, h.Events(), "subscribe", "ch")
 
 	// ch2's confirmation is still in flight when the handoff lands.
-	if _, err := h.Subscribe(ctx, "ch2"); err != nil {
+	if err := h.Subscribe(ctx, "ch2"); err != nil {
 		t.Fatalf("Subscribe ch2: %v", err)
 	}
 	fsc1.expectCmd(t, "subscribe", "ch2")
@@ -1700,7 +1592,8 @@ func TestHandoffKeepsLeavingConnection(t *testing.T) {
 	srv := newFakeServer()
 	m := newTestManager(t, srv, testConfig("node-a:6379"))
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1760,7 +1653,7 @@ func TestCloseIfIdleSparesLiveEmptyHandles(t *testing.T) {
 	}
 
 	// The spared handle stays usable.
-	if _, err := h.Subscribe(ctx, "ch"); err != nil {
+	if err := h.Subscribe(ctx, "ch"); err != nil {
 		t.Fatalf("Subscribe on spared handle: %v", err)
 	}
 	fsc := srv.waitDial(t)
@@ -1794,7 +1687,8 @@ func TestStaleConnErrorReplyDiscarded(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1844,14 +1738,15 @@ func TestManagerCloseClearsHandleOwnership(t *testing.T) {
 	srv.autoConfirm = true
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	if _, err := h.PSubscribe(ctx, "p.*"); err != nil {
+	if err := h.PSubscribe(ctx, "p.*"); err != nil {
 		t.Fatalf("PSubscribe: %v", err)
 	}
-	if _, err := h.SSubscribe(ctx, "sch"); err != nil {
+	if err := h.SSubscribe(ctx, "sch"); err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
 	srv.waitDial(t)
@@ -1884,7 +1779,8 @@ func TestUnparsableFrameIsSkipped(t *testing.T) {
 	cfg.ReconnectMaxBackoff = 5 * time.Second
 	m := newTestManager(t, srv, cfg)
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1925,7 +1821,8 @@ func TestCloseInterruptsListenBackoff(t *testing.T) {
 	cfg.ReconnectMaxBackoff = 30 * time.Second
 	m := newTestManager(t, srv, cfg)
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -1941,7 +1838,7 @@ func TestCloseInterruptsListenBackoff(t *testing.T) {
 	_ = fsc.conn.Close()
 	time.Sleep(200 * time.Millisecond)
 
-	frame := fmt.Sprintf("(*Manager).listen(%p", m)
+	frame := fmt.Sprintf("(*NodeManager).listen(%p", m)
 	listening := func() bool {
 		buf := make([]byte, 1<<20)
 		n := runtime.Stack(buf, true)
@@ -1966,7 +1863,7 @@ func TestCloseWithListenFirstClosesConnOnce(t *testing.T) {
 	srv := newFakeServer()
 	srv.autoConfirm = true
 	var closes atomic.Int32
-	m := NewManager(testConfig("node:6379"), funcHooks{
+	m := NewNodeManager(testConfig("node:6379"), funcHooks{
 		newConn: srv.dial,
 		closeConn: func(cn *pool.Conn) error {
 			_ = cn.Close()
@@ -1978,7 +1875,8 @@ func TestCloseWithListenFirstClosesConnOnce(t *testing.T) {
 		},
 	})
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -2005,7 +1903,7 @@ func TestCloseReportsConnCloseError(t *testing.T) {
 	srv.autoConfirm = true
 	errClose := errors.New("close failed")
 	var closes atomic.Int32
-	m := NewManager(testConfig("node:6379"), funcHooks{
+	m := NewNodeManager(testConfig("node:6379"), funcHooks{
 		newConn: srv.dial,
 		closeConn: func(cn *pool.Conn) error {
 			_ = cn.Close()
@@ -2016,7 +1914,8 @@ func TestCloseReportsConnCloseError(t *testing.T) {
 		},
 	})
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}

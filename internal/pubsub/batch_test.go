@@ -35,10 +35,11 @@ func TestBatchedMessageBeforeConsumedPush(t *testing.T) {
 			}
 		}
 	}
-	m := NewManager(testConfig("node:6379"), hooks)
+	m := NewNodeManager(testConfig("node:6379"), hooks)
 	t.Cleanup(func() { _ = m.Close() })
 
-	h, err := m.Subscribe(ctx, "p")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "p")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -59,7 +60,7 @@ func TestBatchedMessageBeforeConsumedPush(t *testing.T) {
 }
 
 // TestBatchedDeliveryKeepsFrameOrder pins that message batching (see
-// Manager.flushBatch) keeps per-handle frame order across non-message
+// NodeManager.flushBatch) keeps per-handle frame order across non-message
 // frames read from the same buffer: messages, an error reply and a
 // pong, written in one go.
 func TestBatchedDeliveryKeepsFrameOrder(t *testing.T) {
@@ -67,7 +68,8 @@ func TestBatchedDeliveryKeepsFrameOrder(t *testing.T) {
 	srv := newFakeServer()
 	m := newTestManager(t, srv, testConfig("node:6379"))
 
-	h, err := m.Subscribe(ctx, "o")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "o")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}

@@ -13,7 +13,7 @@ import (
 // RESP3 when resp3 is set, and that retires the connection stored in
 // retire (see RecheckConn). Naming the connection, not "whatever is
 // live", keeps a frame on its replacement from retiring that one too.
-func newReAuthTestManager(t *testing.T, srv *fakeServer, resp3 bool, retire *atomic.Pointer[pool.Conn]) *Manager {
+func newReAuthTestManager(t *testing.T, srv *fakeServer, resp3 bool, retire *atomic.Pointer[pool.Conn]) *NodeManager {
 	t.Helper()
 	hooks := testHooks(srv)
 	hooks.newConn = func(ctx context.Context, addr string) (*pool.Conn, error) {
@@ -26,7 +26,7 @@ func newReAuthTestManager(t *testing.T, srv *fakeServer, resp3 bool, retire *ato
 	hooks.shouldReplaceConn = func(cn *pool.Conn) bool { return cn == retire.Load() || cn.ShouldHandoff() }
 	cfg := testConfig("node-a:6379")
 	cfg.RESP2 = !resp3
-	m := NewManager(cfg, hooks)
+	m := NewNodeManager(cfg, hooks)
 	t.Cleanup(func() { _ = m.Close() })
 	return m
 }
@@ -43,7 +43,8 @@ func TestReAuthSkipsReplacedConnection(t *testing.T) {
 	var retire atomic.Pointer[pool.Conn]
 	m := newReAuthTestManager(t, srv, true, &retire)
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -99,7 +100,7 @@ func TestReAuthPasswordOnly(t *testing.T) {
 	var retire atomic.Pointer[pool.Conn]
 	m := newReAuthTestManager(t, srv, true, &retire)
 
-	if _, err := m.Subscribe(ctx, "ch"); err != nil {
+	if err := m.NewHandle().Subscribe(ctx, "ch"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	fsc := srv.waitDial(t)
@@ -120,7 +121,7 @@ func TestReAuthRESP2ReplacesConnection(t *testing.T) {
 	var retire atomic.Pointer[pool.Conn]
 	m := newReAuthTestManager(t, srv, false, &retire)
 
-	if _, err := m.Subscribe(ctx, "ch"); err != nil {
+	if err := m.NewHandle().Subscribe(ctx, "ch"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	fsc1 := srv.waitDial(t)
@@ -142,7 +143,7 @@ func TestReAuthClosedManager(t *testing.T) {
 	var retire atomic.Pointer[pool.Conn]
 	m := newReAuthTestManager(t, srv, true, &retire)
 
-	if _, err := m.Subscribe(ctx, "ch"); err != nil {
+	if err := m.NewHandle().Subscribe(ctx, "ch"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	fsc := srv.waitDial(t)

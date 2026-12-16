@@ -83,8 +83,8 @@ func (c *fakeCluster) ProcessPush(context.Context, string, *pool.Conn, *proto.Re
 	return nil
 }
 
-func (c *fakeCluster) IsBadConn(err error, allowTimeout bool, _ string) bool {
-	return testIsBadConn(err, allowTimeout)
+func (c *fakeCluster) IsBadConn(err error, _ string) bool {
+	return testIsBadConn(err)
 }
 
 func (c *fakeCluster) ShouldReplaceConn(cn *pool.Conn) bool { return testShouldHandoff(cn) }
@@ -191,7 +191,7 @@ func TestClusterSSubscribeRoutesByOwner(t *testing.T) {
 
 	h := m.NewHandle()
 	events := h.ChannelWithSubscriptions()
-	if _, err := h.SSubscribe(ctx, "a", "b"); err != nil {
+	if err := h.SSubscribe(ctx, "a", "b"); err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
 	n1 := c.nodes["n1:6379"].waitDial(t)
@@ -230,27 +230,28 @@ func TestClusterSSubscribeRoutesByOwner(t *testing.T) {
 }
 
 // TestClusterSubscribeUsesBroadcast pins that regular and pattern
-// subscriptions share the one broadcast connection, and that a manager-
-// level Subscribe hands out a composite handle (so a later SSubscribe on
-// it is slot-routed, not sent down the broadcast connection).
+// subscriptions share the one broadcast connection, and that the handle
+// a Subscribe is issued on is a composite handle (so a later SSubscribe
+// on it is slot-routed, not sent down the broadcast connection).
 func TestClusterSubscribeUsesBroadcast(t *testing.T) {
 	ctx := context.Background()
 	c := newFakeCluster("n1:6379")
 	c.own("s", "n1:6379")
 	m := newTestClusterManager(t, c)
 
-	h, err := m.Subscribe(ctx, "ch")
+	h := m.NewHandle()
+	err := h.Subscribe(ctx, "ch")
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	bc := c.broadcast.waitDial(t)
 	bc.expectCmd(t, "subscribe", "ch")
-	if _, err := h.PSubscribe(ctx, "p*"); err != nil {
+	if err := h.PSubscribe(ctx, "p*"); err != nil {
 		t.Fatalf("PSubscribe: %v", err)
 	}
 	bc.expectCmd(t, "psubscribe", "p*")
 
-	if _, err := h.SSubscribe(ctx, "s"); err != nil {
+	if err := h.SSubscribe(ctx, "s"); err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
 	c.nodes["n1:6379"].waitDial(t).expectCmd(t, "ssubscribe", "s")
@@ -280,7 +281,8 @@ func TestClusterRerouteMovesChannel(t *testing.T) {
 	c.own("a", "n1:6379")
 	m := newTestClusterManager(t, c)
 
-	h, err := m.SSubscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
@@ -332,7 +334,8 @@ func TestClusterRerouteJoinsExistingPart(t *testing.T) {
 	c.own("b", "n2:6379")
 	m := newTestClusterManager(t, c)
 
-	h, err := m.SSubscribe(ctx, "a", "b")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "a", "b")
 	if err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
@@ -343,7 +346,7 @@ func TestClusterRerouteJoinsExistingPart(t *testing.T) {
 
 	// An unresolvable channel is recorded as intent and reported; the
 	// manager asks for the reload whose sweep retries it.
-	if _, err := h.SSubscribe(ctx, "c"); err == nil {
+	if err := h.SSubscribe(ctx, "c"); err == nil {
 		t.Fatal("SSubscribe of a channel with no owner succeeded")
 	}
 	c.waitReload(t)
@@ -372,9 +375,9 @@ func TestClusterRerouteJoinsExistingPart(t *testing.T) {
 // TestClusterSUnsubscribePrunes pins that releasing a node's last shard
 // channel detaches that node's part once the unsubscribe confirmation
 // came through — the consumer still receives it — closing the
-// connection and pruning the node manager, through the handle and
-// through the manager-wide SUnsubscribe alike; a later subscribe on
-// that node dials afresh.
+// connection and pruning the node manager, for one channel and for every
+// channel the handle owns alike; a later subscribe on that node dials
+// afresh.
 func TestClusterSUnsubscribePrunes(t *testing.T) {
 	ctx := context.Background()
 	c := newFakeCluster("n1:6379", "n2:6379")
@@ -382,7 +385,8 @@ func TestClusterSUnsubscribePrunes(t *testing.T) {
 	c.own("b", "n2:6379")
 	m := newTestClusterManager(t, c)
 
-	h, err := m.SSubscribe(ctx, "a", "b")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "a", "b")
 	if err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
@@ -409,16 +413,17 @@ func TestClusterSUnsubscribePrunes(t *testing.T) {
 	}
 
 	// Subscribing on that node again dials it afresh.
-	if _, err := h.SSubscribe(ctx, "a"); err != nil {
+	if err := h.SSubscribe(ctx, "a"); err != nil {
 		t.Fatalf("SSubscribe again: %v", err)
 	}
 	n1b := c.nodes["n1:6379"].waitDial(t)
 	n1b.expectCmd(t, "ssubscribe", "a")
 	recvSubscription(t, events)
 
-	// A manager-wide SUnsubscribe of everything releases both and prunes.
-	if err := m.SUnsubscribe(ctx); err != nil {
-		t.Fatalf("manager SUnsubscribe: %v", err)
+	// A bare SUnsubscribe releases everything the handle owns, on both
+	// nodes, and prunes.
+	if err := h.SUnsubscribe(ctx); err != nil {
+		t.Fatalf("SUnsubscribe: %v", err)
 	}
 	n1b.expectCmd(t, "sunsubscribe", "a")
 	n2.expectCmd(t, "sunsubscribe", "b")
@@ -469,11 +474,12 @@ func TestClusterCloseEndsStreams(t *testing.T) {
 	c.own("a", "n1:6379")
 	m := newTestClusterManager(t, c)
 
-	h, err := m.SSubscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
-	if _, err := h.Subscribe(ctx, "ch"); err != nil {
+	if err := h.Subscribe(ctx, "ch"); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	n1 := c.nodes["n1:6379"].waitDial(t)
@@ -487,7 +493,7 @@ func TestClusterCloseEndsStreams(t *testing.T) {
 	if err := h2.Close(); !errors.Is(err, pool.ErrClosed) {
 		t.Fatalf("second Close = %v, want pool.ErrClosed", err)
 	}
-	if _, err := h2.SSubscribe(ctx, "a"); !errors.Is(err, pool.ErrClosed) {
+	if err := h2.SSubscribe(ctx, "a"); !errors.Is(err, pool.ErrClosed) {
 		t.Fatalf("SSubscribe after Close = %v, want pool.ErrClosed", err)
 	}
 
@@ -508,7 +514,7 @@ func TestClusterCloseEndsStreams(t *testing.T) {
 	if _, ok := <-born.Events(); ok {
 		t.Fatal("a handle of a closed manager has an open events stream")
 	}
-	if _, err := born.Subscribe(ctx, "x"); !errors.Is(err, pool.ErrClosed) {
+	if err := born.Subscribe(ctx, "x"); !errors.Is(err, pool.ErrClosed) {
 		t.Fatalf("Subscribe on a born-closed handle = %v, want pool.ErrClosed", err)
 	}
 }
@@ -527,7 +533,7 @@ func TestClusterDialFailureKeepsIntent(t *testing.T) {
 
 	h := m.NewHandle()
 	events := h.ChannelWithSubscriptions()
-	if _, err := h.SSubscribe(ctx, "a"); !errors.Is(err, dialErr) {
+	if err := h.SSubscribe(ctx, "a"); !errors.Is(err, dialErr) {
 		t.Fatalf("SSubscribe with the node down = %v, want %v", err, dialErr)
 	}
 	c.waitReload(t)
@@ -556,7 +562,8 @@ func TestClusterPingOnePong(t *testing.T) {
 	}
 	m := newTestClusterManager(t, c)
 
-	h, err := m.SSubscribe(ctx, "a", "b")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "a", "b")
 	if err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
@@ -599,7 +606,8 @@ func TestClusterChannelOptionScope(t *testing.T) {
 	c.own("a", "n1:6379")
 	m := newTestClusterManager(t, c)
 
-	h, err := m.SSubscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
@@ -620,7 +628,7 @@ func TestClusterChannelOptionScope(t *testing.T) {
 		t.Fatalf("next handle's events cap = %d, want %d", cap(next.events), seedSize)
 	}
 
-	pingTimeout := func(nm *Manager) time.Duration {
+	pingTimeout := func(nm *NodeManager) time.Duration {
 		nm.mu.RLock()
 		defer nm.mu.RUnlock()
 		return nm.cfg.PingTimeout
@@ -644,7 +652,8 @@ func TestClusterMovedTriggersReroute(t *testing.T) {
 	c.nodes["n1:6379"].autoConfirm = false
 	m := newTestClusterManager(t, c)
 
-	h, err := m.SSubscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
@@ -681,7 +690,8 @@ func TestClusterRerouteReleasesAfterConfirm(t *testing.T) {
 	c.nodes["n2:6379"].autoConfirm = false
 	m := newTestClusterManager(t, c)
 
-	h, err := m.SSubscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
@@ -728,7 +738,8 @@ func TestClusterRerouteDialFailureKeepsOldNode(t *testing.T) {
 	c.own("a", "n1:6379")
 	m := newTestClusterManager(t, c)
 
-	h, err := m.SSubscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("SSubscribe: %v", err)
 	}
@@ -783,10 +794,9 @@ func TestClusterClientSetNamePong(t *testing.T) {
 }
 
 // TestClusterEmptyHandlePing pins that a handle with no subscriptions
-// pings through its own broadcast part: the pong reaches its Events (a
-// manager-level ping would consume it silently and leave Receive
-// waiting), and closing the handle releases the connection the ping
-// dialed instead of leaving it to the cluster client's Close.
+// pings through its own broadcast part, so the pong reaches its Events,
+// and closing the handle releases the connection the ping dialed
+// instead of leaving it to the cluster client's Close.
 func TestClusterEmptyHandlePing(t *testing.T) {
 	ctx := context.Background()
 	c := newFakeCluster("n1:6379")
@@ -851,7 +861,7 @@ func TestClusterRerouteKeepsSubscribeContextValues(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), tenantKey{}, "acme"))
 	h := m.NewHandle()
-	if _, err := h.SSubscribe(ctx, "a"); err != nil {
+	if err := h.SSubscribe(ctx, "a"); err != nil {
 		t.Fatalf("SSubscribe a: %v", err)
 	}
 	n1 := c.nodes["n1:6379"].waitDial(t)
@@ -860,7 +870,7 @@ func TestClusterRerouteKeepsSubscribeContextValues(t *testing.T) {
 		t.Fatalf("subscribe dial = %+v, want n1 with tenant acme", d)
 	}
 	// b has no owner: it is recorded as intent for the sweep to place.
-	if _, err := h.SSubscribe(ctx, "b"); err == nil {
+	if err := h.SSubscribe(ctx, "b"); err == nil {
 		t.Fatal("SSubscribe of an ownerless channel succeeded")
 	}
 	c.waitReload(t)
@@ -903,7 +913,8 @@ func TestClusterJoinSurvivesPartRelease(t *testing.T) {
 	m := NewClusterManager(cfg, c)
 	t.Cleanup(func() { _ = m.Close() })
 
-	h, err := m.SSubscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("SSubscribe a: %v", err)
 	}
@@ -914,7 +925,8 @@ func TestClusterJoinSurvivesPartRelease(t *testing.T) {
 	recvSubscription(t, events)
 	// A second subscriber keeps the node's connection alive once a is
 	// released.
-	other, err := m.SSubscribe(ctx, "c")
+	other := m.NewHandle()
+	err = other.SSubscribe(ctx, "c")
 	if err != nil {
 		t.Fatalf("SSubscribe c: %v", err)
 	}
@@ -939,7 +951,7 @@ func TestClusterJoinSurvivesPartRelease(t *testing.T) {
 	// The join picks the same part; its write parks on the pipe.
 	joined := make(chan error, 1)
 	go func() {
-		_, err := h.SSubscribe(ctx, "b")
+		err := h.SSubscribe(ctx, "b")
 		joined <- err
 	}()
 	time.Sleep(20 * time.Millisecond)
@@ -1002,7 +1014,7 @@ func TestClusterSSubscribeIndependentOfOtherHandleDial(t *testing.T) {
 	// The first handle parks in n1's dial.
 	parked := make(chan error, 1)
 	go func() {
-		_, err := m.SSubscribe(ctx, "a")
+		err := m.NewHandle().SSubscribe(ctx, "a")
 		parked <- err
 	}()
 	c.nodes["n1:6379"].waitGateHit(t)
@@ -1012,7 +1024,7 @@ func TestClusterSSubscribeIndependentOfOtherHandleDial(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := m.SSubscribe(short, "b")
+		err := m.NewHandle().SSubscribe(short, "b")
 		done <- err
 	}()
 	if err := awaitErr(t, done, 2*time.Second); err != nil {
@@ -1041,7 +1053,8 @@ func TestClusterSSubscribeIndependentOfSweepDial(t *testing.T) {
 	c.own("b", "n2:6379")
 	m := newTestClusterManager(t, c)
 
-	h, err := m.SSubscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("SSubscribe a: %v", err)
 	}
@@ -1066,7 +1079,7 @@ func TestClusterSSubscribeIndependentOfSweepDial(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := h.SSubscribe(short, "b")
+		err := h.SSubscribe(short, "b")
 		done <- err
 	}()
 	if err := awaitErr(t, done, 2*time.Second); err != nil {
@@ -1112,7 +1125,7 @@ func TestClusterSUnsubscribeDuringSubscribeDial(t *testing.T) {
 	events := h.ChannelWithSubscriptions()
 	subscribed := make(chan error, 1)
 	go func() {
-		_, err := h.SSubscribe(ctx, "a")
+		err := h.SSubscribe(ctx, "a")
 		subscribed <- err
 	}()
 	c.nodes["n1:6379"].waitGateHit(t)
@@ -1176,7 +1189,7 @@ func TestClusterOperationLockWaitHonorsContext(t *testing.T) {
 	h := m.NewHandle()
 	parked := make(chan error, 1)
 	go func() {
-		_, err := h.SSubscribe(ctx, "a")
+		err := h.SSubscribe(ctx, "a")
 		parked <- err
 	}()
 	c.waitResolveHit(t)
@@ -1185,7 +1198,7 @@ func TestClusterOperationLockWaitHonorsContext(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := h.SSubscribe(short, "b")
+		err := h.SSubscribe(short, "b")
 		done <- err
 	}()
 	if err := awaitErr(t, done, 2*time.Second); !errors.Is(err, context.DeadlineExceeded) {
@@ -1209,7 +1222,8 @@ func TestClusterSUnsubscribeCanceledContextLeavesState(t *testing.T) {
 	c.own("a", "n1:6379")
 	m := newTestClusterManager(t, c)
 
-	h, err := m.SSubscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("SSubscribe a: %v", err)
 	}
@@ -1285,7 +1299,7 @@ func TestClusterUnsubscribeWithoutSubscriptionConfirms(t *testing.T) {
 	// A release naming a placed channel and one no part carries answers
 	// both: the node's confirmation for the first, a synthesized one for
 	// the second.
-	if _, err := h.SSubscribe(ctx, "s"); err != nil {
+	if err := h.SSubscribe(ctx, "s"); err != nil {
 		t.Fatalf("SSubscribe s: %v", err)
 	}
 	n1 := c.nodes["n1:6379"].waitDial(t)
@@ -1340,7 +1354,8 @@ func TestClusterScheduleRerouteCoalesces(t *testing.T) {
 	c.own("a", "n1:6379")
 	m := newTestClusterManager(t, c)
 
-	h, err := m.SSubscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("SSubscribe a: %v", err)
 	}
@@ -1380,7 +1395,8 @@ func TestClusterCloseEndsSweep(t *testing.T) {
 	c.own("a", "n1:6379")
 	m := newTestClusterManager(t, c)
 
-	h, err := m.SSubscribe(ctx, "a")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "a")
 	if err != nil {
 		t.Fatalf("SSubscribe a: %v", err)
 	}
@@ -1419,7 +1435,8 @@ func TestClusterDroppedSurvivesPartRemoval(t *testing.T) {
 	m := NewClusterManager(cfg, c)
 	t.Cleanup(func() { _ = m.Close() })
 
-	h, err := m.SSubscribe(ctx, "slow")
+	h := m.NewHandle()
+	err := h.SSubscribe(ctx, "slow")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1427,7 +1444,8 @@ func TestClusterDroppedSurvivesPartRemoval(t *testing.T) {
 	node.expectCmd(t, "ssubscribe", "slow")
 	recvSubscription(t, h.Events())
 
-	fence, err := m.SSubscribe(ctx, "fence")
+	fence := m.NewHandle()
+	err = fence.SSubscribe(ctx, "fence")
 	if err != nil {
 		t.Fatal(err)
 	}

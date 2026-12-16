@@ -6,15 +6,15 @@ import (
 )
 
 // ChannelOption tunes the client's shared pub/sub manager when passed
-// to Channel/ChannelWithSubscriptions — see PubSubConfiger.
+// to Channel/ChannelWithSubscriptions - see PubSubConfiger.
 type ChannelOption func(c PubSubConfiger)
 
 // PubSuber is one subscriber's view of a pub/sub subscription,
 // implemented by handle (standalone) and clusterShardHandle (cluster).
 type PubSuber interface {
-	// Events is the raw delivery stream — *Message, *Subscription,
+	// Events is the raw delivery stream - *Message, *Subscription,
 	// *Pong and error (an error reply reaches the subscribers of the
-	// names it rejected, or everyone when unattributable) — existing from
+	// names it rejected, or everyone when unattributable) - existing from
 	// handle creation and closed with it. Reading it directly after
 	// starting Channel/ChannelWithSubscriptions competes with the pump.
 	Events() <-chan any
@@ -27,9 +27,9 @@ type PubSuber interface {
 	// *Subscription confirmations. It cannot be combined with Channel.
 	ChannelWithSubscriptions(opt ...ChannelOption) <-chan any
 
-	Subscribe(ctx context.Context, channels ...string) (PubSuber, error)
-	PSubscribe(ctx context.Context, patterns ...string) (PubSuber, error)
-	SSubscribe(ctx context.Context, channels ...string) (PubSuber, error)
+	Subscribe(ctx context.Context, channels ...string) error
+	PSubscribe(ctx context.Context, patterns ...string) error
+	SSubscribe(ctx context.Context, channels ...string) error
 	Unsubscribe(ctx context.Context, channels ...string) error
 	PUnsubscribe(ctx context.Context, patterns ...string) error
 	SUnsubscribe(ctx context.Context, channels ...string) error
@@ -69,17 +69,13 @@ var (
 	_ connConfiger = (*handle)(nil)
 )
 
-// PubSubManagerer is what the clients expect from a pub/sub manager:
-// NewHandle hands out the subscriber view the root PubSub wraps, and
-// the unsubscribe methods act across every subscriber of the client.
-type PubSubManagerer interface {
+// Manager is the interface of a pub/sub manager that a client uses.
+// NodeManager implements it for one node, and ClusterManager implements
+// it for a cluster. NewHandle returns a new handle. Close ends pub/sub
+// for the whole client.
+type Manager interface {
 	NewHandle() PubSuber
-
-	Unsubscribe(ctx context.Context, channels ...string) error
-	PUnsubscribe(ctx context.Context, patterns ...string) error
-	SUnsubscribe(ctx context.Context, channels ...string) error
-
 	Close() error
 }
 
-var _ PubSubManagerer = (*Manager)(nil)
+var _ Manager = (*NodeManager)(nil)

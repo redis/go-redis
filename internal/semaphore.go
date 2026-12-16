@@ -9,7 +9,6 @@ import (
 var semTimers = sync.Pool{
 	New: func() interface{} {
 		t := time.NewTimer(time.Hour)
-		t.Stop()
 		return t
 	},
 }
