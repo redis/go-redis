@@ -410,6 +410,20 @@ func cmdFirstKeyPosWithInfo(cmd Cmder, info *CommandInfo) int {
 		if strings.EqualFold(cmd.stringArg(1), "memory") {
 			return 2
 		}
+	case "pfdebug":
+		// PFDEBUG subcommand key [arg ...]: the key is not args[1], and there
+		// is no keyless form.
+		if len(cmd.Args()) > 2 {
+			return 2
+		}
+		return 0
+	case "ft.add", "ft.del", "ft.get", "ft.safeadd":
+		// Legacy FT document commands: FT.<cmd> index key [...]. The shipped
+		// metadata records the document key, not the index, at position 2.
+		if len(cmd.Args()) > 2 {
+			return 2
+		}
+		return 0
 	case "msetex":
 		// MSetEX's constructor already sets this via SetFirstKeyPos; this
 		// fallback only covers raw Do("msetex", ...) calls, which aren't
