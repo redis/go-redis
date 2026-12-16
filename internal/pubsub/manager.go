@@ -827,7 +827,7 @@ func (m *Manager) listen() {
 
 	var errCount int
 	for {
-		ev, cn, err := m.receiveNext(ctx)
+		ev, cn, err := m.receive(ctx)
 		if err != nil {
 			m.flushBatch()
 			select {
@@ -861,6 +861,10 @@ func (m *Manager) listen() {
 			}
 			errCount++
 			continue
+		}
+		select {
+		case m.pingCh <- struct{}{}:
+		default:
 		}
 		errCount = 0
 
@@ -2223,7 +2227,12 @@ func (m *Manager) receive(ctx context.Context) (any, *pool.Conn, error) {
 		if call != nil {
 			_ = call.wait(ctx)
 		}
-		return nil, nil, errPubSubNoConn
+		m.mu.RLock()
+		cn = m.conn.Load()
+		m.mu.RUnlock()
+		if cn == nil {
+			return nil, nil, errPubSubNoConn
+		}
 	}
 
 	var reply any
@@ -2429,23 +2438,6 @@ func (m *Manager) RecheckConn() {
 		return // nothing live: the next dial resolves the target afresh
 	}
 	go m.retireIfWanted(cn)
-}
-
-// receiveNext blocks until a frame worth routing arrives (nil for an
-// error reply, already fanned out), returning it with its source
-// connection. Every frame feeds the health check. Only the listen
-// goroutine may call it.
-func (m *Manager) receiveNext(ctx context.Context) (any, *pool.Conn, error) {
-	reply, cn, err := m.receive(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	select {
-	case m.pingCh <- struct{}{}:
-	default:
-	}
-	return reply, cn, nil
 }
 
 // consumerSettings snapshots the settings a consumer-view pump is built
