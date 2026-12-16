@@ -1119,10 +1119,29 @@ func (opt *Options) sendAuth(username, password string) bool {
 	return password != "" || (username != "" && opt.AuthEmptyPassword)
 }
 
+// connInitKey marks the context of a connection's handshake (see IsConnInit).
+type connInitKey struct{}
+
+// IsConnInit reports whether ctx is the context of a new connection's
+// handshake: HELLO, AUTH, SELECT, CLIENT SETINFO and the other commands the
+// client sends before the connection serves commands, and OnConnect. Process
+// hooks see these commands too; a hook can use IsConnInit to tell them apart
+// from application commands, for example to keep them out of traces.
+//
+// It holds on every path that opens a connection, including full-duplex
+// autopipelining, where the handshake does not run inside the hook chain of
+// the command that triggered it.
+func IsConnInit(ctx context.Context) bool {
+	return ctx.Value(connInitKey{}) != nil
+}
+
 func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 	// Dial paths such as PubSub do not pass through command submission.
 	// Handshake commands and OnConnect must not inherit application cache intent.
-	ctx = cscUnmarkedContext(ctx)
+	// Credential providers get the caller's context as is; the init marker is
+	// for the handshake commands and the hooks that see them.
+	credCtx := cscUnmarkedContext(ctx)
+	ctx = context.WithValue(credCtx, connInitKey{}, true)
 	// This function is called in two scenarios:
 	// 1. First-time init: Connection is in CREATED state (from pool.Get())
 	//    - We need to transition CREATED → INITIALIZING and do the initialization
@@ -1227,7 +1246,7 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 		}
 
 		credentials, unsubscribeFromCredentialsProvider, initErr := subscribeStreamingCredentials(
-			ctx, c.opt.StreamingCredentialsProvider, credListener,
+			credCtx, c.opt.StreamingCredentialsProvider, credListener,
 		)
 		if initErr != nil {
 			cn.GetStateMachine().Transition(pool.StateClosed)
@@ -1274,7 +1293,7 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 
 		username, password = credentials.BasicAuth()
 	} else {
-		username, password, initErr = c.opt.resolveCredentials(ctx)
+		username, password, initErr = c.opt.resolveCredentials(credCtx)
 		if initErr != nil {
 			cn.GetStateMachine().Transition(pool.StateClosed)
 			return fmt.Errorf("failed to resolve credentials: %w", initErr)
@@ -1349,14 +1368,14 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 		// untracked, so it must not keep the OPTOUT NO prefix (#4236).
 		c.cscForgetConn(cn.GetID())
 	}
-	var trackingCmd *StatusCmd
+	var trackingCmd, readOnlyCmd *StatusCmd
 	initCmds, initErr := conn.Pipelined(ctx, func(pipe Pipeliner) error {
 		if c.opt.DB > 0 {
 			pipe.Select(ctx, c.opt.DB)
 		}
 
 		if c.opt.readOnly {
-			pipe.ReadOnly(ctx)
+			readOnlyCmd = pipe.ReadOnly(ctx)
 		}
 
 		if c.opt.ClientName != "" {
@@ -1373,6 +1392,23 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 	// The exemption is init-only. OnConnect is user code and must go through
 	// the same CSC connection-state guard as every other public command path.
 	conn.baseClient.allowClientTracking = false
+	// A standalone node behind a cluster client with StandaloneFallback
+	// rejects READONLY. It has no replicas, so the conn stays usable.
+	if readOnlyCmd != nil && c.opt.ignoreReadOnlyUnsupported &&
+		isClusterUnsupportedError(readOnlyCmd.Err()) {
+		kept := make([]Cmder, 0, len(initCmds))
+		initErr = nil
+		for _, cmd := range initCmds {
+			if cmd == readOnlyCmd {
+				continue
+			}
+			kept = append(kept, cmd)
+			if initErr == nil {
+				initErr = cmd.Err()
+			}
+		}
+		initCmds = kept
+	}
 	trackingRejected := trackingCmd != nil && isRedisError(trackingCmd.Err())
 	for _, cmd := range initCmds {
 		if cmd != trackingCmd && cmd.Err() != nil {

@@ -864,6 +864,16 @@ func (cn *Conn) SetPubSubReAuth(reauth func(username, password string) error, on
 	cn.pubSubReAuth.Store(&pubSubReAuthCallbacks{reauth: reauth, onClose: onClose})
 }
 
+// DisablePubSubReAuth stops scheduling credential updates for a draining
+// Pub/Sub connection while keeping its pending-attempt close callback.
+func (cn *Conn) DisablePubSubReAuth() {
+	for callbacks := cn.pubSubReAuth.Load(); callbacks != nil && callbacks.reauth != nil; callbacks = cn.pubSubReAuth.Load() {
+		if cn.pubSubReAuth.CompareAndSwap(callbacks, &pubSubReAuthCallbacks{onClose: callbacks.onClose}) {
+			return
+		}
+	}
+}
+
 // GetPubSubReAuth returns the currently installed Pub/Sub re-authentication callback, if any.
 func (cn *Conn) GetPubSubReAuth() func(username, password string) error {
 	if callbacks := cn.pubSubReAuth.Load(); callbacks != nil {

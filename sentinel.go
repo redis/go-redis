@@ -90,6 +90,12 @@ type FailoverOptions struct {
 	// SentinelDialer is nil): such a dialer must handle TLS itself.
 	SentinelTLSConfig *tls.Config
 
+	// SentinelOnConnect runs on each new sentinel connection. When nil,
+	// OnConnect runs on sentinel connections too. Sentinels reject data
+	// commands such as SELECT or SCRIPT LOAD, so set this when OnConnect
+	// sends one; a function that returns nil skips it for sentinels.
+	SentinelOnConnect func(ctx context.Context, cn *Conn) error
+
 	// Push notifications are always enabled for RESP3 connections
 	// CredentialsProvider allows the username and password to be updated
 	// before reconnecting. It should return the current username and password.
@@ -350,13 +356,17 @@ func (opt *FailoverOptions) sentinelOptions(addr string) *Options {
 	if opt.SentinelTLSConfig != nil {
 		tlsConfig = opt.SentinelTLSConfig
 	}
+	onConnect := opt.OnConnect
+	if opt.SentinelOnConnect != nil {
+		onConnect = opt.SentinelOnConnect
+	}
 
 	return &Options{
 		Addr:       addr,
 		ClientName: opt.ClientName,
 
 		Dialer:    dialer,
-		OnConnect: opt.OnConnect,
+		OnConnect: onConnect,
 
 		DB:                0,
 		Username:          opt.SentinelUsername,

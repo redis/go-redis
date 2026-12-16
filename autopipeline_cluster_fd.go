@@ -107,6 +107,9 @@ func newClusterFDRouter(parent *AutoPipeliner, cc *ClusterClient, cfg *AutoPipel
 	// command on the first socket error. Give the child the cluster's MaxRedirects
 	// so a transient node blip replays the unacked tail on a fresh connection.
 	child.clusterRetryBudget = cc.opt.MaxRedirects
+	// Run the ClusterClient's process hooks around each command, as the plain
+	// cluster path does; the child itself runs only the node client's hooks.
+	child.fdOuterHooks = cc
 	// Connection-error and lease-failure recovery: re-issue the child's
 	// replayable work through the ClusterClient pipeline, which routes each
 	// command by its slot against live topology, instead of only on a fresh

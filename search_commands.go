@@ -1539,14 +1539,14 @@ func (c cmdable) FTCreate(ctx context.Context, index string, options *FTCreateOp
 			args = append(args, "SKIPINITIALSCAN")
 		}
 	}
-	if schema == nil {
+	if len(schema) == 0 {
 		cmd := NewStatusCmd(ctx, args...)
 		cmd.SetErr(fmt.Errorf("FT.CREATE: SCHEMA is required"))
 		return cmd
 	}
 	args = append(args, "SCHEMA")
 	for _, schema := range schema {
-		if schema.FieldName == "" || schema.FieldType == SearchFieldTypeInvalid {
+		if schema == nil || schema.FieldName == "" || schema.FieldType == SearchFieldTypeInvalid {
 			cmd := NewStatusCmd(ctx, args...)
 			cmd.SetErr(fmt.Errorf("FT.CREATE: SCHEMA FieldName and FieldType are required"))
 			return cmd
@@ -3046,23 +3046,18 @@ func (cmd *FTSearchCmd) Clone() Cmder {
 	val := FTSearchResult{
 		Total: cmd.val.Total,
 	}
-	if cmd.val.Docs != nil {
-		val.Docs = make([]Document, len(cmd.val.Docs))
-		for i, doc := range cmd.val.Docs {
-			val.Docs[i] = Document{
-				ID:      doc.ID,
-				Score:   doc.Score,
-				Payload: doc.Payload,
-				SortKey: doc.SortKey,
-				Error:   doc.Error,
-			}
-			if doc.Fields != nil {
-				val.Docs[i].Fields = make(map[string]string, len(doc.Fields))
-				for k, v := range doc.Fields {
-					val.Docs[i].Fields[k] = v
-				}
-			}
+	val.Docs = slices.Clone(cmd.val.Docs)
+	for i, doc := range val.Docs {
+		if doc.Score != nil {
+			val.Docs[i].Score = new(*doc.Score)
 		}
+		if doc.Payload != nil {
+			val.Docs[i].Payload = new(*doc.Payload)
+		}
+		if doc.SortKey != nil {
+			val.Docs[i].SortKey = new(*doc.SortKey)
+		}
+		val.Docs[i].Fields = maps.Clone(doc.Fields)
 	}
 	if cmd.val.Warnings != nil {
 		val.Warnings = make([]string, len(cmd.val.Warnings))

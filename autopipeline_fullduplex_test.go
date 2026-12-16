@@ -3911,7 +3911,7 @@ func TestFDFailQueueRecoversMetricCallbackPanic(t *testing.T) {
 				t.Fatalf("failQueue propagated a callback panic: %v", r)
 			}
 		}()
-		fd.failQueue(ErrClosed)
+		fd.failQueue(fd.q.drainAll(nil), ErrClosed)
 	}()
 
 	if got := calls.Load(); got != n {
@@ -6051,7 +6051,7 @@ func TestFDFailQueueSkipsPipelinedErrorMetric(t *testing.T) {
 	batches = append(batches, plain)
 	fd.q.push(fdReq{cmd: NewStatusCmd(ctx, "set", "k", "v"), batch: plain, ctx: ctx, attempts: 1})
 
-	fd.failQueue(ErrClosed)
+	fd.failQueue(fd.q.drainAll(nil), ErrClosed)
 
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("error callback invoked %d times, want 1 (the plain command only)", got)

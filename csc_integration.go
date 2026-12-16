@@ -25,8 +25,15 @@ import (
 // cscRegisterCleanups stops metadata and CSC workers when a client is collected
 // without Close. The non-blocking cleanups do not capture *Client.
 func cscRegisterCleanups(c *Client) {
+	// Clean up through the small clientRef holder instead of the *Client:
+	// runtime.AddCleanup[Client] would make the compiler emit a wrapper for every
+	// promoted cmdable method (see generic_shape.go). The holder is held by the
+	// client, so its lifetime matches the client's.
+	if c.selfRef == nil {
+		c.selfRef = &clientRef{c: c}
+	}
 	if s := c.baseClient.cmdMeta; s != nil {
-		runtime.AddCleanup(c, func(s *commandMetadataStore) { s.signalStop() }, s)
+		runtime.AddCleanup(c.selfRef, func(s *commandMetadataStore) { s.signalStop() }, s)
 	}
 	h := c.baseClient.cscDrainHandle
 	if h == nil {
@@ -66,7 +73,7 @@ func cscRegisterCleanups(c *Client) {
 	// (startBackgroundDrainer), so h.invalidateHandler is set whenever q is
 	// non-nil; a Conn() clone bails before startCSCRefresher and never has one.
 	q := c.baseClient.cscRefreshQueue
-	runtime.AddCleanup(c, func(h *cscDrainHandle) {
+	runtime.AddCleanup(c.selfRef, func(h *cscDrainHandle) {
 		// Order mirrors stopBackgroundDrainer (the clean Close path) but stays
 		// fully NON-BLOCKING — a GC finalizer must never wait. Unbind this queue and
 		// signal the refresher stop while serving is STILL ON (active==true), then

@@ -140,21 +140,10 @@ func (cmd *JSONCmd) Expanded() (interface{}, error) {
 }
 
 func (cmd *JSONCmd) readReply(rd *proto.Reader) error {
-	// nil response from JSON.(M)GET (cmd.baseCmd.err will be "redis: nil")
-	// This happens when the key doesn't exist.
-	// Use rawErr() (not Err()): readReply runs inside the batch's Exec, before
-	// the autopipeline batch's done channel is closed, so Err()->await() would
-	// deadlock on the very Exec that is calling readReply.
-	if cmd.baseCmd.rawErr() == Nil {
-		cmd.val = ""
-		return Nil
-	}
-
-	// Handle other base command errors
-	if cmd.baseCmd.rawErr() != nil {
-		return cmd.baseCmd.rawErr()
-	}
-
+	// Always read the reply, whatever error cmd holds: a pipeline retry or a
+	// MOVED/ASK redirect re-sends the command with the error of its previous
+	// attempt still set, and skipping the read would leave this reply on the
+	// wire for the next command. A missing key (null reply) maps to Nil below.
 	if readType, err := rd.PeekReplyType(); err != nil {
 		return err
 	} else if readType == proto.RespArray {
@@ -242,13 +231,7 @@ func (cmd *JSONSliceCmd) Result() ([]interface{}, error) {
 }
 
 func (cmd *JSONSliceCmd) readReply(rd *proto.Reader) error {
-	// rawErr(), not Err(): readReply runs inside Exec before the batch's done
-	// channel closes, so Err()->await() would deadlock (see JSONCmd.readReply).
-	if cmd.baseCmd.rawErr() == Nil {
-		cmd.val = nil
-		return Nil
-	}
-
+	// Always read the reply, whatever error cmd holds (see JSONCmd.readReply).
 	if readType, err := rd.PeekReplyType(); err != nil {
 		return err
 	} else if readType == proto.RespArray {
@@ -395,7 +378,11 @@ func (cmd *IntPointerSliceCmd) Clone() Cmder {
 	var val []*int64
 	if cmd.val != nil {
 		val = make([]*int64, len(cmd.val))
-		copy(val, cmd.val)
+		for i, v := range cmd.val {
+			if v != nil {
+				val[i] = new(*v)
+			}
+		}
 	}
 	return &IntPointerSliceCmd{
 		baseCmd: cmd.cloneBaseCmd(),
@@ -409,7 +396,7 @@ func (cmd *IntPointerSliceCmd) Clone() Cmder {
 // For more information, see https://redis.io/commands/json.arrappend
 func (c cmdable) JSONArrAppend(ctx context.Context, key, path string, values ...interface{}) *IntSliceCmd {
 	args := []interface{}{"JSON.ARRAPPEND", key, path}
-	args = append(args, values...)
+	args = appendElements(args, values)
 	cmd := NewIntSliceCmd(ctx, args...)
 	_ = c(ctx, cmd)
 	return cmd
@@ -447,7 +434,7 @@ func (c cmdable) JSONArrIndexWithArgs(ctx context.Context, key, path string, opt
 // For more information, see https://redis.io/commands/json.arrinsert
 func (c cmdable) JSONArrInsert(ctx context.Context, key, path string, index int64, values ...interface{}) *IntSliceCmd {
 	args := []interface{}{"JSON.ARRINSERT", key, path, index}
-	args = append(args, values...)
+	args = appendElements(args, values)
 	cmd := NewIntSliceCmd(ctx, args...)
 	_ = c(ctx, cmd)
 	return cmd
@@ -622,7 +609,7 @@ func (c cmdable) JSONMSetArgs(ctx context.Context, docs []JSONSetArgs) *StatusCm
 
 func (c cmdable) JSONMSet(ctx context.Context, params ...interface{}) *StatusCmd {
 	args := []interface{}{"JSON.MSET"}
-	args = append(args, params...)
+	args = appendElements(args, params)
 	cmd := NewStatusCmd(ctx, args...)
 	_ = c(ctx, cmd)
 	return cmd

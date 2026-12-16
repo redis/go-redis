@@ -46,6 +46,9 @@ func TestPinnedConnDropIsNotRetried(t *testing.T) {
 			_, err := pipe.Exec(ctx)
 			return err
 		}},
+		{name: "Watch dropped on WATCH", replies: []string{helloOK}, run: func(ctx context.Context, rdb *Client) error {
+			return rdb.Watch(ctx, func(*Tx) error { return nil }, "key")
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ln, err := net.Listen("tcp", "127.0.0.1:0")

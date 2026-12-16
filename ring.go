@@ -682,7 +682,7 @@ func NewRing(opt *RingOptions) *Ring {
 	ring.captureCacheIntent = customFactory
 
 	ring.initHooks(hooks{
-		process: ring.process,
+		process: ring.processScanWalk,
 		pipeline: func(ctx context.Context, cmds []Cmder) error {
 			return ring.generalProcessPipeline(ctx, cmds, false)
 		},
@@ -901,6 +901,10 @@ func (c *Ring) cmdsInfo(ctx context.Context) (map[string]*CommandInfo, error) {
 }
 
 func (c *Ring) cmdShard(cmd Cmder) (*ringShard, error) {
+	// A page of a SCAN walk goes to the shard that issued its cursor.
+	if sc, ok := cmd.(*ScanCmd); ok && sc.ringScan != nil {
+		return sc.ringScan.shards[sc.ringScan.idx], nil
+	}
 	// TODO: populate cmdsInfoCache lazily (via cmdsInfoCache.Get) so that
 	// the warm-cache branch in cmdFirstKeyPosWithInfo is reachable for Ring,
 	// mirroring how ClusterClient.cmdInfo works. For now pass nil
@@ -911,8 +915,111 @@ func (c *Ring) cmdShard(cmd Cmder) (*ringShard, error) {
 	if pos == 0 {
 		return c.sharding.Random()
 	}
-	firstKey := cmd.stringArg(pos)
+	firstKey := ringRoutingKey(cmd, pos)
 	return c.sharding.GetByKey(firstKey)
+}
+
+// ringRoutingKey returns the argument whose hash selects the shard of cmd.
+// SCAN has no key: its first argument is the cursor, which changes on every
+// page and is valid only on the shard that returned it. Hashing it would send
+// the pages of one iteration to different shards, so SCAN hashes the empty key
+// and every page reaches one shard. A hash-tag MATCH moves the key position to
+// the pattern (see Scan) and still routes by it.
+func ringRoutingKey(cmd Cmder, pos int) string {
+	if pos == 1 && cmd.Name() == "scan" {
+		return ""
+	}
+	return cmd.stringArg(pos)
+}
+
+// ringScanState is the walk of a Ring SCAN over the shards. ScanIterator
+// re-sends the same *ScanCmd for every page, so the walk is kept on the
+// command. The first page (cursor 0) takes a snapshot of the live shards,
+// starting with the shard a SCAN without a walk goes to, so a loop that passes
+// the cursor back by hand stays on one shard. Pages go to one shard until it
+// returns cursor 0; the next page starts the next shard from cursor 0. Val and
+// Result report the server cursor; the iterator also asks the walk
+// (ScanCmd.more) so it keeps fetching after a shard ends. Each page is one
+// Ring.Process call, so process hooks run once per page.
+//
+// Shards that are down at the first page are not scanned: the ring does not
+// route keys to them. A shard of the snapshot that fails later, or that
+// SetAddrs removes, fails its page, and the iterator stops with that error
+// instead of skipping the shard's keys.
+//
+// A SCAN that carries no walk stays on the shard ringRoutingKey selects: a raw
+// command (Do), a pipeline, and a loop that passes a cursor back by hand. A
+// hash-tag MATCH routed by its pattern (see Scan) is scanned on that shard
+// only, unless a wildcard in the tag lets it match keys of any shard
+// (hashtag.PatternSlot). Keys added or deleted during the walk can be returned
+// twice or missed, as SCAN allows on one server.
+type ringScanState struct {
+	shards  []*ringShard
+	idx     int
+	restart bool // the next page starts a new shard: reset the cursor to 0
+}
+
+// pending reports whether more shards are left to scan.
+func (st *ringScanState) pending() bool {
+	return st != nil && st.restart
+}
+
+// ringScanWalks reports whether sc, which carries no walk, starts one: a SCAN
+// from cursor 0 that is routed by the empty key (ringRoutingKey) or whose
+// MATCH can select keys of any shard.
+func ringScanWalks(sc *ScanCmd) bool {
+	if sc.Name() != "scan" || !scanCursorIsZero(sc) {
+		return false
+	}
+	if cmdFirstKeyPosWithInfo(sc, nil) == 1 {
+		return true
+	}
+	match, _ := scanMatch(sc)
+	return hashtag.PatternSlot(match) < 0
+}
+
+// newRingScan takes the snapshot of the first page: the shard a SCAN without
+// a walk goes to, then the other live shards.
+func (c *Ring) newRingScan(sc *ScanCmd) (*ringScanState, error) {
+	first, err := c.cmdShard(sc)
+	if err != nil {
+		return nil, err
+	}
+	shards := []*ringShard{first}
+	for _, shard := range c.sharding.List() {
+		if shard != first && shard.IsUp() {
+			shards = append(shards, shard)
+		}
+	}
+	return &ringScanState{shards: shards}, nil
+}
+
+// processScanWalk runs cmd, or one page of a SCAN walk (see ringScanState).
+func (c *Ring) processScanWalk(ctx context.Context, cmd Cmder) error {
+	sc, ok := cmd.(*ScanCmd)
+	if !ok || (sc.ringScan == nil && !ringScanWalks(sc)) {
+		return c.process(ctx, cmd)
+	}
+	if sc.ringScan == nil {
+		st, err := c.newRingScan(sc)
+		if err != nil {
+			return err
+		}
+		sc.ringScan = st
+	}
+	st := sc.ringScan
+	if st.restart {
+		sc.args[1] = uint64(0)
+		st.restart = false
+	}
+	if err := c.process(ctx, sc); err != nil {
+		return err
+	}
+	if sc.cursor == 0 && st.idx+1 < len(st.shards) {
+		st.idx++
+		st.restart = true
+	}
+	return nil
 }
 
 func (c *Ring) process(ctx context.Context, cmd Cmder) error {
@@ -1030,7 +1137,7 @@ func (c *Ring) generalProcessPipeline(
 		}
 		// The empty string is a valid key: hash it as cmdShard does, or the
 		// empty shard name sends the command to a random shard.
-		hash := c.sharding.Hash(cmd.stringArg(pos))
+		hash := c.sharding.Hash(ringRoutingKey(cmd, pos))
 		cmdsMap[hash] = append(cmdsMap[hash], cmd)
 	}
 

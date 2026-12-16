@@ -84,3 +84,50 @@ func TestUniversalOptionsCarrySentinelDialerAndTLS(t *testing.T) {
 		t.Errorf("FailoverOptions.SentinelTLSConfig = %p, want %p", opt.SentinelTLSConfig, sentinelTLS)
 	}
 }
+
+func TestFailoverOptionsSentinelOnConnect(t *testing.T) {
+	dataOnConnect := func(context.Context, *Conn) error { return nil }
+	sentinelOnConnect := func(context.Context, *Conn) error { return nil }
+
+	opt := &FailoverOptions{
+		MasterName:        "mymaster",
+		SentinelAddrs:     []string{"127.0.0.1:26379"},
+		OnConnect:         dataOnConnect,
+		SentinelOnConnect: sentinelOnConnect,
+	}
+
+	if got, want := funcPointer(opt.sentinelOptions("127.0.0.1:26379").OnConnect), funcPointer(sentinelOnConnect); got != want {
+		t.Errorf("sentinel OnConnect = %x, want the sentinel-specific one %x", got, want)
+	}
+	if got, want := funcPointer(opt.clientOptions().OnConnect), funcPointer(dataOnConnect); got != want {
+		t.Errorf("data-node OnConnect = %x, want the shared one %x", got, want)
+	}
+}
+
+func TestFailoverOptionsSentinelOnConnectDefault(t *testing.T) {
+	dataOnConnect := func(context.Context, *Conn) error { return nil }
+
+	opt := &FailoverOptions{
+		MasterName:    "mymaster",
+		SentinelAddrs: []string{"127.0.0.1:26379"},
+		OnConnect:     dataOnConnect,
+	}
+
+	if got, want := funcPointer(opt.sentinelOptions("127.0.0.1:26379").OnConnect), funcPointer(dataOnConnect); got != want {
+		t.Errorf("sentinel OnConnect = %x, want the shared one %x", got, want)
+	}
+}
+
+func TestUniversalOptionsCarrySentinelOnConnect(t *testing.T) {
+	sentinelOnConnect := func(context.Context, *Conn) error { return nil }
+
+	opt := (&UniversalOptions{
+		MasterName:        "mymaster",
+		Addrs:             []string{"127.0.0.1:26379"},
+		SentinelOnConnect: sentinelOnConnect,
+	}).Failover()
+
+	if got, want := funcPointer(opt.SentinelOnConnect), funcPointer(sentinelOnConnect); got != want {
+		t.Errorf("FailoverOptions.SentinelOnConnect = %x, want %x", got, want)
+	}
+}

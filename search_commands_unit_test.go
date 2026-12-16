@@ -467,6 +467,27 @@ func TestFTHybridWithArgs_ShardKRatio(t *testing.T) {
 	})
 }
 
+func TestFTCreateRejectsMissingFields(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		schema []*FieldSchema
+	}{
+		{"empty schema", []*FieldSchema{}},
+		{"nil field", []*FieldSchema{{FieldName: "title", FieldType: SearchFieldTypeText}, nil}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var captured Cmder
+			cmd := captureCmdable(&captured).FTCreate(context.Background(), "idx", nil, tt.schema...)
+			if cmd.Err() == nil {
+				t.Fatal("expected a schema validation error")
+			}
+			if captured != nil {
+				t.Fatalf("unexpected command: %v", captured.Args())
+			}
+		})
+	}
+}
+
 // TestFTCreateHNSWRerank_Args verifies the RERANK attribute (Redis 8.10+,
 // disk-backed HNSW) is emitted as an explicit RERANK TRUE/FALSE key-value pair
 // counted in the attribute-count token, and omitted when HasRerank is unset.
