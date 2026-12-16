@@ -721,7 +721,6 @@ func (m *NodeManager) listen() {
 	minBackoff, maxBackoff := m.dialer.minBackoff, m.dialer.maxBackoff
 
 	backoff := time.NewTimer(time.Minute)
-	backoff.Stop()
 	defer backoff.Stop()
 
 	var errCount int
@@ -1238,7 +1237,6 @@ func (m *NodeManager) deliverToOwnersLocked(w replyWaiter, err error) {
 // interval <= 0 parks the loop until a config update revives it.
 func (m *NodeManager) healthCheck() {
 	timer := time.NewTimer(time.Minute)
-	timer.Stop()
 	defer timer.Stop()
 
 	for {
@@ -1360,7 +1358,6 @@ func (m *NodeManager) retryRejected() {
 	}
 
 	timer := time.NewTimer(time.Minute)
-	timer.Stop()
 	defer timer.Stop()
 
 	for {
