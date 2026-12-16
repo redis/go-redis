@@ -904,6 +904,7 @@ func (c cmdable) Time(ctx context.Context) *TimeCmd {
 
 func (c cmdable) DebugObject(ctx context.Context, key string) *StringCmd {
 	cmd := NewStringCmd(ctx, "debug", "object", key)
+	cmd.SetFirstKeyPos(2) // the key is not args[1]: route by it
 	_ = c(ctx, cmd)
 	return cmd
 }
