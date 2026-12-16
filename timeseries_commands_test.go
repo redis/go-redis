@@ -19,7 +19,7 @@ var _ = Describe("RedisTimeseries commands", Label("timeseries"), func() {
 
 	setupRedisClient := func(protocolVersion int) *redis.Client {
 		opt := &redis.Options{
-			Addr:          "localhost:6379",
+			Addr:          redisAddr,
 			DB:            0,
 			Protocol:      protocolVersion,
 			UnstableResp3: true,
