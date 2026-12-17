@@ -352,6 +352,13 @@ type FTAggregateOptions struct {
 	Steps []FTAggregateStep
 
 	// LimitOffset and Limit add a LIMIT after all Steps, before Filter.
+	// Without Steps, LimitOffset must be paired with a positive Limit:
+	// FT.AGGREGATE has no default page size (SORTBY without MAX is cut to 10,
+	// but a plain aggregate returns all rows and SORTBY MAX returns up to MAX),
+	// and the server cannot skip rows while returning the rest. An offset
+	// without a limit is rejected by validation instead of being silently
+	// ignored. With Steps, the page comes from the LIMIT step and a leftover
+	// LimitOffset without Limit is ignored, preserving the existing behavior.
 	//
 	// Deprecated: Use Steps with FTAggregateStep.Limit instead.
 	LimitOffset int
@@ -785,6 +792,9 @@ func validateFTAggregateOptions(options *FTAggregateOptions) error {
 	}
 	if options.LoadAll && options.Load != nil {
 		return fmt.Errorf("FT.AGGREGATE: LOADALL and LOAD are mutually exclusive")
+	}
+	if len(options.Steps) == 0 && options.LimitOffset > 0 && options.Limit <= 0 {
+		return fmt.Errorf("FT.AGGREGATE: LimitOffset requires a positive Limit; FT.AGGREGATE has no default page size and the server cannot skip rows without a limit")
 	}
 	return nil
 }
