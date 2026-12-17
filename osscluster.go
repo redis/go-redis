@@ -2149,10 +2149,10 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 	if orig.WriteTimeout == -1 {
 		opt.WriteTimeout = -1
 	}
-	if orig.MinRetryBackoff == -1 {
+	if orig.MinRetryBackoff < 0 {
 		opt.MinRetryBackoff = -1
 	}
-	if orig.MaxRetryBackoff == -1 {
+	if orig.MaxRetryBackoff < 0 {
 		opt.MaxRetryBackoff = -1
 	}
 	if opt.ClientSideCacheConfig != nil {
