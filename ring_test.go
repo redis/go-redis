@@ -845,6 +845,46 @@ var _ = Describe("Ring Publish/Subscribe sharding", func() {
 			Expect(pubsub.Close()).NotTo(HaveOccurred())
 		}
 	})
+
+	It("routes pipelined and raw PUBLISH to the subscriber's shard", func() {
+		const numChannels = 20
+
+		for i := 0; i < numChannels; i++ {
+			channel := fmt.Sprintf("ring-pubsub-route-channel-%d", i)
+
+			pubsub := ring.Subscribe(ctx, channel)
+
+			_, err := pubsub.Receive(ctx)
+			Expect(err).NotTo(HaveOccurred())
+
+			var piped, txPiped *redis.IntCmd
+			_, err = ring.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+				piped = pipe.Publish(ctx, channel, "pipelined")
+				return nil
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_, err = ring.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+				txPiped = pipe.Publish(ctx, channel, "tx")
+				return nil
+			})
+			Expect(err).NotTo(HaveOccurred())
+			raw, err := ring.Do(ctx, "publish", channel, "do").Int64()
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(piped.Val()).To(Equal(int64(1)), "channel %s: Pipelined PUBLISH should reach the subscriber's shard", channel)
+			Expect(txPiped.Val()).To(Equal(int64(1)), "channel %s: TxPipelined PUBLISH should reach the subscriber's shard", channel)
+			Expect(raw).To(Equal(int64(1)), "channel %s: Do PUBLISH should reach the subscriber's shard", channel)
+
+			for _, payload := range []string{"pipelined", "tx", "do"} {
+				msg, err := pubsub.ReceiveTimeout(ctx, time.Second)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(msg).To(BeAssignableToTypeOf(&redis.Message{}))
+				Expect(msg.(*redis.Message).Payload).To(Equal(payload))
+			}
+
+			Expect(pubsub.Close()).NotTo(HaveOccurred())
+		}
+	})
 })
 
 var _ = Describe("Ring GetShardClients and GetShardClientForKey", func() {
