@@ -81,6 +81,9 @@ type Options struct {
 	// Network and Addr options.
 	Dialer func(ctx context.Context, network, addr string) (net.Conn, error)
 
+	// Failover clients record and validate the logical endpoint of each dial.
+	validateDialEndpoint func(*pool.Conn) error
+
 	// Hook that is called when new connection is established.
 	OnConnect func(ctx context.Context, cn *Conn) error
 
@@ -1531,6 +1534,7 @@ func newConnPool(
 		Dialer: func(ctx context.Context) (net.Conn, error) {
 			return dialer(ctx, opt.Network, opt.Addr)
 		},
+		ValidateDialEndpoint:        opt.validateDialEndpoint,
 		PoolFIFO:                    opt.PoolFIFO,
 		PoolSize:                    poolSize,
 		MaxConcurrentDials:          opt.MaxConcurrentDials,
@@ -1581,6 +1585,7 @@ func newPubSubPool(
 	}
 
 	return pool.NewPubSubPool(&pool.Options{
+		ValidateDialEndpoint:        opt.validateDialEndpoint,
 		PoolFIFO:                    opt.PoolFIFO,
 		PoolSize:                    poolSize,
 		MaxConcurrentDials:          opt.MaxConcurrentDials,

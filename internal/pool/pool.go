@@ -265,9 +265,13 @@ type Pooler interface {
 }
 
 type Options struct {
-	Dialer          func(context.Context) (net.Conn, error)
-	ReadBufferSize  int
-	WriteBufferSize int
+	Dialer func(context.Context) (net.Conn, error)
+	// ValidateDialEndpoint enables recording a logical endpoint per attempt.
+	// ConnPool calls it under connsMu before registration. It must not block.
+	// PubSubPool checks its own dials with MarkDialing.
+	ValidateDialEndpoint func(*Conn) error
+	ReadBufferSize       int
+	WriteBufferSize      int
 
 	PoolFIFO                    bool
 	PoolSize                    int32
@@ -656,18 +660,14 @@ func (p *ConnPool) addIdleConn() error {
 	// after initialization completes.
 
 	p.connsMu.Lock()
-	defer p.connsMu.Unlock()
-
-	// It is not allowed to add new connections to the closed connection pool.
-	if p.closed() {
+	if err := p.registerConn(cn); err != nil {
+		p.connsMu.Unlock()
 		_ = cn.Close()
-		return ErrClosed
+		return err
 	}
-
-	p.conns[cn.GetID()] = cn
-	p.pendingConns--
 	reserved = false
 	p.idleConns = append(p.idleConns, cn)
+	p.connsMu.Unlock()
 
 	return nil
 }
@@ -758,6 +758,26 @@ func (p *ConnPool) cancelConnReservation() {
 	p.connsMu.Unlock()
 }
 
+// registerConn consumes a reservation with connsMu held. A switch publishes
+// its new endpoint before Filter takes the same lock. Either this check sees
+// the switch or Filter sees the newly registered connection.
+func (p *ConnPool) registerConn(cn *Conn) error {
+	if p.closed() {
+		return ErrClosed
+	}
+	if check := p.cfg.ValidateDialEndpoint; check != nil {
+		if err := check(cn); err != nil {
+			return err
+		}
+	}
+	if p.conns == nil {
+		p.conns = make(map[uint64]*Conn)
+	}
+	p.conns[cn.GetID()] = cn
+	p.pendingConns--
+	return nil
+}
+
 func (p *ConnPool) newConn(ctx context.Context, pooled bool) (*Conn, error) {
 	if err := p.reserveConn(); err != nil {
 		return nil, err
@@ -787,17 +807,12 @@ func (p *ConnPool) newConn(ctx context.Context, pooled bool) (*Conn, error) {
 	// The state machine flow is: CREATED → INITIALIZING (in initConn) → IDLE (after init success)
 
 	p.connsMu.Lock()
-	defer p.connsMu.Unlock()
-	if p.closed() {
+	if err := p.registerConn(cn); err != nil {
+		p.connsMu.Unlock()
 		_ = cn.Close()
-		return nil, ErrClosed
+		return nil, err
 	}
-	// Check if pool was closed while we were waiting for the lock
-	if p.conns == nil {
-		p.conns = make(map[uint64]*Conn)
-	}
-	p.conns[cn.GetID()] = cn
-	p.pendingConns--
+	defer p.connsMu.Unlock()
 	reserved = false
 
 	if pooled {
@@ -831,6 +846,44 @@ func (p *ConnPool) markDialExhaustion(ctx context.Context) {
 	if exhausted := p.DialExhaustion(ctx); exhausted != nil {
 		exhausted.Store(true)
 	}
+}
+
+type dialEndpointKey struct{}
+
+type dialEndpoint struct {
+	addr    string
+	replica bool
+}
+
+// SetDialEndpoint records the endpoint chosen by a dynamic dialer before
+// hostname resolution or proxying changes the transport's remote address.
+func SetDialEndpoint(ctx context.Context, addr string, replica bool) {
+	if endpoint, ok := ctx.Value(dialEndpointKey{}).(*atomic.Pointer[dialEndpoint]); ok {
+		endpoint.Store(&dialEndpoint{addr: addr, replica: replica})
+	}
+}
+
+// dial gives each attempt its own endpoint slot. Keeping it on the dial
+// context lets hooks wrap the returned net.Conn without losing the endpoint
+// or hiding transport capabilities such as syscall.Conn.
+func (opt *Options) dial(ctx context.Context, dialer func(context.Context) (net.Conn, error)) (*Conn, error) {
+	var endpoint *atomic.Pointer[dialEndpoint]
+	if opt.ValidateDialEndpoint != nil {
+		endpoint = new(atomic.Pointer[dialEndpoint])
+		ctx = context.WithValue(ctx, dialEndpointKey{}, endpoint)
+	}
+	nc, err := dialer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cn := NewConnWithBufferSize(nc, opt.ReadBufferSize, opt.WriteBufferSize)
+	if endpoint != nil {
+		if target := endpoint.Load(); target != nil {
+			cn.SetServingEndpoint(target.addr)
+			cn.dialedReplica = target.replica
+		}
+	}
+	return cn, nil
 }
 
 func (p *ConnPool) dialConn(ctx context.Context, pooled bool) (*Conn, error) {
@@ -877,7 +930,7 @@ func (p *ConnPool) dialConn(ctx context.Context, pooled bool) (*Conn, error) {
 			}
 		}
 
-		netConn, err := p.cfg.Dialer(attemptCtx)
+		cn, err := p.cfg.dial(attemptCtx, p.cfg.Dialer)
 		if cancel != nil {
 			cancel()
 		}
@@ -898,7 +951,6 @@ func (p *ConnPool) dialConn(ctx context.Context, pooled bool) (*Conn, error) {
 			continue
 		}
 
-		cn := NewConnWithBufferSize(netConn, p.cfg.ReadBufferSize, p.cfg.WriteBufferSize)
 		cn.pooled = pooled
 		// Store dial start time only if we recorded it
 		if dialStartNs > 0 {

@@ -1940,6 +1940,9 @@ type clusterStateHolder struct {
 	beforeReload func(current, previous *clusterState)
 	// onReload runs after publishing a loaded topology.
 	onReload func(current, previous *clusterState)
+	// Only master-routed Sentinel clients have one master for all slots
+	// and require their subscriptions to follow it.
+	followSentinelMaster bool
 
 	reloadInterval time.Duration
 	state          atomic.Value
@@ -2024,9 +2027,23 @@ func (c *clusterStateHolder) reload(ctx context.Context) (*clusterState, error) 
 	}
 	c.publishMu.Unlock()
 
+	// Reconnect only after the replacement is visible. Closing a socket can
+	// run user cleanup, so keep it outside publishMu. A later reload may
+	// already have promoted the same node again.
+	if c.followSentinelMaster && previous != nil && previous.Masters[0] != state.Masters[0] {
+		old := previous.Masters[0]
+		old.Client.pubSubPool.Filter(func(cn *pool.Conn) bool {
+			return cn.FollowsMaster() && !c.isSentinelMaster(old)
+		})
+	}
+
 	// Another reload may have published during cleanup; use the map we replaced.
 	flushCSCDifference(previous, state)
 	return state, nil
+}
+
+func (c *clusterStateHolder) isSentinelMaster(node *clusterNode) bool {
+	return c.state.Load().(*clusterState).Masters[0] == node
 }
 
 func (c *clusterStateHolder) LazyReload() {
@@ -4558,7 +4575,11 @@ func (c *ClusterClient) pubSub() *PubSub {
 					return nil, err
 				}
 			}
-			cn, err := node.Client.newPubSubConn(ctx, node.Client.opt.Addr, channels, onInit...)
+			var isMaster func() bool
+			if c.state.followSentinelMaster && len(channels) > 0 {
+				isMaster = func() bool { return c.state.isSentinelMaster(node) }
+			}
+			cn, err := node.Client.newRoutedPubSubConn(ctx, node.Client.opt.Addr, channels, isMaster, onInit...)
 			if err != nil {
 				return nil, err
 			}
