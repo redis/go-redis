@@ -103,6 +103,7 @@ func (cmd *JSONCmd) String() string {
 
 func (cmd *JSONCmd) SetVal(val string) {
 	cmd.val = val
+	cmd.expanded = nil
 }
 
 // Val returns the result of the JSON.GET command as a string.
@@ -156,7 +157,7 @@ func (cmd *JSONCmd) readReply(rd *proto.Reader) error {
 		// Empty array means no results found for JSON path, but key exists
 		// This should return "[]", not an error
 		if size == 0 {
-			cmd.val = "[]"
+			cmd.SetVal("[]")
 			return nil
 		}
 
@@ -170,16 +171,17 @@ func (cmd *JSONCmd) readReply(rd *proto.Reader) error {
 				return err
 			}
 		}
+		cmd.val = ""
 		cmd.expanded = expanded
 
 	} else {
 		if str, err := rd.ReadString(); err != nil && err != Nil {
 			return err
 		} else if str == "" || err == Nil {
-			cmd.val = ""
+			cmd.SetVal("")
 			return Nil
 		} else {
-			cmd.val = str
+			cmd.SetVal(str)
 		}
 	}
 
