@@ -1675,11 +1675,13 @@ func (c *baseClient) releaseConnToPool(ctx context.Context, p pool.Pooler, cn *p
 		connAddr = ep
 	}
 	if discard, ok := err.(*errDiscardConn); ok {
-		if _, isSingle := p.(*pool.SingleConnPool); isSingle {
-			// SingleConnPool.Remove only detaches the wrapper and restores the
-			// owner's state without closing the transport. Close cn first so a
-			// parent caller (e.g. initConn after OnConnect) cannot reuse a
-			// socket whose read deadline may still be poisoned by AfterFunc.
+		switch p.(type) {
+		case *pool.SingleConnPool, *pool.StickyConnPool:
+			// SingleConnPool.Remove and StickyConnPool.Remove do not close the
+			// underlying transport immediately (SingleConnPool detaches the
+			// wrapper; StickyConnPool defers parent removal until Close/Reset).
+			// Close cn first so a parent caller cannot reuse a poisoned socket
+			// and a dedicated Conn/Tx does not stay connected until Close().
 			_ = cn.Close()
 		}
 		p.Remove(ctx, cn, discard.reason)
@@ -2566,7 +2568,8 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 		var readErr error
 		if watchCancel {
 			readErr = cn.WithReader(c.context(ctx), c.cmdTimeout(cmd), func(rd *proto.Reader) error {
-				if err := ctx.Err(); err != nil {
+				if err := ctx.Err(); err != nil && err != context.DeadlineExceeded {
+					cancelTriggered = true
 					return err
 				}
 				netConn := cn.GetNetConn()
@@ -2595,6 +2598,13 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 				// cancel() interrupted the blocked read).
 				if ctxErr != nil && (ctxErr != context.DeadlineExceeded || !isContextDeadlineError(readErr)) {
 					readErr = ctxErr
+				}
+				if _, isSticky := c.connPool.(*pool.StickyConnPool); isSticky {
+					// StickyConnPool.Remove only marks the wrapper bad and defers
+					// parent removal until Conn.Close()/Reset(). Close the socket
+					// now so the server immediately unregisters the blocked command
+					// instead of consuming elements pushed before Close().
+					_ = cn.Close()
 				}
 			} else {
 				// The reply was completely read (readErr == nil or a Redis reply error

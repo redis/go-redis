@@ -217,8 +217,9 @@ type Options struct {
 	// Canceling a blocking command closes and removes the underlying connection
 	// rather than draining it (even when DrainOnContextTimeout is enabled), so an
 	// element popped by the server just after cancellation is lost. On a dedicated
-	// Client.Conn() or Tx, the pinned connection becomes unusable afterwards and
-	// subsequent commands fail with "redis: Conn is in a bad state: context canceled".
+	// Client.Conn() or Tx, the underlying socket is closed immediately and the
+	// pinned connection becomes unusable ("redis: Conn is in a bad state: context canceled");
+	// callers must still call Close() to release the pool slot.
 	//
 	// PubSub is not affected: ReceiveMessage(ctx) with a canceled context still
 	// blocks until the read timeout.

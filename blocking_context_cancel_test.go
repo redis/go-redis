@@ -292,6 +292,12 @@ type cancelAfterReadConn struct {
 	deadlineApplied chan struct{}
 	closed          bool
 	pastDeadlineSet atomic.Bool
+	connClosed      atomic.Bool
+}
+
+func (c *cancelAfterReadConn) Close() error {
+	c.connClosed.Store(true)
+	return c.Conn.Close()
 }
 
 func (c *cancelAfterReadConn) arm(cancel context.CancelFunc) {
@@ -490,6 +496,62 @@ func TestBlockingCommandCancelStopRace(t *testing.T) {
 		}
 	})
 
+	t.Run("StickyConn", func(t *testing.T) {
+		srv := &blockingCancelTestServer{blockingReply: "*2\r\n$1\r\nk\r\n$1\r\nv\r\n"}
+		addr := startBlockingCancelTestServer(t, srv)
+		dial, firstConn, _ := newCancelAfterReadDialer()
+
+		rdb := NewClient(&Options{
+			Addr:                  addr,
+			Protocol:              2,
+			DisableIdentity:       true,
+			PoolSize:              1,
+			MaxRetries:            3,
+			ReadTimeout:           5 * time.Second,
+			WriteTimeout:          2 * time.Second,
+			ContextTimeoutEnabled: true,
+			Dialer:                dial,
+		})
+		defer rdb.Close()
+
+		conn := rdb.Conn()
+		if err := conn.Ping(context.Background()).Err(); err != nil {
+			_ = conn.Close()
+			t.Fatalf("warmup conn PING failed: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		firstConn().arm(cancel)
+
+		got, err := conn.BLPop(ctx, 0, "k").Result()
+		if err != nil || len(got) != 2 || got[0] != "k" || got[1] != "v" {
+			_ = conn.Close()
+			t.Fatalf("Conn.BLPop = %v, %v; want [k v], nil", got, err)
+		}
+		if !firstConn().pastDeadlineSet.Load() {
+			_ = conn.Close()
+			t.Fatalf("expected cancel AfterFunc to set an expired read deadline")
+		}
+		if !firstConn().connClosed.Load() {
+			_ = conn.Close()
+			t.Fatalf("expected underlying sticky socket to be closed before Conn.Close()")
+		}
+		if err := conn.Ping(context.Background()).Err(); err == nil || !errors.Is(err, context.Canceled) {
+			_ = conn.Close()
+			t.Fatalf("follow-up Conn.Ping err = %v, want BadConnError wrapping context.Canceled", err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatalf("Conn.Close() err = %v", err)
+		}
+		if err := rdb.Ping(context.Background()).Err(); err != nil {
+			t.Fatalf("parent PING after Conn.Close() failed: %v", err)
+		}
+		if got := srv.dials.Load(); got != 2 {
+			t.Fatalf("dials = %d, want 2", got)
+		}
+	})
+
 	t.Run("Concurrent", func(t *testing.T) {
 		srv := &blockingCancelTestServer{
 			blockingReply: "*2\r\n$1\r\nk\r\n$1\r\nv\r\n",
@@ -590,39 +652,81 @@ func TestBlockingCommandUnaffectedPaths(t *testing.T) {
 }
 
 func TestBlockingCommandPureCancelStickyConn(t *testing.T) {
-	unblock := make(chan struct{})
-	defer close(unblock)
-
-	srv := &blockingCancelTestServer{
-		blockingWaitCh: unblock,
-		blockingRecvCh: make(chan string, 4),
+	runCancel := func(t *testing.T, label string, c Cmdable, recvCh <-chan string, peerClosed <-chan struct{}, srv *blockingCancelTestServer) error {
+		t.Helper()
+		if err := c.Ping(context.Background()).Err(); err != nil {
+			t.Fatalf("warmup %s PING failed: %v", label, err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		err := awaitErr(t, time.Second, func() error {
+			go func() {
+				<-recvCh
+				cancel()
+			}()
+			return c.BLPop(ctx, 0, "k").Err()
+		}, srv.closeAll)
+		if err != context.Canceled {
+			t.Fatalf("%s.BLPop(0) err = %v, want context.Canceled", label, err)
+		}
+		select {
+		case <-peerClosed:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatalf("server did not observe socket EOF before %s.Close()", label)
+		}
+		if pingErr := c.Ping(context.Background()).Err(); pingErr == nil || !errors.Is(pingErr, context.Canceled) {
+			t.Fatalf("follow-up %s.Ping err = %v, want BadConnError wrapping context.Canceled", label, pingErr)
+		}
+		return err
 	}
-	rdb := setupBlockingCancelClient(t, srv, 2, true)
 
-	conn := rdb.Conn()
-	defer conn.Close()
-	if err := conn.Ping(context.Background()).Err(); err != nil {
-		t.Fatalf("warmup conn PING failed: %v", err)
-	}
+	for _, name := range []string{"Conn", "Tx"} {
+		t.Run(name, func(t *testing.T) {
+			recvCh := make(chan string, 4)
+			peerClosed := make(chan struct{})
+			var closedOnce sync.Once
+			srv := &blockingCancelTestServer{
+				onCommand: func(cmd []string, c net.Conn) (string, bool) {
+					if strings.ToUpper(cmd[0]) != "BLPOP" {
+						return "", false
+					}
+					select {
+					case recvCh <- "BLPOP":
+					default:
+					}
+					var buf [1]byte
+					if _, err := c.Read(buf[:]); err != nil {
+						closedOnce.Do(func() { close(peerClosed) })
+					}
+					return "", true
+				},
+			}
+			rdb := setupBlockingCancelClient(t, srv, 2, true)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+			if name == "Conn" {
+				conn := rdb.Conn()
+				_ = runCancel(t, "Conn", conn, recvCh, peerClosed, srv)
+				if err := conn.Close(); err != nil {
+					t.Fatalf("Conn.Close() err = %v", err)
+				}
+			} else {
+				err := rdb.Watch(context.Background(), func(tx *Tx) error {
+					return runCancel(t, "Tx", tx, recvCh, peerClosed, srv)
+				}, "wk")
+				if err != context.Canceled {
+					t.Fatalf("Watch err = %v, want context.Canceled", err)
+				}
+			}
 
-	err := awaitErr(t, time.Second, func() error {
-		go func() {
-			<-srv.blockingRecvCh
-			cancel()
-		}()
-		return conn.BLPop(ctx, 0, "k").Err()
-	}, srv.closeAll)
-	if err != context.Canceled {
-		t.Fatalf("Conn.BLPop(0) err = %v, want context.Canceled", err)
-	}
-	if err := conn.Ping(context.Background()).Err(); err == nil || !errors.Is(err, context.Canceled) {
-		t.Fatalf("follow-up Conn.Ping err = %v, want BadConnError wrapping context.Canceled", err)
+			if err := rdb.Ping(context.Background()).Err(); err != nil {
+				t.Fatalf("parent PING after Close() failed: %v", err)
+			}
+			if got := srv.dials.Load(); got != 2 {
+				t.Fatalf("dials = %d, want 2 (pool turn must be released on Close)", got)
+			}
+		})
 	}
 }
-
 func TestBlockingCommandPreCanceledContextDoesNotSend(t *testing.T) {
 	srv := &blockingCancelTestServer{}
 	rdb := setupBlockingCancelClient(t, srv, 2, true)
