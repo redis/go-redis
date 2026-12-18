@@ -3437,8 +3437,11 @@ func TestCSCPolicyOrderedAutoPipeline(t *testing.T) {
 					if s.count("get") != 3 {
 						t.Fatal("ordered marked calls cached", s.snapshot())
 					}
-					if cacheEnabled && (c.CSCStats().Entries != 1 || c.CSCStats().Hits != 0) {
-						t.Fatal("marked calls changed existing entry", c.CSCStats())
+					// The AP SET deletes the cached "old" entry at registration
+					// (write barrier); before the barrier the stale entry stayed
+					// until the push was read. Marked pipe calls add nothing.
+					if cacheEnabled && (c.CSCStats().Entries != 0 || c.CSCStats().Hits != 0) {
+						t.Fatal("marked calls changed the cache, or the own write kept the stale entry", c.CSCStats())
 					}
 				})
 			}
