@@ -44,11 +44,20 @@ func (c *LocalCache) DeletionStats() (deletions, noop uint64) {
 // whose fetch was ISSUED after that (entry.fetchSeq > fetchSnap) is kept — it was
 // refetched after the write, so evicting it would be a spurious miss (see
 // cacheEntry.fetchSeq).
-func (c *LocalCache) deleteByRedisKeyCollectingHot(redisKey string, sinceToken int64, fetchSnap uint64, dst []cscRefreshTarget) []cscRefreshTarget {
+func (c *LocalCache) deleteByRedisKeyCollectingHot(redisKey string, sinceToken int64, fetchSnap uint64, dst []cscRefreshTarget) []cscRefreshTarget { //nolint:unused // used by tests
+	return c.deleteByRedisKeyCollectingHotPipe(redisKey, sinceToken, fetchSnap, 0, dst)
+}
+
+// deleteByRedisKeyCollectingHotPipe is deleteByRedisKeyCollectingHot for a push
+// read by the full-duplex pipe with id pipe (0 = not a pipe). A reservation
+// bound to that pipe and still IN_PROGRESS is kept (stream-order exemption,
+// see .claude/specs/csc-autopipeline.md): its reply has not been read on the pipe's conn yet, so
+// the server executed the read after the write this push reports.
+func (c *LocalCache) deleteByRedisKeyCollectingHotPipe(redisKey string, sinceToken int64, fetchSnap, pipe uint64, dst []cscRefreshTarget) []cscRefreshTarget {
 	removed := 0
 	for i := range c.shards {
 		var n int
-		dst, n = c.shards[i].collectHotAndDelete(redisKey, sinceToken, fetchSnap, dst)
+		dst, n = c.shards[i].collectHotAndDelete(redisKey, sinceToken, fetchSnap, pipe, dst)
 		removed += n
 	}
 	// Applied-delete accounting (refresh-on path). Twin of DeleteByRedisKey; the
@@ -60,7 +69,7 @@ func (c *LocalCache) deleteByRedisKeyCollectingHot(redisKey string, sinceToken i
 	return dst
 }
 
-func (s *cacheShard) collectHotAndDelete(redisKey string, sinceToken int64, fetchSnap uint64, dst []cscRefreshTarget) ([]cscRefreshTarget, int) {
+func (s *cacheShard) collectHotAndDelete(redisKey string, sinceToken int64, fetchSnap, pipe uint64, dst []cscRefreshTarget) ([]cscRefreshTarget, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -82,6 +91,9 @@ func (s *cacheShard) collectHotAndDelete(redisKey string, sinceToken int64, fetc
 		// the write — possibly fetched on a different stream (see deleteByRedisKey) —
 		// so it is removed, and any racing Fulfill for it correctly fails.
 		if exists && entry.fetchSeq > fetchSnap {
+			continue
+		}
+		if exists && pipe != 0 && cscPipeExemption && entry.state == cacheEntryInProgress && entry.inflightPipe == pipe {
 			continue
 		}
 		if exists && entry.state == cacheEntryValid && entry.lastAccessNs.Load() > sinceToken {

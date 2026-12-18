@@ -64,7 +64,7 @@ func TestFDCSC_PipelineMembersUntracked(t *testing.T) {
 			ctx := context.Background()
 			s := newCSCFaultServer(t)
 			c, _ := newPipeTestClient(t, s, mode)
-			for _, k := range []string{"a", "b", "c", "d"} {
+			for _, k := range []string{"a", "b", "c", "d", "e"} {
 				if err := c.Set(ctx, k, "v"+k, 0).Err(); err != nil {
 					t.Fatal(err)
 				}
@@ -115,18 +115,20 @@ func TestFDCSC_PipelineMembersUntracked(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if v := fd.Get(ctx, "d").Val(); v != "vd" {
+				// An uncached FD read (a cacheable one is a cache miss now,
+				// tracked by design; see autopipeline_csc_fd_test.go).
+				if v := fd.Get(WithoutCache(ctx), "d").Val(); v != "vd" {
 					t.Fatal("FD GET", v)
 				}
 				p := fd.Pipeline()
-				g := p.Get(ctx, "d")
-				if _, err := p.Exec(ctx); err != nil || g.Val() != "vd" {
+				g := p.Get(ctx, "e")
+				if _, err := p.Exec(ctx); err != nil || g.Val() != "ve" {
 					t.Fatal("FD pipeline", err, g)
 				}
 				_ = fd.Close()
 			}
 
-			assertPipeUnarmed(t, s, pipeID, "a", "b", "c", "d")
+			assertPipeUnarmed(t, s, pipeID, "a", "b", "c", "d", "e")
 			if n := s.CountOn(pipeID, "client", "caching"); n != 0 {
 				t.Fatalf("%d CLIENT CACHING commands on the pipeline conn", n)
 			}
@@ -366,7 +368,7 @@ func TestFDCSC_SessionOnTrackedPipeConn(t *testing.T) {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					_ = fd.Get(ctx, "fdkey").Err()
+					_ = fd.Get(WithoutCache(ctx), "fdkey").Err()
 				}()
 			}
 			wg.Wait()

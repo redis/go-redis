@@ -3439,9 +3439,21 @@ func TestCSCPolicyOrderedAutoPipeline(t *testing.T) {
 					}
 					// The AP SET deletes the cached "old" entry at registration
 					// (write barrier); before the barrier the stale entry stayed
-					// until the push was read. Marked pipe calls add nothing.
-					if cacheEnabled && (c.CSCStats().Entries != 0 || c.CSCStats().Hits != 0) {
-						t.Fatal("marked calls changed the cache, or the own write kept the stale entry", c.CSCStats())
+					// until the push was read. On HD marked pipe calls add
+					// nothing. On FD the read after the SET is a
+					// cached miss: it stores the new value.
+					st := c.CSCStats()
+					wantEntries := 0
+					if fd && mark {
+						wantEntries = 1
+					}
+					if cacheEnabled && (st.Entries != wantEntries || st.Hits != 0) {
+						t.Fatal("marked calls changed the cache, or the own write kept the stale entry", st)
+					}
+					if cacheEnabled && fd && mark {
+						if v := c.Get(WithCache(ctx), "k").Val(); v != "new" || c.CSCStats().Hits != 1 {
+							t.Fatal("FD stored a stale value", v, c.CSCStats())
+						}
 					}
 				})
 			}
@@ -3490,8 +3502,14 @@ func TestCSCPolicyOrderedAutoPipelineUncached(t *testing.T) {
 				if err := ap.Process(WithoutCache(ctx), cmd); err != nil {
 					t.Fatal(err)
 				}
-				if err := cmd.Err(); err != nil || s.count("get") != 2 || c.CSCStats().Entries != 0 {
-					t.Fatal("uncached command could not be reused", err)
+				// A standalone FD read stores its WithCache miss;
+				// cluster and HD do not.
+				wantEntries := 0
+				if fd && !cluster {
+					wantEntries = 1
+				}
+				if err := cmd.Err(); err != nil || s.count("get") != 2 || c.CSCStats().Entries != wantEntries {
+					t.Fatal("uncached command could not be reused", err, c.CSCStats())
 				}
 				if (*cmd.cacheState() != (cscCommandState{}) || cmd.cacheView() != nil) || cmd.clusterRoutingDecision() != nil {
 					t.Fatal("completed command retained invocation state")
@@ -3534,11 +3552,21 @@ func TestCSCPolicyOrderedAutoPipelineRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer ap.Close()
-			cmd := NewStringCmd(ctx, "get", "k")
+			// An uncached key: a cached one is now a hit at submit on this face
+			// with WithCache. The read rides the pipe either way.
+			cmd := NewStringCmd(ctx, "get", "k2")
 			if err := ap.Process(cscTestContext(ctx, mark), cmd); err != nil || cmd.Val() != "new" {
 				t.Fatal("retry lost bypass intent", cmd.Val(), err)
 			}
-			if reads.Load() != 3 || s.prefixes() != 1 || c.CSCStats().Entries != 1 || c.CSCStats().Hits != 0 {
+			// WithCache: the FD miss is reserved and sends CLIENT
+			// CACHING YES on its OPTIN pipeline conn; TRYAGAIN cancels it and
+			// the diverted read is cached on the main pool (k2 stored).
+			// WithoutCache: the diverted read sends OPTOUT NO instead.
+			wantEntries := 1
+			if mark {
+				wantEntries = 2
+			}
+			if reads.Load() != 3 || s.prefixes() != 1 || c.CSCStats().Entries != wantEntries || c.CSCStats().Hits != 0 {
 				t.Fatal("retry changed budget/cache/pairing", reads.Load(), s.snapshot(), c.CSCStats())
 			}
 			if *cmd.cacheState() != (cscCommandState{}) || cmd.cacheView() != nil {
