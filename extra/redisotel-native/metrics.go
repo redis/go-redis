@@ -55,6 +55,7 @@ type metricsRecorder struct {
 
 	connectionWaitTime metric.Float64Histogram
 	connectionClosed   metric.Int64Counter
+	connectionReAuth   metric.Int64Counter
 
 	pubsubMessages metric.Int64Counter
 
@@ -921,6 +922,30 @@ func (r *metricsRecorder) RecordConnectionClosed(
 
 	// Record the counter
 	r.connectionClosed.Add(ctx, 1, r.withAttrs(attrs))
+}
+
+// RecordReAuth records redis.client.connection.reauth metric
+func (r *metricsRecorder) RecordReAuth(
+	ctx context.Context,
+	cn redis.ConnInfo,
+	connectionKind string,
+	outcome string,
+) {
+	if r.off() {
+		return
+	}
+	if r.connectionReAuth == nil {
+		return
+	}
+
+	attrs := []attribute.KeyValue{
+		attribute.String(AttrDBSystemName, DBSystemRedis),
+		attribute.String(AttrRedisClientConnectionKind, connectionKind),
+		attribute.String(AttrRedisClientConnectionReAuthOutcome, outcome),
+		getLibraryVersionAttr(),
+	}
+
+	r.connectionReAuth.Add(ctx, 1, r.withAttrs(attrs))
 }
 
 // RecordPubSubMessage records redis.client.pubsub.messages metric

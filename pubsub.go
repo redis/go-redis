@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9/internal"
@@ -64,8 +65,8 @@ type PubSub struct {
 	// Cleanup callback for maintenanceNotifications upgrade tracking
 	onClose func()
 
-	// In-place re-authentication pending reply count (RESP3)
-	authPending int
+	// Pending RESP3 re-authentications for cn, replaced under mu with cn.
+	authPending *pubSubReAuthPending
 
 	// rotatedFrom is the connection that a RESP2 credentials rotation
 	// replaced. It is unsubscribed and the reader drains it until the
@@ -84,6 +85,46 @@ type PubSub struct {
 	rotateAgain bool
 }
 
+// pubSubReAuthPending belongs to one connection. A negative count means
+// Close has claimed the remaining attempts and no more can be registered.
+// Conn.Close can run directly from the pool, without taking PubSub.mu.
+type pubSubReAuthPending struct {
+	count atomic.Int64
+}
+
+func (p *pubSubReAuthPending) add() bool {
+	for n := p.count.Load(); n >= 0; n = p.count.Load() {
+		if p.count.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *pubSubReAuthPending) take() bool {
+	if p != nil {
+		for n := p.count.Load(); n > 0; n = p.count.Load() {
+			if p.count.CompareAndSwap(n, n-1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *PubSub) bindReAuth(cn *pool.Conn) *pubSubReAuthPending {
+	pending := new(pubSubReAuthPending)
+	cn.SetPubSubReAuth(func(username, password string) error {
+		// A re-auth scheduled for cn must never reach its replacement.
+		return c.reauth(cn, username, password)
+	}, func() {
+		for n := pending.count.Swap(-1); n > 0; n-- {
+			c.recordReAuth(context.Background(), cn, ReAuthOutcomeTransportError)
+		}
+	})
+	return pending
+}
+
 // rotationDrainTimeout bounds how long the replaced connection stays open
 // when no reader drains it.
 const rotationDrainTimeout = 30 * time.Second
@@ -97,6 +138,11 @@ func (c *PubSub) recorder() otel.Recorder {
 		return otel.Scoped(nil)
 	}
 	return c.rec
+}
+
+// recordReAuth reports one in-place AUTH outcome for this Pub/Sub connection.
+func (c *PubSub) recordReAuth(ctx context.Context, cn *pool.Conn, outcome string) {
+	otel.RecordReAuth(c.recorder(), ctx, cn, ReAuthConnectionKindPubSub, outcome)
 }
 
 func (c *PubSub) String() string {
@@ -147,12 +193,9 @@ func (c *PubSub) conn(ctx context.Context, newChannels []string) (*pool.Conn, er
 	channels = append(channels, slices.Collect(maps.Keys(c.schannels))...)
 	channels = append(channels, newChannels...)
 
+	var pending *pubSubReAuthPending
 	cn, err := c.newConn(ctx, c.opt.Addr, channels, func(cn *pool.Conn) {
-		// Bind the callback to this connection so a re-auth scheduled for it
-		// never reaches a replacement connection (see PubSub.reauth).
-		cn.SetPubSubReAuth(func(username, password string) error {
-			return c.reauth(cn, username, password)
-		})
+		pending = c.bindReAuth(cn)
 	})
 	if err != nil {
 		return nil, err
@@ -164,6 +207,7 @@ func (c *PubSub) conn(ctx context.Context, newChannels []string) (*pool.Conn, er
 	}
 
 	c.cn = cn
+	c.authPending = pending
 	return cn, nil
 }
 
@@ -280,8 +324,6 @@ func (c *PubSub) closeTheCn(reason error) error {
 	if c.cn == nil {
 		return nil
 	}
-	c.cn.SetPubSubReAuth(nil)
-	c.authPending = 0
 	c.closeRotatedFrom()
 	c.rotatedFrom = nil
 	c.rotationUnsubs = nil
@@ -289,6 +331,7 @@ func (c *PubSub) closeTheCn(reason error) error {
 	c.cmd = nil
 	err := c.closeConn(c.cn)
 	c.cn = nil
+	c.authPending = nil
 	return err
 }
 
@@ -636,8 +679,8 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 				// (e.g. NOPERM for a SUBSCRIBE) belongs to another
 				// command. AUTH is exempt from ACL checks, so it never
 				// fails with NOPERM.
-				if c.authPending > 0 && isAuthReplyError(err) {
-					c.authPending--
+				if c.cn == cn && isAuthReplyError(err) && c.authPending.take() {
+					c.recordReAuth(ctx, cn, ReAuthOutcomeRejected)
 					c.reconnect(ctx, err)
 					c.mu.Unlock()
 					return nil, err
@@ -659,12 +702,10 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 				continue
 			}
 		}
-		if c.authPending > 0 {
-			if val, ok := cmd.Val().(string); ok && strings.EqualFold(val, "OK") {
-				c.authPending--
-				c.mu.Unlock()
-				continue
-			}
+		if val, ok := cmd.Val().(string); ok && strings.EqualFold(val, "OK") && c.cn == cn && c.authPending.take() {
+			c.recordReAuth(ctx, cn, ReAuthOutcomeAccepted)
+			c.mu.Unlock()
+			continue
 		}
 		c.mu.Unlock()
 
@@ -1134,14 +1175,14 @@ func (c *PubSub) reauthLocked(target *pool.Conn, username, password string) (rot
 	}
 
 	err = c.writeCmd(ctx, cn, cmd)
+	// Register a successful write before release can retire this connection
+	// for handoff. If the pool closed it during the write, no reply can be
+	// read, and the close callback has already claimed earlier attempts.
+	if err != nil || !c.authPending.add() {
+		c.recordReAuth(ctx, cn, ReAuthOutcomeTransportError)
+	}
 	c.releaseConn(ctx, cn, err, false)
-	if err != nil {
-		return false, err
-	}
-	if c.cn == cn {
-		c.authPending++
-	}
-	return false, nil
+	return false, err
 }
 
 // rotateRESP2 replaces target with a new connection that authenticated with
@@ -1172,14 +1213,13 @@ func (c *PubSub) rotateRESP2(target *pool.Conn) error {
 	defer cancel()
 
 	var dialing *pool.Conn
+	var pending *pubSubReAuthPending
 	newCn, err := c.newConn(ctx, addr, channels, func(cn *pool.Conn) {
 		c.mu.Lock()
 		dialing = cn
 		c.rotatingTo = cn
 		c.mu.Unlock()
-		cn.SetPubSubReAuth(func(username, password string) error {
-			return c.reauth(cn, username, password)
-		})
+		pending = c.bindReAuth(cn)
 	})
 
 	c.mu.Lock()
@@ -1216,8 +1256,8 @@ func (c *PubSub) rotateRESP2(target *pool.Conn) error {
 		c.reconnect(ctx, err)
 		return fmt.Errorf("redis: pubsub credentials rotation: %w", err)
 	}
-	target.SetPubSubReAuth(nil)
-	c.authPending = 0
+	target.DisablePubSubReAuth()
+	c.authPending = pending
 	c.cn = newCn
 	c.rotatedFrom = target
 	c.rotatedFromClosed = false

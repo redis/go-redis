@@ -192,7 +192,8 @@ func TestPubSubReceiveTimeoutReusesCmdPerConn(t *testing.T) {
 
 	// Frame 2 + AUTH-OK internal retry reuse the exact same *Cmd instance.
 	ps.mu.Lock()
-	ps.authPending++
+	ps.authPending = ps.bindReAuth(ps.cn)
+	ps.authPending.add()
 	ps.mu.Unlock()
 
 	go func() {
@@ -210,8 +211,8 @@ func TestPubSubReceiveTimeoutReusesCmdPerConn(t *testing.T) {
 
 	ps.mu.Lock()
 	reusedCmd := ps.cmd
-	authPending := ps.authPending
 	ps.mu.Unlock()
+	authPending := pubSubAuthPending(ps)
 	if reusedCmd != firstCmd {
 		t.Fatalf("expected ps.cmd pointer reuse (%p), got %p", firstCmd, reusedCmd)
 	}
