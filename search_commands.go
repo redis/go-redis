@@ -4087,7 +4087,7 @@ func (c cmdable) FTHybridWithArgs(ctx context.Context, index string, options *FT
 			// Zero means "unset" and falls back to the server default of 1.0.
 			// The server reads it as one of the counted KNN arguments.
 			if vectorExpr.ShardKRatio > 0 {
-				if vectorExpr.Method != "KNN" {
+				if !strings.EqualFold(vectorExpr.Method, "KNN") {
 					cmd := newFTHybridCmd(ctx, options, args...)
 					cmd.SetErr(fmt.Errorf("FT.HYBRID: SHARD_K_RATIO requires KNN method"))
 					return cmd
@@ -4126,7 +4126,8 @@ func (c cmdable) FTHybridWithArgs(ctx context.Context, index string, options *FT
 			// Build combine parameters
 			combineParams := []interface{}{}
 
-			switch options.Combine.Method {
+			// The server reads the method name case-insensitively.
+			switch FTHybridCombineMethod(strings.ToUpper(string(options.Combine.Method))) {
 			case FTHybridCombineRRF:
 				if options.Combine.Window > 0 {
 					combineParams = append(combineParams, "WINDOW", options.Combine.Window)
