@@ -197,6 +197,10 @@ markdown any tool or editor can open:
 - `.claude/specs/maintnotifications.md` — RESP3 push notification protocol, mode
   handshake, per-conn state, handoff worker pool, circuit breaker, endpoint-type
   resolution, cluster vs. standalone differences.
+- `.claude/specs/csc-autopipeline.md` — client-side caching on the full-duplex
+  autopipeline: OPTIN pipe tracking, hit at submit, reserve/fulfill on the
+  reader, write barrier, push ordering and the pipe exemption, LocalCache
+  capacity and shards, staleness windows.
 
 ## Conventions
 
