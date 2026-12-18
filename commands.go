@@ -793,6 +793,8 @@ func (c cmdable) shutdown(ctx context.Context, modifier string) *StatusCmd {
 		args = []interface{}{"shutdown", modifier}
 	}
 	cmd := NewStatusCmd(ctx, args...)
+	// The server quits without a reply; a retry would only fail to dial it.
+	cmd.setNoRetry(true)
 	_ = c(ctx, cmd)
 	if err := cmd.Err(); err != nil {
 		if err == io.EOF {
