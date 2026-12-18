@@ -467,6 +467,45 @@ func TestFTHybridWithArgs_ShardKRatio(t *testing.T) {
 	})
 }
 
+// TestFTHybridWithArgs_MethodCase verifies that lowercase KNN and COMBINE
+// method names, which the server accepts, keep their options.
+func TestFTHybridWithArgs_MethodCase(t *testing.T) {
+	m := &mockCmdable{}
+	c := m.asCmdable()
+	cmd := c.FTHybridWithArgs(context.Background(), "idx", &FTHybridOptions{
+		SearchExpressions: []FTHybridSearchExpression{{Query: "*"}},
+		VectorExpressions: []FTHybridVectorExpression{{
+			VectorField:     "embedding",
+			VectorData:      &VectorFP32{Val: []byte{1, 2, 3, 4}},
+			VectorParamName: "vec",
+			Method:          "knn",
+			MethodParams:    []interface{}{"K", 10},
+			ShardKRatio:     0.5,
+		}},
+		Combine: &FTHybridCombineOptions{
+			Method: "linear",
+			Alpha:  0.3,
+			Beta:   0.7,
+		},
+	})
+	if cmd.Err() != nil {
+		t.Fatalf("unexpected error: %v", cmd.Err())
+	}
+	gotCmd, ok := m.lastCmd.(*FTHybridCmd)
+	if !ok {
+		t.Fatalf("expected FTHybridCmd, got %T", m.lastCmd)
+	}
+	got := fmt.Sprint(gotCmd.args)
+	for _, want := range []string{
+		"knn 4 K 10 SHARD_K_RATIO 0.5",
+		"COMBINE linear 4 ALPHA 0.3 BETA 0.7",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("args %v do not contain %q", got, want)
+		}
+	}
+}
+
 func TestFTCreateRejectsMissingFields(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
