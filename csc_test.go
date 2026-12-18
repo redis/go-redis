@@ -2733,11 +2733,26 @@ func TestFulfillCached_CoverageLossSkipsPublication(t *testing.T) {
 	if !shouldFetch {
 		t.Fatal("Reserve should fetch")
 	}
-	local := base
-	shard := local.shardFor("get:k")
-	shard.mu.RLock()
-	waitCh := shard.entries["get:k"].waitCh
-	shard.mu.RUnlock()
+	// A Get waiter parks on the placeholder. Its wait channel is created
+	// lazily by the first waiter, so wait until it exists.
+	waited := make(chan bool, 1)
+	go func() {
+		_, ok := cache.Get(context.Background(), "get:k")
+		waited <- ok
+	}()
+	shard := base.shardFor("get:k")
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		shard.mu.RLock()
+		parked := shard.entries["get:k"].waitCh != nil
+		shard.mu.RUnlock()
+		if parked {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the waiter never parked on the placeholder")
+		}
+		time.Sleep(time.Millisecond)
+	}
 
 	// Removal wins before fulfillment. The cache method must never be called:
 	// fulfillCached cancels the placeholder, waking waiters to observe a miss.
@@ -2753,12 +2768,15 @@ func TestFulfillCached_CoverageLossSkipsPublication(t *testing.T) {
 		t.Fatalf("FulfillOwned was called %d times after coverage loss; want 0", cache.fulfillCalls)
 	}
 	select {
-	case <-waitCh:
-	default:
+	case ok := <-waited:
+		if ok {
+			t.Fatal("a waiter must observe a miss, never a transient uncovered value")
+		}
+	case <-time.After(2 * time.Second):
 		t.Fatal("coverage loss must cancel the placeholder and wake waiters")
 	}
 	if _, ok := cache.Get(context.Background(), "get:k"); ok {
-		t.Fatal("a waiter must observe a miss, never a transient uncovered value")
+		t.Fatal("entry must not be resident after coverage loss")
 	}
 }
 
