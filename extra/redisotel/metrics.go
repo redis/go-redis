@@ -371,13 +371,26 @@ func (mh *metricsHook) ProcessPipelineHook(
 		attrs := make([]attribute.KeyValue, 0, len(mh.attrs)+3)
 		attrs = append(attrs, mh.attrs...)
 		attrs = append(attrs, attribute.String("type", "pipeline"))
-		attrs = append(attrs, statusAttr(err))
-		attrs = append(attrs, errorTypeAttribute(err))
+		reportErr := pipelineTelemetryError(err, cmds)
+		attrs = append(attrs, statusAttr(reportErr))
+		attrs = append(attrs, errorTypeAttribute(reportErr))
 
 		mh.useTime.Record(ctx, milliseconds(dur), metric.WithAttributeSet(attribute.NewSet(attrs...)))
 
 		return err
 	}
+}
+
+// pipelineTelemetryError distinguishes a cache miss from a later command failure.
+func pipelineTelemetryError(err error, cmds []redis.Cmder) error {
+	if errors.Is(err, redis.Nil) {
+		for _, cmd := range cmds {
+			if cmdErr := cmd.Err(); cmdErr != nil && !errors.Is(cmdErr, redis.Nil) {
+				return cmdErr
+			}
+		}
+	}
+	return err
 }
 
 func milliseconds(d time.Duration) float64 {
