@@ -382,16 +382,17 @@ func (opt *ClusterOptions) init() {
 	if opt.MaxRetries == 0 {
 		opt.MaxRetries = -1
 	}
-	switch opt.MinRetryBackoff {
-	case -1:
+	// < 0, not == -1: a negative duration left as-is reaches
+	// internal.RetryBackoff, where the jitter draw panics on a negative
+	// bound. Any negative value disables backoff, like -1.
+	if opt.MinRetryBackoff < 0 {
 		opt.MinRetryBackoff = 0
-	case 0:
+	} else if opt.MinRetryBackoff == 0 {
 		opt.MinRetryBackoff = 10 * time.Millisecond
 	}
-	switch opt.MaxRetryBackoff {
-	case -1:
+	if opt.MaxRetryBackoff < 0 {
 		opt.MaxRetryBackoff = 0
-	case 0:
+	} else if opt.MaxRetryBackoff == 0 {
 		opt.MaxRetryBackoff = time.Second
 	}
 
@@ -2148,10 +2149,10 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 	if orig.WriteTimeout == -1 {
 		opt.WriteTimeout = -1
 	}
-	if orig.MinRetryBackoff == -1 {
+	if orig.MinRetryBackoff < 0 {
 		opt.MinRetryBackoff = -1
 	}
-	if orig.MaxRetryBackoff == -1 {
+	if orig.MaxRetryBackoff < 0 {
 		opt.MaxRetryBackoff = -1
 	}
 	if opt.ClientSideCacheConfig != nil {

@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 // Two clients built from the same ClusterOptions must get the same settings:
@@ -47,5 +48,32 @@ func TestClusterOptionsReuseKeepsDisabledValues(t *testing.T) {
 	// Defaults that init fills in stay visible to the caller.
 	if opt.FailingTimeoutSeconds != 15 {
 		t.Errorf("FailingTimeoutSeconds = %d, want 15", opt.FailingTimeoutSeconds)
+	}
+}
+
+// Same as above, but the backoff is disabled with a negative duration
+// rather than the -1 sentinel: the second client must not fall back to
+// the 10ms/1s defaults.
+func TestClusterOptionsReuseKeepsNegativeBackoff(t *testing.T) {
+	const addr = "127.0.0.1:1"
+	opt := &ClusterOptions{
+		Addrs:           []string{addr},
+		MinRetryBackoff: -time.Second,
+		MaxRetryBackoff: -time.Second,
+		ClusterSlots: func(context.Context) ([]ClusterSlot, error) {
+			return []ClusterSlot{{Start: 0, End: 16383, Nodes: []ClusterNode{{Addr: addr}}}}, nil
+		},
+	}
+
+	first := NewClusterClient(opt)
+	defer first.Close()
+	second := NewClusterClient(opt)
+	defer second.Close()
+
+	for i, c := range []*ClusterClient{first, second} {
+		if c.opt.MinRetryBackoff != 0 || c.opt.MaxRetryBackoff != 0 {
+			t.Errorf("client %d: MinRetryBackoff=%v MaxRetryBackoff=%v, want both 0",
+				i+1, c.opt.MinRetryBackoff, c.opt.MaxRetryBackoff)
+		}
 	}
 }

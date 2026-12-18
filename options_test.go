@@ -684,6 +684,30 @@ func TestRetryBackoffOptions(t *testing.T) {
 		t.Errorf("-1 must disable backoff, got min=%s max=%s",
 			disabled.MinRetryBackoff, disabled.MaxRetryBackoff)
 	}
+
+	// A negative duration (not just the -1 sentinel) must disable backoff
+	// too: left as-is it reaches internal.RetryBackoff, where the jitter
+	// draw panics on a negative bound.
+	neg := &Options{MinRetryBackoff: -time.Second, MaxRetryBackoff: -time.Second}
+	neg.init()
+	if neg.MinRetryBackoff != 0 || neg.MaxRetryBackoff != 0 {
+		t.Errorf("negative backoff must disable backoff, got min=%s max=%s",
+			neg.MinRetryBackoff, neg.MaxRetryBackoff)
+	}
+
+	negCluster := &ClusterOptions{MinRetryBackoff: -time.Second, MaxRetryBackoff: -time.Second}
+	negCluster.init()
+	if negCluster.MinRetryBackoff != 0 || negCluster.MaxRetryBackoff != 0 {
+		t.Errorf("negative cluster backoff must disable backoff, got min=%s max=%s",
+			negCluster.MinRetryBackoff, negCluster.MaxRetryBackoff)
+	}
+
+	negRing := &RingOptions{MinRetryBackoff: -time.Second, MaxRetryBackoff: -time.Second}
+	negRing.init()
+	if negRing.MinRetryBackoff != 0 || negRing.MaxRetryBackoff != 0 {
+		t.Errorf("negative ring backoff must disable backoff, got min=%s max=%s",
+			negRing.MinRetryBackoff, negRing.MaxRetryBackoff)
+	}
 }
 
 func TestClusterStateReloadIntervalOption(t *testing.T) {
