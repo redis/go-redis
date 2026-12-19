@@ -400,7 +400,11 @@ func (opt *ClusterOptions) init() {
 		opt.NewClient = NewClient
 	}
 
-	if opt.FailingTimeoutSeconds == 0 {
+	// <= 0, not == 0: Failing() expires the mark once its age reaches this
+	// value, so a negative one is already expired when the node is marked
+	// and the node is never avoided. There is no documented disable value,
+	// so a negative value selects the default like an unset one does.
+	if opt.FailingTimeoutSeconds <= 0 {
 		opt.FailingTimeoutSeconds = 15
 	}
 
