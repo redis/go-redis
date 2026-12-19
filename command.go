@@ -38,7 +38,6 @@ var keylessCommands = map[string]struct{}{
 	"client":       {},
 	"cluster":      {},
 	"config":       {},
-	"debug":        {},
 	"discard":      {},
 	"echo":         {},
 	"exec":         {},
@@ -398,11 +397,20 @@ func cmdFirstKeyPosWithInfo(cmd Cmder, info *CommandInfo) int {
 		}
 
 		return 0
+	case "debug":
+		// DEBUG OBJECT key is the only DEBUG form that takes a key; the
+		// typed DebugObject sets its position itself, this covers raw Do
+		// calls. Every other subcommand is keyless.
+		if strings.EqualFold(cmd.stringArg(1), "object") && len(cmd.Args()) > 2 {
+			return 2
+		}
+		return 0
 	case "memory":
 		// https://github.com/redis/redis/issues/7493
 		if strings.EqualFold(cmd.stringArg(1), "usage") {
 			return 2
 		}
+		return 0
 	case "json.debug":
 		// JSON.DEBUG MEMORY key [path]. JSONDebugMemory already sets this via
 		// SetFirstKeyPos; this fallback covers raw Do calls, which its doc
@@ -410,6 +418,7 @@ func cmdFirstKeyPosWithInfo(cmd Cmder, info *CommandInfo) int {
 		if strings.EqualFold(cmd.stringArg(1), "memory") {
 			return 2
 		}
+		return 0
 	case "pfdebug":
 		// PFDEBUG subcommand key [arg ...]: the key is not args[1], and there
 		// is no keyless form.
