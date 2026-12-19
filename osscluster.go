@@ -19,7 +19,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"weak"
 
 	"github.com/redis/go-redis/v9/auth"
 	"github.com/redis/go-redis/v9/internal"
@@ -295,8 +294,35 @@ type ClusterOptions struct {
 	// ClusterStateReloadInterval is the interval for reloading the cluster state.
 	// MOVED/ASK redirects still trigger an immediate reactive reload, so this
 	// only bounds how stale a topology can get without traffic errors.
-	// Default is 60 seconds.
+	// Default is 60 seconds, or 10 seconds with StandaloneFallback (unless
+	// ClusterSlots is set).
 	ClusterStateReloadInterval time.Duration
+
+	// StandaloneFallback lets the client work against a non-cluster endpoint.
+	// When no node returns a topology and a node replies that cluster support
+	// is disabled or the CLUSTER command is unknown, the client uses a
+	// single-node topology with that node owning all slots. Topology reloads
+	// keep running, so the client switches to the real topology when the
+	// endpoint becomes a cluster, and back when it stops being one.
+	// Seeds in Addrs are preferred, in order, over nodes from an old
+	// topology, so list the primary first.
+	// With ReadOnly, a rejected READONLY on such a node is ignored.
+	// Network errors never trigger the fallback. Ignored when ClusterSlots
+	// is set.
+	//
+	// A standalone server sends no MOVED, so a switch back to standalone is
+	// seen only on the next reload: periodic, or after errors from the old
+	// nodes. Until then commands still go to the old nodes. The default
+	// ClusterStateReloadInterval is 10 seconds with this option to keep that
+	// window short. Open Pub/Sub connections stay on their node until they
+	// reconnect.
+	//
+	// Write cluster-safe code even while the endpoint is standalone: a
+	// standalone server accepts keys from any slot, a cluster does not.
+	// MULTI/EXEC and WATCH keys must share a slot (checked by the client in
+	// both modes), and scripts must declare every key they touch in KEYS and
+	// keep them in one slot, or they fail with CROSSSLOT after the switch.
+	StandaloneFallback bool
 }
 
 func (opt *ClusterOptions) init() {
@@ -356,16 +382,17 @@ func (opt *ClusterOptions) init() {
 	if opt.MaxRetries == 0 {
 		opt.MaxRetries = -1
 	}
-	switch opt.MinRetryBackoff {
-	case -1:
+	// < 0, not == -1: a negative duration left as-is reaches
+	// internal.RetryBackoff, where the jitter draw panics on a negative
+	// bound. Any negative value disables backoff, like -1.
+	if opt.MinRetryBackoff < 0 {
 		opt.MinRetryBackoff = 0
-	case 0:
+	} else if opt.MinRetryBackoff == 0 {
 		opt.MinRetryBackoff = 10 * time.Millisecond
 	}
-	switch opt.MaxRetryBackoff {
-	case -1:
+	if opt.MaxRetryBackoff < 0 {
 		opt.MaxRetryBackoff = 0
-	case 0:
+	} else if opt.MaxRetryBackoff == 0 {
 		opt.MaxRetryBackoff = time.Second
 	}
 
@@ -383,6 +410,11 @@ func (opt *ClusterOptions) init() {
 
 	if opt.ClusterStateReloadInterval == 0 {
 		opt.ClusterStateReloadInterval = 60 * time.Second
+		if opt.StandaloneFallback && opt.ClusterSlots == nil {
+			// A standalone server sends no MOVED; reload sooner to see a
+			// cluster -> standalone switch. ClusterSlots disables the fallback.
+			opt.ClusterStateReloadInterval = 10 * time.Second
+		}
 	}
 }
 
@@ -518,6 +550,7 @@ func setupClusterQueryParams(u *url.URL, o *ClusterOptions) (*ClusterOptions, er
 	o.ConnMaxLifetimeReapInterval = q.duration("conn_max_lifetime_reap_interval")
 	o.ConnMaxIdleTime = q.duration("conn_max_idle_time")
 	o.FailingTimeoutSeconds = q.int("failing_timeout_seconds")
+	o.StandaloneFallback = q.bool("standalone_fallback")
 	if o.TLSConfig != nil && q.has("skip_verify") {
 		o.TLSConfig.InsecureSkipVerify = q.bool("skip_verify")
 	}
@@ -631,6 +664,7 @@ func (opt *ClusterOptions) clientOptions() *Options {
 		// READONLY command against that node -- setting readOnly to false in such
 		// situations in the options below will prevent that from happening.
 		readOnly:                  opt.ReadOnly && opt.ClusterSlots == nil,
+		ignoreReadOnlyUnsupported: opt.StandaloneFallback,
 		UnstableResp3:             opt.UnstableResp3,
 		cscMetadataSource:         opt.cscMetadataSource,
 		MaintNotificationsConfig:  maintNotificationsConfig,
@@ -1022,6 +1056,10 @@ type clusterState struct {
 
 	generation uint32
 	createdAt  time.Time
+
+	// standalone marks a StandaloneFallback topology: one non-cluster node
+	// owning all slots.
+	standalone bool
 }
 
 func (c *clusterState) declaredMasters() []*clusterNode {
@@ -1096,6 +1134,34 @@ func clusterMetadataSourceChanged(current, previous *clusterState) bool {
 		}
 	}
 	return false
+}
+
+// pickStandaloneAddr picks the StandaloneFallback node: the first seed, in
+// configured order, that replied it is not a cluster. Seeds name the
+// endpoint the user asked for; other candidates are nodes left over from an
+// old topology, used only when no seed qualifies.
+func pickStandaloneAddr(seeds, candidates []string) string {
+	for _, seed := range seeds {
+		if slices.Contains(candidates, seed) {
+			return seed
+		}
+	}
+	return candidates[0]
+}
+
+// newStandaloneClusterState builds the StandaloneFallback topology: addr
+// owns every slot and has no replicas.
+func newStandaloneClusterState(nodes *clusterNodes, addr string) (*clusterState, error) {
+	state, err := newClusterState(nodes, []ClusterSlot{{
+		Start: 0,
+		End:   16383,
+		Nodes: []ClusterNode{{Addr: addr}},
+	}}, addr)
+	if err != nil {
+		return nil, err
+	}
+	state.standalone = true
+	return state, nil
 }
 
 func newClusterState(
@@ -2053,6 +2119,10 @@ type ClusterClient struct {
 	closeOnce sync.Once
 	closeErr  error
 	onClose   *onCloseHooks
+
+	// selfRef is the target of weak pointers and GC cleanups for this client
+	// (see weakClusterClient). It lives exactly as long as the client.
+	selfRef *clusterClientRef
 }
 
 // NewClusterClient returns a Redis Cluster client as described in
@@ -2079,10 +2149,10 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 	if orig.WriteTimeout == -1 {
 		opt.WriteTimeout = -1
 	}
-	if orig.MinRetryBackoff == -1 {
+	if orig.MinRetryBackoff < 0 {
 		opt.MinRetryBackoff = -1
 	}
-	if orig.MaxRetryBackoff == -1 {
+	if orig.MaxRetryBackoff < 0 {
 		opt.MaxRetryBackoff = -1
 	}
 	if opt.ClientSideCacheConfig != nil {
@@ -2106,6 +2176,7 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 		autopipelinerMu: &sync.Mutex{},
 		onClose:         &onCloseHooks{},
 	}
+	c.selfRef = &clusterClientRef{c: c}
 
 	// Every node client shares the cluster-wide fieldset registry, replicas
 	// included: a promoted replica's connections carry no prepared flags, so
@@ -2117,14 +2188,14 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 
 	c.state = newClusterStateHolder(c.loadState, opt.ClusterStateReloadInterval)
 	// The cluster owns one metadata store; node clients do not start workers.
-	weakClient := weak.Make(c)
+	clusterOwner := makeWeakClusterClient(c)
 	metadataConfig := opt.CommandMetadata
 	if opt.DisableRoutingPolicies {
 		// Disabled policy routing must not use live metadata or overrides.
 		metadataConfig = nil
 	}
 	c.cmdMeta = newCommandMetadataStoreForLive(metadataConfig, func(ctx context.Context) (commandMetadataFetchResult, error) {
-		owner := weakClient.Value()
+		owner := clusterOwner.Value()
 		if owner == nil {
 			return commandMetadataFetchResult{}, pool.ErrClosed
 		}
@@ -2132,7 +2203,7 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 		runtime.KeepAlive(owner)
 		return metadata, err
 	})
-	runtime.AddCleanup(c, func(store *commandMetadataStore) { store.signalStop() }, c.cmdMeta)
+	runtime.AddCleanup(c.selfRef, func(store *commandMetadataStore) { store.signalStop() }, c.cmdMeta)
 	opt.cscMetadataSource = c.cmdMeta
 	// Node callbacks remain dormant until a dynamic resolver requests live metadata.
 	c.nodes.onServerHello = c.cmdMeta.onClusterServerHelloReply
@@ -2163,7 +2234,7 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 	// When a node client receives a SMIGRATED notification, it should trigger
 	// cluster state reload on the parent ClusterClient
 	if opt.MaintNotificationsConfig != nil {
-		clusterWeak := weak.Make(c)
+		clusterWeak := makeWeakClusterClient(c)
 		c.nodes.OnNewNode(func(nodeClient *Client) {
 			manager := nodeClient.GetMaintNotificationsManager()
 			if manager != nil {
@@ -2730,7 +2801,18 @@ func (c *ClusterClient) loadState(ctx context.Context) (*clusterState, error) {
 		}
 	}
 
+	if c.opt.StandaloneFallback {
+		// Known nodes come from the last topology and may not include the
+		// seeds. Try the seeds last so a downgraded endpoint is found.
+		for _, seed := range c.opt.Addrs {
+			addrs = appendIfNotExist(addrs, seed)
+		}
+	}
+
 	var firstErr error
+	// Nodes that replied they are not a cluster; used by StandaloneFallback
+	// when no node returns a real topology.
+	var notCluster []string
 
 	for _, addr := range addrs {
 		if err := ctx.Err(); err != nil {
@@ -2781,6 +2863,9 @@ func (c *ClusterClient) loadState(ctx context.Context) (*clusterState, error) {
 		if slotsErr == nil {
 			return newClusterState(c.nodes, slots, addr)
 		}
+		if c.opt.StandaloneFallback && isClusterUnsupportedError(slotsErr) {
+			notCluster = append(notCluster, addr)
+		}
 		if firstErr == nil {
 			if shardsErr != nil {
 				firstErr = shardsErr
@@ -2788,6 +2873,10 @@ func (c *ClusterClient) loadState(ctx context.Context) (*clusterState, error) {
 				firstErr = slotsErr
 			}
 		}
+	}
+
+	if len(notCluster) > 0 {
+		return newStandaloneClusterState(c.nodes, pickStandaloneAddr(c.opt.Addrs, notCluster))
 	}
 
 	/*
@@ -3366,7 +3455,7 @@ func (c *ClusterClient) pipelineRoutingError(cmd Cmder, decision *clusterRouting
 	}
 	// FT.CURSOR READ/DEL stay node-local in pipelines, as on master.
 	if decision.policy.Request == routing.ReqSpecial && decision.meta != nil &&
-		clusterSpecialRequestHandlers[decision.meta.name] != nil {
+		clusterSpecialRequestHandlerFor(decision.meta.name) != nil {
 		return nil
 	}
 	if decision.policy.Request != routing.ReqDefault {
@@ -4409,18 +4498,38 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...s
 	return err
 }
 
+// channelLessPubSubNode picks the node for a Pub/Sub connection with no
+// channel to route by (pattern-only subscriptions). In a cluster any node
+// receives classic Pub/Sub messages, so a random node works. A
+// StandaloneFallback topology has one server: known nodes can still include
+// nodes from an old topology until GC, so use the fallback node. With
+// ClusterSlots the fallback is off; skip the state lookup, which would call
+// the user's ClusterSlots.
+func (c *ClusterClient) channelLessPubSubNode(ctx context.Context) (*clusterNode, error) {
+	if c.opt.StandaloneFallback && c.opt.ClusterSlots == nil {
+		if state, err := c.state.Get(ctx); err == nil && state.standalone && len(state.Masters) > 0 {
+			return state.Masters[0], nil
+		}
+	}
+	return c.nodes.Random()
+}
+
 // maintenance notifications won't work here for now
 func (c *ClusterClient) pubSub() *PubSub {
-	var node *clusterNode
+	// A credentials rotation dials the replacement connection while the old
+	// one is still open, so the node is tracked per connection.
+	var (
+		nodesMu sync.Mutex
+		nodes   = make(map[*pool.Conn]*clusterNode)
+	)
 	pubsub := &PubSub{
 		opt: c.opt.clientOptions(),
 		rec: c.rec,
 		newConn: func(ctx context.Context, addr string, channels []string, onInit ...func(*pool.Conn)) (*pool.Conn, error) {
-			if node != nil {
-				panic("node != nil")
-			}
-
-			var err error
+			var (
+				node *clusterNode
+				err  error
+			)
 
 			if len(channels) > 0 {
 				slot := clusterKeySlot(channels[0])
@@ -4444,24 +4553,30 @@ func (c *ClusterClient) pubSub() *PubSub {
 					}
 				}
 			} else {
-				node, err = c.nodes.Random()
+				node, err = c.channelLessPubSubNode(ctx)
 				if err != nil {
 					return nil, err
 				}
 			}
 			cn, err := node.Client.newPubSubConn(ctx, node.Client.opt.Addr, channels, onInit...)
 			if err != nil {
-				node = nil
 				return nil, err
 			}
+			nodesMu.Lock()
+			nodes[cn] = node
+			nodesMu.Unlock()
 			return cn, nil
 		},
 		closeConn: func(cn *pool.Conn) error {
-			// Untrack connection from PubSubPool
-			node.Client.pubSubPool.UntrackConn(cn)
-			err := cn.Close()
-			node = nil
-			return err
+			nodesMu.Lock()
+			node := nodes[cn]
+			delete(nodes, cn)
+			nodesMu.Unlock()
+			if node != nil {
+				// Untrack connection from PubSubPool
+				node.Client.pubSubPool.UntrackConn(cn)
+			}
+			return cn.Close()
 		},
 	}
 	pubsub.init()

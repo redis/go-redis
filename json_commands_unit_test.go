@@ -77,3 +77,18 @@ func TestJSONDebugMemoryArgs(t *testing.T) {
 		})
 	}
 }
+
+func TestIntPointerSliceCmdClone(t *testing.T) {
+	cmd := NewIntPointerSliceCmd(context.Background(), "JSON.STRLEN", "key", "$[*]")
+	length := int64(3)
+	cmd.SetVal([]*int64{&length, nil})
+
+	clone := cmd.Clone().(*IntPointerSliceCmd).Val()
+	if !reflect.DeepEqual(clone, cmd.Val()) {
+		t.Fatalf("clone = %v, want %v", clone, cmd.Val())
+	}
+	*clone[0] = 9
+	if got := *cmd.Val()[0]; got != 3 {
+		t.Errorf("changing the clone changed the original length to %d", got)
+	}
+}

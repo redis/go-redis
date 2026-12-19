@@ -59,7 +59,10 @@ func TestSharedQueueRecordsPerClientOperationDuration(t *testing.T) {
 	if err := c.Ping(ctx).Err(); err != nil { // first use runs the connection handshake
 		t.Fatal(err)
 	}
-	collectOps := func() uint64 {
+	// Only PING durations count: MinIdleConns dials a replacement while the
+	// first PING holds its connection, and a PING that gets the new connection
+	// records its HELLO handshake as well.
+	collectPings := func() uint64 {
 		var rm metricdata.ResourceMetrics
 		if err := reader.Collect(ctx, &rm); err != nil {
 			t.Fatal(err)
@@ -69,22 +72,24 @@ func TestSharedQueueRecordsPerClientOperationDuration(t *testing.T) {
 			for _, m := range sm.Metrics {
 				if h, ok := m.Data.(metricdata.Histogram[float64]); ok && m.Name == MetricOperationDuration {
 					for _, dp := range h.DataPoints {
-						n += dp.Count
+						if name, _ := dp.Attributes.Value(AttrDBOperationName); name.AsString() == "ping" {
+							n += dp.Count
+						}
 					}
 				}
 			}
 		}
 		return n
 	}
-	collectOps() // turn the queue on
-	before := collectOps()
+	collectPings() // turn the queue on
+	before := collectPings()
 	for i := 0; i < 100; i++ {
 		if err := c.Ping(ctx).Err(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := collectOps() - before; got != 100 {
-		t.Fatalf("%d operation durations, want 100", got)
+	if got := collectPings() - before; got != 100 {
+		t.Fatalf("%d PING durations, want 100", got)
 	}
 }
 

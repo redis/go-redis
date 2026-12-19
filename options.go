@@ -145,13 +145,13 @@ type Options struct {
 	MaxRetries int
 
 	// MinRetryBackoff is the minimum backoff between each retry.
-	// -1 disables backoff.
+	// A negative value disables backoff.
 	//
 	// default: 10 milliseconds
 	MinRetryBackoff time.Duration
 
 	// MaxRetryBackoff is the maximum backoff between each retry.
-	// -1 disables backoff.
+	// A negative value disables backoff.
 	// default: 1 second;
 	MaxRetryBackoff time.Duration
 
@@ -519,6 +519,9 @@ type Options struct {
 
 	// readOnly enables read only queries on slave/follower nodes.
 	readOnly bool
+	// ignoreReadOnlyUnsupported skips a READONLY rejected by a non-cluster
+	// node. Set by ClusterOptions.StandaloneFallback.
+	ignoreReadOnlyUnsupported bool
 
 	// DisableIndentity - Disable set-lib on connect.
 	//
@@ -922,16 +925,17 @@ func (opt *Options) init() {
 	} else if opt.MaxRetries == 0 {
 		opt.MaxRetries = 3
 	}
-	switch opt.MinRetryBackoff {
-	case -1:
+	// < 0, not == -1: a negative duration left as-is reaches
+	// internal.RetryBackoff, where the jitter draw panics on a negative
+	// bound. Any negative value disables backoff, like -1.
+	if opt.MinRetryBackoff < 0 {
 		opt.MinRetryBackoff = 0
-	case 0:
+	} else if opt.MinRetryBackoff == 0 {
 		opt.MinRetryBackoff = 10 * time.Millisecond
 	}
-	switch opt.MaxRetryBackoff {
-	case -1:
+	if opt.MaxRetryBackoff < 0 {
 		opt.MaxRetryBackoff = 0
-	case 0:
+	} else if opt.MaxRetryBackoff == 0 {
 		opt.MaxRetryBackoff = time.Second
 	}
 

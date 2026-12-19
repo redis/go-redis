@@ -40,8 +40,8 @@ var ErrNoScript = proto.RedisError("NOSCRIPT No matching script. Please use EVAL
 
 // HasErrorPrefix checks if the err is a Redis error and the message contains a prefix.
 func HasErrorPrefix(err error, prefix string) bool {
-	var rErr Error
-	if !errors.As(err, &rErr) {
+	rErr, ok := errors.AsType[Error](err)
+	if !ok {
 		return false
 	}
 	msg := rErr.Error()
@@ -75,14 +75,15 @@ func isContextError(err error) bool {
 // - shouldRetryOnTimeout: true if Timeout() method returns true
 func isTimeoutError(err error) (isTimeout bool, hasTimeoutFlag bool) {
 	// Check for timeoutError interface (works with wrapped errors)
-	var te timeoutError
-	if errors.As(err, &te) {
+	if te, ok := errors.AsType[interface {
+		error
+		timeoutError
+	}](err); ok {
 		return true, te.Timeout()
 	}
 
 	// Check for net.Error specifically (common case for network timeouts)
-	var netErr net.Error
-	if errors.As(err, &netErr) {
+	if netErr, ok := errors.AsType[net.Error](err); ok {
 		return true, netErr.Timeout()
 	}
 
@@ -102,8 +103,7 @@ func shouldRetry(err error, retryTimeout bool) bool {
 	// Dial errors mean TCP connection was never established — safe to retry even
 	// when wrapped inside context.DeadlineExceeded (from DialTimeout context).
 	// Must be checked before the context error check below.
-	var opErr *net.OpError
-	if errors.As(err, &opErr) && opErr.Op == "dial" {
+	if opErr, ok := errors.AsType[*net.OpError](err); ok && opErr.Op == "dial" {
 		return true
 	}
 
@@ -184,13 +184,12 @@ func shouldRetry(err error, retryTimeout bool) bool {
 
 func isRedisError(err error) bool {
 	// Check if error implements the Error interface (works with wrapped errors)
-	var redisErr Error
-	if errors.As(err, &redisErr) {
+	if _, ok := errors.AsType[Error](err); ok {
 		return true
 	}
 	// Also check for proto.RedisError specifically
-	var protoRedisErr proto.RedisError
-	return errors.As(err, &protoRedisErr)
+	_, ok := errors.AsType[proto.RedisError](err)
+	return ok
 }
 
 func isBadConn(err error, allowTimeout bool, addr string) bool {
@@ -198,9 +197,10 @@ func isBadConn(err error, allowTimeout bool, addr string) bool {
 		return false
 	}
 	// Pub/Sub permits receive timeouts even when the socket deadline came from ctx.
-	var deadlineErr *pool.ContextDeadlineError
-	if allowTimeout && errors.As(err, &deadlineErr) {
-		return false
+	if allowTimeout {
+		if _, ok := errors.AsType[*pool.ContextDeadlineError](err); ok {
+			return false
+		}
 	}
 
 	// Check for context errors (works with wrapped errors)
@@ -231,8 +231,7 @@ func isBadConn(err error, allowTimeout bool, addr string) bool {
 
 	if allowTimeout {
 		// Check for network timeout errors (works with wrapped errors)
-		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
+		if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
 			return false
 		}
 	}
@@ -296,6 +295,48 @@ func isLoadingError(err error) bool {
 
 func isReadOnlyError(err error) bool {
 	return proto.IsReadOnlyError(err)
+}
+
+// isClusterUnsupportedError reports whether a server rejected a cluster
+// command (CLUSTER SLOTS, READONLY) because it does not run in cluster mode.
+// It matches the server's message, not err.Error(), so a hook that wraps the
+// error does not hide it. Unknown-command errors count only when they name
+// the cluster command: a connection setup failure (for example an unknown
+// CLIENT command) also reaches CLUSTER SLOTS wrapped, and must not make the
+// node a fallback candidate.
+func isClusterUnsupportedError(err error) bool {
+	redisErr, ok := errors.AsType[proto.RedisError](err)
+	if !ok {
+		return false
+	}
+	s := strings.ToLower(string(redisErr))
+	if strings.Contains(s, "cluster support disabled") {
+		return true
+	}
+	if name, ok := quotedName(s, "err unknown command"); ok {
+		return name == "cluster" || name == "readonly"
+	}
+	if name, ok := quotedName(s, "err unknown subcommand"); ok {
+		return name == "slots" || name == "shards"
+	}
+	return false
+}
+
+// quotedName returns the first '...' or `...` quoted word after prefix.
+func quotedName(s, prefix string) (string, bool) {
+	rest, ok := strings.CutPrefix(s, prefix)
+	if !ok {
+		return "", false
+	}
+	rest = strings.TrimLeft(rest, " ")
+	if rest == "" || (rest[0] != '\'' && rest[0] != '`') {
+		return "", false
+	}
+	end := strings.IndexByte(rest[1:], rest[0])
+	if end < 0 {
+		return "", false
+	}
+	return rest[1 : 1+end], true
 }
 
 func isMovedSameConnAddr(err error, addr string) bool {

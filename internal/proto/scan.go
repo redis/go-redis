@@ -26,9 +26,12 @@ func Scan(b []byte, v any) error {
 		*v = dest
 		return nil
 	case *int:
-		var err error
-		*v, err = util.Atoi(b)
-		return err
+		n, err := util.Atoi(b)
+		if err != nil {
+			return err
+		}
+		*v = n
+		return nil
 	case *int8:
 		n, err := util.ParseInt(b, 10, 8)
 		if err != nil {
@@ -100,16 +103,22 @@ func Scan(b []byte, v any) error {
 		*v = float32(n)
 		return err
 	case *float64:
-		var err error
-		*v, err = util.ParseFloat(b, 64)
-		return err
+		n, err := util.ParseFloat(b, 64)
+		if err != nil {
+			return err
+		}
+		*v = n
+		return nil
 	case *bool:
 		*v = len(b) == 1 && b[0] == '1'
 		return nil
 	case *time.Time:
-		var err error
-		*v, err = time.Parse(time.RFC3339Nano, util.BytesToString(b))
-		return err
+		tm, err := time.Parse(time.RFC3339Nano, util.BytesToString(b))
+		if err != nil {
+			return err
+		}
+		*v = tm
+		return nil
 	case *time.Duration:
 		n, err := util.ParseInt(b, 10, 64)
 		if err != nil {

@@ -2,8 +2,13 @@ package redis
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/redis/go-redis/v9/internal/proto"
 )
@@ -137,5 +142,180 @@ func TestJSONSliceCmdLegacyPathReply(t *testing.T) {
 	}
 	if next, err := rd.ReadString(); err != nil || next != "NEXT" {
 		t.Fatalf("next reply = %q, %v; reader is out of sync", next, err)
+	}
+}
+
+// A command keeps the error of its previous attempt when it is sent again: a
+// pipeline retry after a dropped connection, or a cluster MOVED/ASK redirect.
+// readReply must read the new reply from the wire and ignore that stale error.
+// Before the fix the JSON commands returned the stale error without reading,
+// leaving their reply in the stream for the next command to read as its own.
+func TestJSONCmdsReadReplyIgnoresStaleErr(t *testing.T) {
+	staleErrs := map[string]error{
+		"nil":   Nil,
+		"moved": proto.ParseErrorReply([]byte("-MOVED 1 127.0.0.1:7001")),
+		"eof":   io.EOF,
+	}
+	for name, stale := range staleErrs {
+		t.Run("JSONCmd/"+name, func(t *testing.T) {
+			cmd := newJSONCmd(context.Background(), "JSON.GET", "doc")
+			cmd.SetErr(stale)
+			rd := proto.NewReader(strings.NewReader("$7\r\n{\"a\":1}\r\n+NEXT\r\n"))
+			if err := cmd.readReply(rd); err != nil {
+				t.Fatalf("readReply() error = %v, want nil", err)
+			}
+			if got, want := cmd.val, `{"a":1}`; got != want {
+				t.Fatalf("val = %q, want %q", got, want)
+			}
+			if next, err := rd.ReadString(); err != nil || next != "NEXT" {
+				t.Fatalf("next reply = %q, %v; reader is out of sync", next, err)
+			}
+		})
+		t.Run("JSONSliceCmd/"+name, func(t *testing.T) {
+			cmd := NewJSONSliceCmd(context.Background(), "JSON.MGET", "k", "$")
+			cmd.SetErr(stale)
+			rd := proto.NewReader(strings.NewReader("*1\r\n$7\r\n{\"a\":1}\r\n+NEXT\r\n"))
+			if err := cmd.readReply(rd); err != nil {
+				t.Fatalf("readReply() error = %v, want nil", err)
+			}
+			if len(cmd.val) != 1 || cmd.val[0] != `{"a":1}` {
+				t.Fatalf("val = %v, want [{\"a\":1}]", cmd.val)
+			}
+			if next, err := rd.ReadString(); err != nil || next != "NEXT" {
+				t.Fatalf("next reply = %q, %v; reader is out of sync", next, err)
+			}
+		})
+	}
+}
+
+// A missing key still reports Nil once the stale-error shortcut is gone: the
+// null reply itself maps to Nil, in RESP2 and RESP3.
+func TestJSONCmdMissingKeyIsNil(t *testing.T) {
+	for _, reply := range []string{"$-1\r\n", "_\r\n"} {
+		cmd := newJSONCmd(context.Background(), "JSON.GET", "missing")
+		rd := proto.NewReader(strings.NewReader(reply + "+NEXT\r\n"))
+		if err := cmd.readReply(rd); err != Nil {
+			t.Fatalf("reply %q: readReply() error = %v, want Nil", reply, err)
+		}
+		if next, err := rd.ReadString(); err != nil || next != "NEXT" {
+			t.Fatalf("reply %q: next reply = %q, %v; reader is out of sync", reply, next, err)
+		}
+	}
+}
+
+// End to end: the first connection drops mid-pipeline, so the pipeline is
+// retried on a new connection with the JSON command still holding the error
+// from the first attempt (Nil from its reply, or the EOF stamped on every
+// command when the connection dropped before any reply). Every command must
+// get its own reply on the retry.
+func TestJSONPipelineRetryKeepsRepliesAligned(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		jsonGet string // reply to JSON.GET
+		dropOn  string // command on which the first connection is dropped
+	}{
+		{"missing key, drop after JSON.GET", "$-1\r\n", "get"},
+		{"existing key, drop before any reply", "$7\r\n{\"a\":1}\r\n", "json.get"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			var conns atomic.Int32
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					id := conns.Add(1)
+					go serveTestRESPConn(c, func(command string) string {
+						if id == 1 && command == tc.dropOn {
+							_ = c.Close()
+							return ""
+						}
+						switch command {
+						case "json.get":
+							return tc.jsonGet
+						case "get":
+							return "$5\r\nvalue\r\n"
+						case "ping":
+							return "+PONG\r\n"
+						}
+						return "-ERR unknown command\r\n"
+					})
+				}
+			}()
+
+			ctx := context.Background()
+			client := NewClient(&Options{
+				Addr:            ln.Addr().String(),
+				Protocol:        2,
+				DisableIdentity: true,
+				PoolSize:        1,
+				MaxRetries:      3,
+				MinRetryBackoff: time.Millisecond,
+				MaxRetryBackoff: 2 * time.Millisecond,
+			})
+			defer client.Close()
+
+			pipe := client.Pipeline()
+			jget := pipe.JSONGet(ctx, "doc")
+			get := pipe.Get(ctx, "k")
+			if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, Nil) {
+				t.Fatalf("Exec() error = %v (conns dialed: %d)", err, conns.Load())
+			}
+			if v, err := get.Result(); err != nil || v != "value" {
+				t.Fatalf("GET = %q, %v; want \"value\" (replies shifted)", v, err)
+			}
+			if tc.jsonGet == "$-1\r\n" {
+				if err := jget.Err(); err != Nil {
+					t.Fatalf("JSON.GET error = %v, want Nil", err)
+				}
+			} else if v, err := jget.Result(); err != nil || v != `{"a":1}` {
+				t.Fatalf("JSON.GET = %q, %v; want {\"a\":1}", v, err)
+			}
+			if v, err := client.Ping(ctx).Result(); err != nil || v != "PONG" {
+				t.Fatalf("PING = %q, %v; connection out of sync", v, err)
+			}
+		})
+	}
+}
+
+func TestJSONCmdSetValAfterExpanded(t *testing.T) {
+	cmd := newJSONCmd(context.Background())
+	for _, s := range []string{"first", "second"} {
+		cmd.SetVal(`"` + s + `"`)
+		if got, err := cmd.Expanded(); err != nil || got != s {
+			t.Fatalf("Expanded() = %v, %v, want %q", got, err, s)
+		}
+	}
+}
+
+func TestJSONCmdReadReplyReplacesPreviousResult(t *testing.T) {
+	cmd := newJSONCmd(context.Background())
+	rd := proto.NewReader(strings.NewReader("$1\r\n1\r\n*1\r\n:2\r\n$1\r\n3\r\n$-1\r\n"))
+	if err := cmd.readReply(rd); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.readReply(rd); err != nil {
+		t.Fatal(err)
+	}
+	if got := cmd.Val(); got != "[2]" {
+		t.Errorf("Val() after array reply = %q, want [2]", got)
+	}
+	if err := cmd.readReply(rd); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := cmd.Expanded(); err != nil || got != float64(3) {
+		t.Errorf("Expanded() after bulk string = %v, %v, want 3", got, err)
+	}
+	if err := cmd.readReply(rd); err != Nil {
+		t.Fatalf("readReply() = %v, want Nil", err)
+	}
+	if got := cmd.Val(); got != "" {
+		t.Errorf("Val() after null reply = %q, want empty string", got)
 	}
 }

@@ -1539,14 +1539,14 @@ func (c cmdable) FTCreate(ctx context.Context, index string, options *FTCreateOp
 			args = append(args, "SKIPINITIALSCAN")
 		}
 	}
-	if schema == nil {
+	if len(schema) == 0 {
 		cmd := NewStatusCmd(ctx, args...)
 		cmd.SetErr(fmt.Errorf("FT.CREATE: SCHEMA is required"))
 		return cmd
 	}
 	args = append(args, "SCHEMA")
 	for _, schema := range schema {
-		if schema.FieldName == "" || schema.FieldType == SearchFieldTypeInvalid {
+		if schema == nil || schema.FieldName == "" || schema.FieldType == SearchFieldTypeInvalid {
 			cmd := NewStatusCmd(ctx, args...)
 			cmd.SetErr(fmt.Errorf("FT.CREATE: SCHEMA FieldName and FieldType are required"))
 			return cmd
@@ -3046,23 +3046,18 @@ func (cmd *FTSearchCmd) Clone() Cmder {
 	val := FTSearchResult{
 		Total: cmd.val.Total,
 	}
-	if cmd.val.Docs != nil {
-		val.Docs = make([]Document, len(cmd.val.Docs))
-		for i, doc := range cmd.val.Docs {
-			val.Docs[i] = Document{
-				ID:      doc.ID,
-				Score:   doc.Score,
-				Payload: doc.Payload,
-				SortKey: doc.SortKey,
-				Error:   doc.Error,
-			}
-			if doc.Fields != nil {
-				val.Docs[i].Fields = make(map[string]string, len(doc.Fields))
-				for k, v := range doc.Fields {
-					val.Docs[i].Fields[k] = v
-				}
-			}
+	val.Docs = slices.Clone(cmd.val.Docs)
+	for i, doc := range val.Docs {
+		if doc.Score != nil {
+			val.Docs[i].Score = new(*doc.Score)
 		}
+		if doc.Payload != nil {
+			val.Docs[i].Payload = new(*doc.Payload)
+		}
+		if doc.SortKey != nil {
+			val.Docs[i].SortKey = new(*doc.SortKey)
+		}
+		val.Docs[i].Fields = maps.Clone(doc.Fields)
 	}
 	if cmd.val.Warnings != nil {
 		val.Warnings = make([]string, len(cmd.val.Warnings))
@@ -4092,7 +4087,7 @@ func (c cmdable) FTHybridWithArgs(ctx context.Context, index string, options *FT
 			// Zero means "unset" and falls back to the server default of 1.0.
 			// The server reads it as one of the counted KNN arguments.
 			if vectorExpr.ShardKRatio > 0 {
-				if vectorExpr.Method != "KNN" {
+				if !strings.EqualFold(vectorExpr.Method, "KNN") {
 					cmd := newFTHybridCmd(ctx, options, args...)
 					cmd.SetErr(fmt.Errorf("FT.HYBRID: SHARD_K_RATIO requires KNN method"))
 					return cmd
@@ -4131,7 +4126,8 @@ func (c cmdable) FTHybridWithArgs(ctx context.Context, index string, options *FT
 			// Build combine parameters
 			combineParams := []interface{}{}
 
-			switch options.Combine.Method {
+			// The server reads the method name case-insensitively.
+			switch FTHybridCombineMethod(strings.ToUpper(string(options.Combine.Method))) {
 			case FTHybridCombineRRF:
 				if options.Combine.Window > 0 {
 					combineParams = append(combineParams, "WINDOW", options.Combine.Window)

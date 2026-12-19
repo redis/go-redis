@@ -184,11 +184,11 @@ func (th *tracingHook) ProcessPipelineHook(
 		ctx, span := th.conf.tracer.Start(ctx, "redis.pipeline "+summary, opts...)
 		defer span.End()
 
-		if err := hook(ctx, cmds); err != nil {
-			recordError(span, err)
-			return err
+		err := hook(ctx, cmds)
+		if reportErr := pipelineTelemetryError(err, cmds); reportErr != nil {
+			recordError(span, reportErr)
 		}
-		return nil
+		return err
 	}
 }
 

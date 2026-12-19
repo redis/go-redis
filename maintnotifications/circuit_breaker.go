@@ -186,11 +186,13 @@ type CircuitBreakerEntry struct {
 
 // CircuitBreakerManager manages circuit breakers for multiple endpoints
 type CircuitBreakerManager struct {
-	breakers    sync.Map // map[string]*CircuitBreakerEntry
-	config      *Config
-	cleanupStop chan struct{}
-	cleanupMu   sync.Mutex
-	lastCleanup atomic.Int64 // Unix timestamp
+	breakers     sync.Map // map[string]*CircuitBreakerEntry
+	config       *Config
+	cleanupStop  chan struct{}
+	cleanupDone  chan struct{}
+	shutdownOnce sync.Once
+	cleanupMu    sync.Mutex
+	lastCleanup  atomic.Int64 // Unix timestamp
 }
 
 // newCircuitBreakerManager creates a new circuit breaker manager
@@ -198,6 +200,7 @@ func newCircuitBreakerManager(config *Config) *CircuitBreakerManager {
 	cbm := &CircuitBreakerManager{
 		config:      config,
 		cleanupStop: make(chan struct{}),
+		cleanupDone: make(chan struct{}),
 	}
 	cbm.lastCleanup.Store(time.Now().Unix())
 
@@ -242,6 +245,7 @@ func (cbm *CircuitBreakerManager) GetAllStats() []CircuitBreakerStats {
 
 // cleanupLoop runs background cleanup of unused circuit breakers
 func (cbm *CircuitBreakerManager) cleanupLoop() {
+	defer close(cbm.cleanupDone)
 	ticker := time.NewTicker(5 * time.Minute) // Cleanup every 5 minutes
 	defer ticker.Stop()
 
@@ -296,9 +300,13 @@ func (cbm *CircuitBreakerManager) cleanup() {
 	cbm.lastCleanup.Store(now.Unix())
 }
 
-// Shutdown stops the cleanup goroutine
+// Shutdown stops the cleanup goroutine and waits for it to exit.
+// It is safe to call multiple times.
 func (cbm *CircuitBreakerManager) Shutdown() {
-	close(cbm.cleanupStop)
+	cbm.shutdownOnce.Do(func() {
+		close(cbm.cleanupStop)
+	})
+	<-cbm.cleanupDone
 }
 
 // Reset resets all circuit breakers (useful for testing)

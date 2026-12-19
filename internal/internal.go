@@ -9,7 +9,7 @@ func RetryBackoff(retry int, minBackoff, maxBackoff time.Duration) time.Duration
 	if retry < 0 {
 		panic("not reached")
 	}
-	if minBackoff == 0 {
+	if minBackoff <= 0 {
 		return 0
 	}
 
