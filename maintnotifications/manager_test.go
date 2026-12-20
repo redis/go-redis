@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -334,4 +335,47 @@ func TestManagerRefactoring(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestManagerMovingOperationsConcurrentWithClose(t *testing.T) {
+	m := &Manager{}
+	track := func(id uint64) error {
+		return m.TrackMovingOperationWithConnID(t.Context(), "node:6379", time.Time{}, 1, id)
+	}
+	if err := track(0); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	wg.Go(func() {
+		<-start
+		for id := range uint64(100) {
+			if err := track(id); err != nil && err != ErrShutdown {
+				t.Error(err)
+			}
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for id := range uint64(100) {
+			m.UntrackOperationWithConnID(1, id)
+			if n := m.GetActiveOperationCount(); n < 0 {
+				t.Errorf("negative active count: %d", n)
+			}
+		}
+	})
+	close(start)
+	err := m.Close()
+	wg.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := track(100); err != ErrShutdown {
+		t.Errorf("track after Close: got %v, want ErrShutdown", err)
+	}
+	if n, ops := m.GetActiveOperationCount(), len(m.GetActiveMovingOperations()); n != 0 || ops != 0 || m.GetState() != StateIdle || m.IsHandoffInProgress() {
+		t.Errorf("expected idle manager after Close, got count=%d operations=%d state=%v handoff=%t", n, ops, m.GetState(), m.IsHandoffInProgress())
+	}
 }

@@ -66,8 +66,10 @@ type Manager struct {
 	options interfaces.OptionsInterface
 	pool    pool.Pooler
 
-	// MOVING operation tracking - using sync.Map for better concurrent performance
-	activeMovingOps sync.Map // map[MovingOperationKey]*MovingOperation
+	// movingMu protects the active set and publication of its size.
+	movingMu        sync.Mutex
+	movingClosed    bool
+	activeMovingOps map[MovingOperationKey]*MovingOperation
 
 	// SMIGRATED notification deduplication - tracks processed SeqIDs
 	// Multiple connections may receive the same SMIGRATED notification
@@ -244,6 +246,7 @@ func (hm *Manager) setupPushNotifications() error {
 }
 
 // TrackMovingOperationWithConnID starts a new MOVING operation with a specific connection ID.
+// It returns ErrShutdown after the manager has shut down successfully.
 func (hm *Manager) TrackMovingOperationWithConnID(ctx context.Context, newEndpoint string, deadline time.Time, seqID int64, connID uint64) error {
 	// Create composite key
 	key := MovingOperationKey{
@@ -251,29 +254,35 @@ func (hm *Manager) TrackMovingOperationWithConnID(ctx context.Context, newEndpoi
 		ConnID: connID,
 	}
 
-	// Create MOVING operation record
-	movingOp := &MovingOperation{
+	op := &MovingOperation{
 		SeqID:       seqID,
 		NewEndpoint: newEndpoint,
 		StartTime:   time.Now(),
 		Deadline:    deadline,
 	}
 
-	// Use LoadOrStore for atomic check-and-set operation
-	if _, loaded := hm.activeMovingOps.LoadOrStore(key, movingOp); loaded {
-		// Duplicate MOVING notification, ignore
-		if internal.LogLevel.DebugOrAbove() { // Debug level
+	hm.movingMu.Lock()
+	if hm.movingClosed {
+		hm.movingMu.Unlock()
+		return ErrShutdown
+	}
+	if hm.activeMovingOps == nil {
+		hm.activeMovingOps = make(map[MovingOperationKey]*MovingOperation)
+	}
+	_, duplicate := hm.activeMovingOps[key]
+	if !duplicate {
+		hm.activeMovingOps[key] = op
+		hm.activeOperationCount.Store(int64(len(hm.activeMovingOps)))
+	}
+	hm.movingMu.Unlock()
+
+	if internal.LogLevel.DebugOrAbove() {
+		if duplicate {
 			internal.Logger.Printf(context.Background(), "%s", logs.DuplicateMovingOperation(connID, newEndpoint, seqID))
+		} else {
+			internal.Logger.Printf(context.Background(), "%s", logs.TrackingMovingOperation(connID, newEndpoint, seqID))
 		}
-		return nil
 	}
-	if internal.LogLevel.DebugOrAbove() { // Debug level
-		internal.Logger.Printf(context.Background(), "%s", logs.TrackingMovingOperation(connID, newEndpoint, seqID))
-	}
-
-	// Increment active operation count atomically
-	hm.activeOperationCount.Add(1)
-
 	return nil
 }
 
@@ -285,15 +294,22 @@ func (hm *Manager) UntrackOperationWithConnID(seqID int64, connID uint64) {
 		ConnID: connID,
 	}
 
-	// Remove from active operations atomically
-	if _, loaded := hm.activeMovingOps.LoadAndDelete(key); loaded {
-		if internal.LogLevel.DebugOrAbove() { // Debug level
-			internal.Logger.Printf(context.Background(), "%s", logs.UntrackingMovingOperation(connID, seqID))
+	hm.movingMu.Lock()
+	before := len(hm.activeMovingOps)
+	delete(hm.activeMovingOps, key)
+	removed := len(hm.activeMovingOps) != before
+	if removed {
+		hm.activeOperationCount.Store(int64(len(hm.activeMovingOps)))
+		if len(hm.activeMovingOps) == 0 {
+			hm.activeMovingOps = nil
 		}
-		// Decrement active operation count only if operation existed
-		hm.activeOperationCount.Add(-1)
-	} else {
-		if internal.LogLevel.DebugOrAbove() { // Debug level
+	}
+	hm.movingMu.Unlock()
+
+	if internal.LogLevel.DebugOrAbove() {
+		if removed {
+			internal.Logger.Printf(context.Background(), "%s", logs.UntrackingMovingOperation(connID, seqID))
+		} else {
 			internal.Logger.Printf(context.Background(), "%s", logs.OperationNotTracked(connID, seqID))
 		}
 	}
@@ -303,23 +319,13 @@ func (hm *Manager) UntrackOperationWithConnID(seqID int64, connID uint64) {
 // WARNING: This method creates a new map and copies all operations on every call.
 // Use sparingly, especially in hot paths or high-frequency logging.
 func (hm *Manager) GetActiveMovingOperations() map[MovingOperationKey]*MovingOperation {
-	result := make(map[MovingOperationKey]*MovingOperation)
-
-	// Iterate over sync.Map to build result
-	hm.activeMovingOps.Range(func(key, value interface{}) bool {
-		k := key.(MovingOperationKey)
-		op := value.(*MovingOperation)
-
-		// Create a copy to avoid sharing references
-		result[k] = &MovingOperation{
-			SeqID:       op.SeqID,
-			NewEndpoint: op.NewEndpoint,
-			StartTime:   op.StartTime,
-			Deadline:    op.Deadline,
-		}
-		return true // Continue iteration
-	})
-
+	hm.movingMu.Lock()
+	defer hm.movingMu.Unlock()
+	result := make(map[MovingOperationKey]*MovingOperation, len(hm.activeMovingOps))
+	for key, op := range hm.activeMovingOps {
+		clone := *op
+		result[key] = &clone
+	}
 	return result
 }
 
@@ -467,14 +473,13 @@ func (hm *Manager) Close() error {
 		}
 	}
 
-	// Clear all active operations
-	hm.activeMovingOps.Range(func(key, value interface{}) bool {
-		hm.activeMovingOps.Delete(key)
-		return true
-	})
-
-	// Reset counter
+	// Seal tracking only after all hooks shut down. A failed Close
+	// reopens the manager and must preserve concurrent handoffs.
+	hm.movingMu.Lock()
+	hm.movingClosed = true
+	hm.activeMovingOps = nil
 	hm.activeOperationCount.Store(0)
+	hm.movingMu.Unlock()
 
 	return nil
 }
