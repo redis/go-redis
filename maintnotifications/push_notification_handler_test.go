@@ -334,6 +334,29 @@ func assertPubSubMarkedNotQueued(t *testing.T, cn *pool.Conn, manager *Manager, 
 	}
 }
 
+// TestHandleMoving_NullEndpointTimerStoppedOnManagerClose verifies that the
+// delayed handoff armed by a MOVING notification without a new endpoint does
+// not run after Manager.Close has returned, as the handoff worker's retry
+// timers are stopped by Shutdown.
+func TestHandleMoving_NullEndpointTimerStoppedOnManagerClose(t *testing.T) {
+	cn, manager, _ := setupNullMovingPubSub(t, 1)
+	manager.shutdownTimeout = time.Second
+
+	if err := manager.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// The timer would fire at timeS/2 = 500ms and mark the connection.
+	time.Sleep(800 * time.Millisecond)
+
+	if cn.ShouldHandoff() {
+		t.Fatal("connection was marked for handoff after Manager.Close returned")
+	}
+	if got := manager.GetActiveOperationCount(); got != 0 {
+		t.Fatalf("active operations after Close: got %d, want 0", got)
+	}
+}
+
 // TestRelaxingNotificationsRecordRelaxedTimeoutMetric tests that every
 // notification that relaxes the connection timeout records the metric.
 func TestRelaxingNotificationsRecordRelaxedTimeoutMetric(t *testing.T) {
