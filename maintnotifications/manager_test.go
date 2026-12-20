@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9/internal"
 	"github.com/redis/go-redis/v9/internal/interfaces"
 	"github.com/redis/go-redis/v9/internal/pool"
 )
@@ -404,5 +405,46 @@ func TestManagerMovingOperationsConcurrentWithClose(t *testing.T) {
 	}
 	if n, ops := m.GetActiveOperationCount(), len(m.GetActiveMovingOperations()); n != 0 || ops != 0 || m.GetState() != StateIdle || m.IsHandoffInProgress() {
 		t.Errorf("expected idle manager after Close, got count=%d operations=%d state=%v handoff=%t", n, ops, m.GetState(), m.IsHandoffInProgress())
+	}
+}
+
+type closeOnLog struct{ manager *Manager }
+
+func (l closeOnLog) Printf(context.Context, string, ...interface{}) {
+	_ = l.manager.Close()
+}
+
+func TestManagerCloseDuringMovingUpdate(t *testing.T) {
+	// Close from the debug log to force shutdown between the map update
+	// and the old counter update, without depending on goroutine timing.
+	for _, action := range []string{"track", "untrack"} {
+		t.Run(action, func(t *testing.T) {
+			m := &Manager{}
+			track := func(id uint64) {
+				if err := m.TrackMovingOperationWithConnID(t.Context(), "node:6379", time.Time{}, 1, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Keep one other operation so a stale size would also be nonzero.
+			track(1)
+			if action == "untrack" {
+				track(2)
+			}
+			defer internal.Logger.Store(internal.Logger.Load())
+			defer internal.LogLevel.Store(internal.LogLevel.Load())
+			internal.Logger.Store(closeOnLog{m})
+			internal.LogLevel.Store(internal.LogLevelDebug)
+			if action == "track" {
+				track(2)
+			} else {
+				m.UntrackOperationWithConnID(1, 2)
+			}
+			if !m.closed.Load() {
+				t.Fatal("expected Close during logging")
+			}
+			if n, ops := m.GetActiveOperationCount(), len(m.GetActiveMovingOperations()); n != 0 || ops != 0 || m.GetState() != StateIdle || m.IsHandoffInProgress() {
+				t.Errorf("after Close: count=%d operations=%d state=%v handoff=%t", n, ops, m.GetState(), m.IsHandoffInProgress())
+			}
+		})
 	}
 }
