@@ -13,12 +13,18 @@ import (
 // assert a maintnotifications hook is attached to (and detached from) a pool.
 type countingPool struct {
 	pool.Pooler
-	added   int
-	removed int
+	added    int
+	removed  int
+	onRemove func()
 }
 
-func (p *countingPool) AddPoolHook(pool.PoolHook)    { p.added++ }
-func (p *countingPool) RemovePoolHook(pool.PoolHook) { p.removed++ }
+func (p *countingPool) AddPoolHook(pool.PoolHook) { p.added++ }
+func (p *countingPool) RemovePoolHook(pool.PoolHook) {
+	p.removed++
+	if p.onRemove != nil {
+		p.onRemove()
+	}
+}
 
 // TestInitPoolHookForPool verifies that a dedicated pool (e.g. a client's
 // pipeline connection pool) receives an independent maintnotifications pool hook,
@@ -106,6 +112,13 @@ func TestCloseRetriesAdditionalHookAfterShutdownError(t *testing.T) {
 	// time out against the shortened budget.
 	hook.workerManager.workerWg.Add(1)
 
+	// Register during Close, after primary shutdown but before the
+	// additional hook times out. A failed Close must not lose this handoff.
+	primary.onRemove = func() {
+		if err := manager.TrackMovingOperationWithConnID(t.Context(), "node:6379", time.Time{}, 1, 1); err != nil {
+			t.Errorf("track during Close: %v", err)
+		}
+	}
 	if err := manager.Close(); err == nil {
 		t.Fatal("Close must fail while a hook's workers cannot drain")
 	}
@@ -119,10 +132,19 @@ func TestCloseRetriesAdditionalHookAfterShutdownError(t *testing.T) {
 		t.Fatal("manager must reopen after a failed Close so the caller can retry")
 	}
 
+	primary.onRemove = nil
+	key := MovingOperationKey{SeqID: 1, ConnID: 1}
+	if manager.GetActiveOperationCount() != 1 || manager.GetActiveMovingOperations()[key] == nil {
+		t.Error("failed Close lost the active handoff")
+	}
+
 	// Worker drains; the retried Close finishes the job.
 	hook.workerManager.workerWg.Done()
 	if err := manager.Close(); err != nil {
 		t.Fatalf("retried Close: %v", err)
+	}
+	if manager.GetActiveOperationCount() != 0 || len(manager.GetActiveMovingOperations()) != 0 {
+		t.Error("retried Close left an active handoff")
 	}
 	if len(manager.additionalPoolHooks) != 0 {
 		t.Fatalf("retried Close must consume the restored hook, tracked=%d", len(manager.additionalPoolHooks))

@@ -274,7 +274,7 @@ func TestManagerRefactoring(t *testing.T) {
 		}
 
 		// Try to add duplicate operation
-		err = manager.TrackMovingOperationWithConnID(ctx, "endpoint:6379", deadline, 12345, 1)
+		err = manager.TrackMovingOperationWithConnID(ctx, "other:6379", deadline, 12345, 1)
 		if err != nil {
 			t.Fatalf("Duplicate operation should not return error: %v", err)
 		}
@@ -282,6 +282,29 @@ func TestManagerRefactoring(t *testing.T) {
 		// Should still have only 1 operation
 		if manager.GetActiveOperationCount() != 1 {
 			t.Errorf("Expected 1 active operation after duplicate, got %d", manager.GetActiveOperationCount())
+		}
+		key := MovingOperationKey{SeqID: 12345, ConnID: 1}
+		op := manager.GetActiveMovingOperations()[key]
+		if op == nil || op.NewEndpoint != "endpoint:6379" {
+			t.Fatalf("duplicate replaced original operation: %+v", op)
+		}
+		op.NewEndpoint = "edited"
+
+		// The same sequence ID on a different connection is not a duplicate.
+		if err := manager.TrackMovingOperationWithConnID(ctx, "other:6379", deadline, 12345, 2); err != nil {
+			t.Fatal(err)
+		}
+		if n := manager.GetActiveOperationCount(); n != 2 {
+			t.Fatalf("expected two active operations, got %d", n)
+		}
+		manager.UntrackOperationWithConnID(12345, 2)
+		manager.UntrackOperationWithConnID(12345, 2)
+		ops := manager.GetActiveMovingOperations()
+		if len(ops) != 1 || ops[key] == nil || ops[key].NewEndpoint != "endpoint:6379" {
+			t.Errorf("expected original operation after partial completion, got %+v", ops[key])
+		}
+		if n := manager.GetActiveOperationCount(); n != 1 || manager.GetState() != StateMoving || !manager.IsHandoffInProgress() {
+			t.Errorf("expected one handoff still in progress, got count=%d state=%v", n, manager.GetState())
 		}
 	})
 
@@ -342,7 +365,7 @@ func TestManagerMovingOperationsConcurrentWithClose(t *testing.T) {
 	track := func(id uint64) error {
 		return m.TrackMovingOperationWithConnID(t.Context(), "node:6379", time.Time{}, 1, id)
 	}
-	if err := track(0); err != nil {
+	if err := track(101); err != nil {
 		t.Fatal(err)
 	}
 
@@ -364,6 +387,10 @@ func TestManagerMovingOperationsConcurrentWithClose(t *testing.T) {
 				t.Errorf("negative active count: %d", n)
 			}
 		}
+	})
+	wg.Go(func() {
+		<-start
+		m.GetActiveMovingOperations()
 	})
 	close(start)
 	err := m.Close()
