@@ -400,7 +400,40 @@ func TestManagerMovingOperationsConcurrentWithClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := track(100); err != ErrShutdown {
+	assertTrackingClosed(t, m)
+}
+
+func TestManagerCloseWhileIdle(t *testing.T) {
+	closeIdle := func(t *testing.T, m *Manager) {
+		t.Helper()
+		if m.GetActiveOperationCount() != 0 || len(m.GetActiveMovingOperations()) != 0 {
+			t.Fatal("expected no active handoffs before Close")
+		}
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		assertTrackingClosed(t, m)
+	}
+
+	t.Run("never tracked", func(t *testing.T) {
+		closeIdle(t, &Manager{})
+	})
+	t.Run("last handoff completed", func(t *testing.T) {
+		m := &Manager{}
+		if err := m.TrackMovingOperationWithConnID(t.Context(), "node:6379", time.Time{}, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		if m.GetActiveOperationCount() != 1 {
+			t.Fatal("expected one active handoff")
+		}
+		m.UntrackOperationWithConnID(1, 1)
+		closeIdle(t, m)
+	})
+}
+
+func assertTrackingClosed(t *testing.T, m *Manager) {
+	t.Helper()
+	if err := m.TrackMovingOperationWithConnID(t.Context(), "node:6379", time.Time{}, 1, 100); err != ErrShutdown {
 		t.Errorf("track after Close: got %v, want ErrShutdown", err)
 	}
 	if n, ops := m.GetActiveOperationCount(), len(m.GetActiveMovingOperations()); n != 0 || ops != 0 || m.GetState() != StateIdle || m.IsHandoffInProgress() {
