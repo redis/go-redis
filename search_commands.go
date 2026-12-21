@@ -1208,6 +1208,36 @@ func parseFTAggregateRowMapRESP3(itemMap map[interface{}]interface{}) (Aggregate
 	return row, nil
 }
 
+// cloneSearchValue copies the nested reply containers used by COLLECT
+// entries and EXPLAINSCORE trees. Scalar values can be shared.
+func cloneSearchValue(v interface{}) interface{} {
+	switch v := v.(type) {
+	case []interface{}:
+		out := slices.Clone(v)
+		for i, item := range v {
+			out[i] = cloneSearchValue(item)
+		}
+		return out
+	case map[interface{}]interface{}:
+		return cloneSearchFields(v)
+	case map[string]interface{}:
+		return cloneSearchFields(v)
+	default:
+		return v
+	}
+}
+
+func cloneSearchFields[K comparable](fields map[K]interface{}) map[K]interface{} {
+	if fields == nil {
+		return nil
+	}
+	out := make(map[K]interface{}, len(fields))
+	for k, v := range fields {
+		out[k] = cloneSearchValue(v)
+	}
+	return out
+}
+
 func (cmd *AggregateCmd) Clone() Cmder {
 	var val *FTAggregateResult
 	if cmd.val != nil {
@@ -1217,13 +1247,7 @@ func (cmd *AggregateCmd) Clone() Cmder {
 		if cmd.val.Rows != nil {
 			val.Rows = make([]AggregateRow, len(cmd.val.Rows))
 			for i, row := range cmd.val.Rows {
-				val.Rows[i] = AggregateRow{}
-				if row.Fields != nil {
-					val.Rows[i].Fields = make(map[string]interface{}, len(row.Fields))
-					for k, v := range row.Fields {
-						val.Rows[i].Fields[k] = v
-					}
-				}
+				val.Rows[i].Fields = cloneSearchFields(row.Fields)
 			}
 		}
 		if cmd.val.Warnings != nil {
@@ -3367,10 +3391,7 @@ func (cmd *FTHybridCmd) Clone() Cmder {
 	if cmd.val.Results != nil {
 		val.Results = make([]map[string]interface{}, len(cmd.val.Results))
 		for i, result := range cmd.val.Results {
-			val.Results[i] = make(map[string]interface{}, len(result))
-			for k, v := range result {
-				val.Results[i][k] = v
-			}
+			val.Results[i] = cloneSearchFields(result)
 		}
 	}
 	if cmd.val.Warnings != nil {
