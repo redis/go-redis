@@ -176,6 +176,28 @@ func TestClusterOptionsNegativePoolSizeUsesDefault(t *testing.T) {
 	}
 }
 
+// Failing() compares the age of the failing mark against
+// FailingTimeoutSeconds, so a negative value is already expired the moment a
+// node is marked: the mark is cleared on the first check and the node is
+// never avoided. There is no documented "disable" value for this option, so
+// init gives a negative value the default like it does for 0.
+func TestNegativeFailingTimeoutSecondsUsesDefault(t *testing.T) {
+	opt := &Options{FailingTimeoutSeconds: -1}
+	opt.init()
+	if opt.FailingTimeoutSeconds != 15 {
+		t.Fatalf("Options FailingTimeoutSeconds = %d, want 15", opt.FailingTimeoutSeconds)
+	}
+
+	copt := &ClusterOptions{Addrs: []string{"localhost:7000"}, FailingTimeoutSeconds: -1}
+	copt.init()
+	if copt.FailingTimeoutSeconds != 15 {
+		t.Fatalf("ClusterOptions FailingTimeoutSeconds = %d, want 15", copt.FailingTimeoutSeconds)
+	}
+	if node := copt.clientOptions(); node.FailingTimeoutSeconds != 15 {
+		t.Fatalf("node FailingTimeoutSeconds = %d, want 15", node.FailingTimeoutSeconds)
+	}
+}
+
 func TestParseURL(t *testing.T) {
 	cases := []struct {
 		url string
