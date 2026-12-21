@@ -25,3 +25,34 @@ func TestRoundRobinPickerHighCounter(t *testing.T) {
 		prev = got
 	}
 }
+
+// A negative static index used to pass through Next untouched (only the
+// >= total side was clamped), and pickNode then indexed Masters[-1].
+func TestStaticShardPickerNegativeIndex(t *testing.T) {
+	for _, index := range []int{-1, -100} {
+		if got := NewStaticShardPicker(index).Next(3); got != 0 {
+			t.Fatalf("NewStaticShardPicker(%d).Next(3) = %d, want 0", index, got)
+		}
+	}
+	if got := NewStaticShardPicker(2).Next(3); got != 2 {
+		t.Fatalf("NewStaticShardPicker(2).Next(3) = %d, want 2", got)
+	}
+}
+
+// Next promises an index in [0,total); a non-positive total has no such
+// index, so every picker falls back to 0 instead of panicking in rand.Intn
+// or wrapping through uint32.
+func TestShardPickersNonPositiveTotal(t *testing.T) {
+	pickers := []ShardPicker{
+		NewStaticShardPicker(1),
+		&RoundRobinPicker{},
+		RandomPicker{},
+	}
+	for _, total := range []int{0, -1} {
+		for _, p := range pickers {
+			if got := p.Next(total); got != 0 {
+				t.Fatalf("%T.Next(%d) = %d, want 0", p, total, got)
+			}
+		}
+	}
+}
