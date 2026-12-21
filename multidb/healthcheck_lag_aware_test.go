@@ -7,9 +7,11 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/redis/go-redis/v9/maintnotifications"
 )
 
 // delayedHTTPClient answers every REST request after a fixed delay. The bdbs
@@ -50,6 +52,9 @@ func TestLagAwareClusterChecksMastersConcurrently(t *testing.T) {
 	newCluster := func() *redis.ClusterClient {
 		return redis.NewClusterClient(&redis.ClusterOptions{
 			Addrs: []string{"m1.example.com:6379"},
+			// Endpoint type detection resolves each node's host with a 2s
+			// timeout while the topology loads; keep DNS out of the test.
+			MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
 			ClusterSlots: func(context.Context) ([]redis.ClusterSlot, error) {
 				slots := make([]redis.ClusterSlot, masters)
 				per := 16384 / masters
@@ -68,21 +73,24 @@ func TestLagAwareClusterChecksMastersConcurrently(t *testing.T) {
 	noDNS := func(context.Context, string) ([]string, error) { return nil, fmt.Errorf("no DNS in test") }
 
 	t.Run("healthy masters finish in about one master's latency", func(t *testing.T) {
-		hc := NewLagAwareHealthCheck(WithLagAwareHTTPClient(&delayedHTTPClient{delay: delay}))
-		hc.lookupHost = noDNS
-		cc := newCluster()
-		defer cc.Close()
-		start := time.Now()
-		ok, err := hc.CheckClusterHealth(context.Background(), cc)
-		elapsed := time.Since(start)
-		if !ok || err != nil {
-			t.Fatalf("CheckClusterHealth = (%v, %v), want healthy", ok, err)
-		}
-		// One master costs 2*delay; serial checks would cost masters*2*delay.
-		// The limit sits one delay below serial, leaving headroom for slow CI.
-		if limit := time.Duration(masters*2-1) * delay; elapsed >= limit {
-			t.Fatalf("CheckClusterHealth took %v for %d masters, want < %v (masters checked serially)", elapsed, masters, limit)
-		}
+		// The bubble's fake clock counts only the REST delays, so a slow
+		// runner cannot stretch the measured time.
+		synctest.Test(t, func(t *testing.T) {
+			hc := NewLagAwareHealthCheck(WithLagAwareHTTPClient(&delayedHTTPClient{delay: delay}))
+			hc.lookupHost = noDNS
+			cc := newCluster()
+			defer cc.Close()
+			start := time.Now()
+			ok, err := hc.CheckClusterHealth(context.Background(), cc)
+			elapsed := time.Since(start)
+			if !ok || err != nil {
+				t.Fatalf("CheckClusterHealth = (%v, %v), want healthy", ok, err)
+			}
+			// One master costs 2*delay; serial checks would cost masters*2*delay.
+			if limit := time.Duration(masters*2-1) * delay; elapsed >= limit {
+				t.Fatalf("CheckClusterHealth took %v for %d masters, want < %v (masters checked serially)", elapsed, masters, limit)
+			}
+		})
 	})
 
 	t.Run("one failing master still fails the member", func(t *testing.T) {
