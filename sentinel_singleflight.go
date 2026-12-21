@@ -26,7 +26,7 @@ type singleflightGroup struct {
 
 type singleflightCall struct {
 	done   chan struct{}
-	cancel context.CancelFunc
+	cancel context.CancelCauseFunc
 
 	// refs counts callers still waiting for the result. Guarded by
 	// singleflightGroup.mu.
@@ -51,7 +51,7 @@ func (g *singleflightGroup) wait(ctx context.Context, key string, c *singlefligh
 		if g.m[key] == c {
 			delete(g.m, key)
 		}
-		c.cancel()
+		c.cancel(ctx.Err())
 	}
 	g.mu.Unlock()
 	return nil, ctx.Err()
@@ -81,7 +81,7 @@ func (g *singleflightGroup) Do(
 		return g.wait(ctx, key, c)
 	}
 
-	shared, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	shared, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	c := &singleflightCall{done: make(chan struct{}), cancel: cancel, refs: 1}
 	g.m[key] = c
 	g.mu.Unlock()
@@ -96,7 +96,7 @@ func (g *singleflightGroup) Do(
 				delete(g.m, key)
 			}
 			g.mu.Unlock()
-			cancel()
+			cancel(nil)
 			close(c.done)
 		}()
 		c.val, c.err = fn(shared)
