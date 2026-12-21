@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -444,6 +445,28 @@ func TestFTHybridWithArgs_ShardKRatio(t *testing.T) {
 			t.Fatalf("KNN argument count: got %v, want 6 (args=%v)", got, gotCmd.args)
 		}
 	})
+
+	for _, ratio := range []float64{-1, 0.05, 1.1, math.NaN(), math.Inf(-1), math.Inf(1)} {
+		t.Run(fmt.Sprintf("reject %v", ratio), func(t *testing.T) {
+			m := &mockCmdable{}
+			cmd := m.asCmdable().FTHybridWithArgs(context.Background(), "idx", &FTHybridOptions{
+				SearchExpressions: []FTHybridSearchExpression{{Query: "*"}},
+				VectorExpressions: []FTHybridVectorExpression{{
+					VectorField:  "embedding",
+					VectorData:   &VectorFP32{Val: []byte{1, 2, 3, 4}},
+					Method:       "KNN",
+					MethodParams: []interface{}{"K", 10},
+					ShardKRatio:  ratio,
+				}},
+			})
+			if err := cmd.Err(); err == nil || !strings.Contains(err.Error(), "SHARD_K_RATIO must be between") {
+				t.Errorf("got error %v, want SHARD_K_RATIO range error", err)
+			}
+			if m.lastCmd != nil {
+				t.Error("invalid option was dispatched")
+			}
+		})
+	}
 
 	t.Run("omitted when zero", func(t *testing.T) {
 		m := &mockCmdable{}
