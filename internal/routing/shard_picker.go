@@ -21,7 +21,7 @@ func NewStaticShardPicker(index int) *StaticShardPicker {
 }
 
 func (p *StaticShardPicker) Next(total int) int {
-	if total == 0 || p.index >= total {
+	if total <= 0 || p.index < 0 || p.index >= total {
 		return 0
 	}
 	return p.index
@@ -36,7 +36,7 @@ type RoundRobinPicker struct {
 }
 
 func (p *RoundRobinPicker) Next(total int) int {
-	if total == 0 {
+	if total <= 0 {
 		return 0
 	}
 	i := p.cnt.Add(1)
@@ -51,7 +51,7 @@ func (p *RoundRobinPicker) Next(total int) int {
 type RandomPicker struct{}
 
 func (RandomPicker) Next(total int) int {
-	if total == 0 {
+	if total <= 0 {
 		return 0
 	}
 	return rand.Intn(total)
