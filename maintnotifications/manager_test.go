@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9/internal"
 	"github.com/redis/go-redis/v9/internal/interfaces"
 	"github.com/redis/go-redis/v9/internal/pool"
 )
@@ -273,7 +275,7 @@ func TestManagerRefactoring(t *testing.T) {
 		}
 
 		// Try to add duplicate operation
-		err = manager.TrackMovingOperationWithConnID(ctx, "endpoint:6379", deadline, 12345, 1)
+		err = manager.TrackMovingOperationWithConnID(ctx, "other:6379", deadline, 12345, 1)
 		if err != nil {
 			t.Fatalf("Duplicate operation should not return error: %v", err)
 		}
@@ -281,6 +283,29 @@ func TestManagerRefactoring(t *testing.T) {
 		// Should still have only 1 operation
 		if manager.GetActiveOperationCount() != 1 {
 			t.Errorf("Expected 1 active operation after duplicate, got %d", manager.GetActiveOperationCount())
+		}
+		key := MovingOperationKey{SeqID: 12345, ConnID: 1}
+		op := manager.GetActiveMovingOperations()[key]
+		if op == nil || op.NewEndpoint != "endpoint:6379" {
+			t.Fatalf("duplicate replaced original operation: %+v", op)
+		}
+		op.NewEndpoint = "edited"
+
+		// The same sequence ID on a different connection is not a duplicate.
+		if err := manager.TrackMovingOperationWithConnID(ctx, "other:6379", deadline, 12345, 2); err != nil {
+			t.Fatal(err)
+		}
+		if n := manager.GetActiveOperationCount(); n != 2 {
+			t.Fatalf("expected two active operations, got %d", n)
+		}
+		manager.UntrackOperationWithConnID(12345, 2)
+		manager.UntrackOperationWithConnID(12345, 2)
+		ops := manager.GetActiveMovingOperations()
+		if len(ops) != 1 || ops[key] == nil || ops[key].NewEndpoint != "endpoint:6379" {
+			t.Errorf("expected original operation after partial completion, got %+v", ops[key])
+		}
+		if n := manager.GetActiveOperationCount(); n != 1 || manager.GetState() != StateMoving || !manager.IsHandoffInProgress() {
+			t.Errorf("expected one handoff still in progress, got count=%d state=%v", n, manager.GetState())
 		}
 	})
 
@@ -334,4 +359,125 @@ func TestManagerRefactoring(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestManagerMovingOperationsConcurrentWithClose(t *testing.T) {
+	m := &Manager{}
+	track := func(id uint64) error {
+		return m.TrackMovingOperationWithConnID(t.Context(), "node:6379", time.Time{}, 1, id)
+	}
+	if err := track(101); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	wg.Go(func() {
+		<-start
+		for id := range uint64(100) {
+			if err := track(id); err != nil && err != ErrShutdown {
+				t.Error(err)
+			}
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for id := range uint64(100) {
+			m.UntrackOperationWithConnID(1, id)
+			if n := m.GetActiveOperationCount(); n < 0 {
+				t.Errorf("negative active count: %d", n)
+			}
+		}
+	})
+	wg.Go(func() {
+		<-start
+		m.GetActiveMovingOperations()
+	})
+	close(start)
+	err := m.Close()
+	wg.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertTrackingClosed(t, m)
+}
+
+func TestManagerCloseWhileIdle(t *testing.T) {
+	closeIdle := func(t *testing.T, m *Manager) {
+		t.Helper()
+		if m.GetActiveOperationCount() != 0 || len(m.GetActiveMovingOperations()) != 0 {
+			t.Fatal("expected no active handoffs before Close")
+		}
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		assertTrackingClosed(t, m)
+	}
+
+	t.Run("never tracked", func(t *testing.T) {
+		closeIdle(t, &Manager{})
+	})
+	t.Run("last handoff completed", func(t *testing.T) {
+		m := &Manager{}
+		if err := m.TrackMovingOperationWithConnID(t.Context(), "node:6379", time.Time{}, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		if m.GetActiveOperationCount() != 1 {
+			t.Fatal("expected one active handoff")
+		}
+		m.UntrackOperationWithConnID(1, 1)
+		closeIdle(t, m)
+	})
+}
+
+func assertTrackingClosed(t *testing.T, m *Manager) {
+	t.Helper()
+	if err := m.TrackMovingOperationWithConnID(t.Context(), "node:6379", time.Time{}, 1, 100); err != ErrShutdown {
+		t.Errorf("track after Close: got %v, want ErrShutdown", err)
+	}
+	if n, ops := m.GetActiveOperationCount(), len(m.GetActiveMovingOperations()); n != 0 || ops != 0 || m.GetState() != StateIdle || m.IsHandoffInProgress() {
+		t.Errorf("expected idle manager after Close, got count=%d operations=%d state=%v handoff=%t", n, ops, m.GetState(), m.IsHandoffInProgress())
+	}
+}
+
+type closeOnLog struct{ manager *Manager }
+
+func (l closeOnLog) Printf(context.Context, string, ...interface{}) {
+	_ = l.manager.Close()
+}
+
+func TestManagerCloseDuringMovingUpdate(t *testing.T) {
+	// Close from the debug log to force shutdown between the map update
+	// and the old counter update, without depending on goroutine timing.
+	for _, action := range []string{"track", "untrack"} {
+		t.Run(action, func(t *testing.T) {
+			m := &Manager{}
+			track := func(id uint64) {
+				if err := m.TrackMovingOperationWithConnID(t.Context(), "node:6379", time.Time{}, 1, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Keep one other operation so a stale size would also be nonzero.
+			track(1)
+			if action == "untrack" {
+				track(2)
+			}
+			defer internal.Logger.Store(internal.Logger.Load())
+			defer internal.LogLevel.Store(internal.LogLevel.Load())
+			internal.Logger.Store(closeOnLog{m})
+			internal.LogLevel.Store(internal.LogLevelDebug)
+			if action == "track" {
+				track(2)
+			} else {
+				m.UntrackOperationWithConnID(1, 2)
+			}
+			if !m.closed.Load() {
+				t.Fatal("expected Close during logging")
+			}
+			if n, ops := m.GetActiveOperationCount(), len(m.GetActiveMovingOperations()); n != 0 || ops != 0 || m.GetState() != StateIdle || m.IsHandoffInProgress() {
+				t.Errorf("after Close: count=%d operations=%d state=%v handoff=%t", n, ops, m.GetState(), m.IsHandoffInProgress())
+			}
+		})
+	}
 }
