@@ -4249,6 +4249,41 @@ var _ = Describe("Commands", func() {
 			Expect(res).To(Equal([]string{"", ""}))
 		})
 
+		It("should keep missing fields as nil with HGetDelSlice", Label("hash", "HGETDEL"), func() {
+			SkipBeforeRedisVersion("7.9", "requires Redis 8.x")
+
+			err := client.HSet(ctx, "myhash", "f1", "val1", "empty", "").Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			res, err := client.HGetDelSlice(ctx, "myhash", "f1", "empty", "missing").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal([]interface{}{"val1", "", nil}))
+
+			exists, err := client.Exists(ctx, "myhash").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(exists).To(Equal(int64(0)))
+		})
+
+		It("should keep missing fields as nil with HGetEXWithArgsSlice", Label("hash", "HGETEX"), func() {
+			SkipBeforeRedisVersion("7.9", "requires Redis 8.x")
+
+			err := client.HSet(ctx, "myhash", "f1", "val1", "empty", "").Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			res, err := client.HGetEXWithArgsSlice(ctx, "myhash", nil, "f1", "empty", "missing").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal([]interface{}{"val1", "", nil}))
+
+			opt := redis.HGetEXOptions{ExpirationType: redis.HGetEXExpirationEX, ExpirationVal: 60}
+			res, err = client.HGetEXWithArgsSlice(ctx, "myhash", &opt, "f1", "missing").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal([]interface{}{"val1", nil}))
+
+			ttl, err := client.HTTL(ctx, "myhash", "f1").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ttl[0]).To(BeNumerically(">", 0))
+		})
+
 		// -----------------------------
 		// HGETEX with various TTL options
 		// -----------------------------
