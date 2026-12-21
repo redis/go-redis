@@ -2266,3 +2266,51 @@ func TestParseFTInfoCaseSensitiveTag(t *testing.T) {
 		})
 	}
 }
+
+func TestAggregateCmdCloneCollect(t *testing.T) {
+	for name, reply := range map[string]string{
+		"RESP2": "*2\r\n:1\r\n*2\r\n+docs\r\n*1\r\n*2\r\n+title\r\n+original\r\n",
+		"RESP3": "%2\r\n+total_results\r\n:1\r\n+results\r\n*1\r\n%1\r\n+extra_attributes\r\n%1\r\n+docs\r\n*1\r\n%1\r\n+title\r\n+original\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd := NewAggregateCmd(context.Background())
+			if err := cmd.readReply(proto.NewReader(strings.NewReader(reply))); err != nil {
+				t.Fatal(err)
+			}
+			clone := cmd.Clone().(*AggregateCmd)
+			docs := clone.Val().Rows[0].Fields["docs"].([]interface{})
+			switch entry := docs[0].(type) {
+			case []interface{}:
+				entry[1] = "changed"
+			case map[interface{}]interface{}:
+				entry["title"] = "changed"
+			default:
+				t.Fatalf("unexpected entry type %T", entry)
+			}
+			original, err := cmd.Val().Rows[0].Collect("docs")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := original[0]["title"]; got != "original" {
+				t.Errorf("changing the clone changed the original title to %v", got)
+			}
+		})
+	}
+}
+
+func TestFTHybridCmdCloneExplainScore(t *testing.T) {
+	const reply = "*4\r\n+total_results\r\n:1\r\n+results\r\n*1\r\n" +
+		"*2\r\n+score\r\n*2\r\n+0.5\r\n*2\r\n+fusion\r\n*1\r\n+rank\r\n"
+	cmd := newFTHybridCmd(context.Background(), nil)
+	if err := cmd.readReply(proto.NewReader(strings.NewReader(reply))); err != nil {
+		t.Fatal(err)
+	}
+	clone := cmd.Clone().(*FTHybridCmd)
+	score := clone.Val().Results[0]["score"].([]interface{})
+	score[1].([]interface{})[1].([]interface{})[0] = "changed"
+
+	original := cmd.Val().Results[0]["score"].([]interface{})
+	if got := original[1].([]interface{})[1].([]interface{})[0]; got != "rank" {
+		t.Errorf("changing the clone changed the original explanation to %v", got)
+	}
+}
