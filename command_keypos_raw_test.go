@@ -20,6 +20,8 @@ func TestRawCommandsRouteByTheirKey(t *testing.T) {
 		{"xreadgroup", "group", "g", "c", "streams", K, ">"},
 		{"xreadgroup", "group", "streams", "streams", "count", 1, "noack", "streams", K, ">"},
 		{"object", "encoding", K},
+		{"debug", "object", K},
+		{"DEBUG", "OBJECT", K},
 		{"memory", "usage", K},
 		{"MEMORY", "USAGE", K, "SAMPLES", 5},
 		{"json.debug", "memory", K},
@@ -70,8 +72,14 @@ func TestRawCommandsRouteByTheirKey(t *testing.T) {
 		}
 	}
 
-	// Subcommand help has no key.
-	for _, args := range [][]interface{}{{"object", "help"}, {"xinfo", "help"}, {"xgroup", "help"}} {
+	// Subcommands that take no key must not route by the subcommand name.
+	for _, args := range [][]interface{}{
+		{"object", "help"}, {"xinfo", "help"}, {"xgroup", "help"},
+		{"debug", "help"}, {"debug", "segfault"},
+		{"memory", "help"}, {"memory", "doctor"}, {"memory", "stats"},
+		{"memory", "purge"}, {"memory", "malloc-stats"},
+		{"json.debug", "help"},
+	} {
 		if pos := cmdFirstKeyPosWithInfo(NewCmd(ctx, args...), nil); pos != 0 {
 			t.Errorf("%v: resolver picks position %d, want 0 (keyless)", args, pos)
 		}
