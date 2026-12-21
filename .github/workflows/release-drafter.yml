@@ -29,7 +29,7 @@ jobs:
           profile-region: ${{ vars.TRACEBIT_REGION }}
           async: true
       # Drafts your next Release notes as Pull Requests are merged into "master"
-      - uses: release-drafter/release-drafter@v7
+      - uses: release-drafter/release-drafter@v8
         with:
           # (Optional) specify config name to use, relative to .github/. Default: release-drafter.yml
            config-name: release-drafter-config.yml
