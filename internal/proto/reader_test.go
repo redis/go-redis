@@ -802,3 +802,25 @@ func BenchmarkReader_ReadReply_AggregateAboveCap(b *testing.B) {
 		}
 	}
 }
+
+type shortFrameWriter struct {
+	remaining int
+}
+
+func (w *shortFrameWriter) Write(p []byte) (int, error) {
+	n := min(w.remaining, len(p))
+	w.remaining -= n
+	return n, nil
+}
+
+func TestReadRawReplyWriteToShortHeader(t *testing.T) {
+	for _, limit := range []int{1, 3, 6, 10} {
+		t.Run(strconv.Itoa(limit), func(t *testing.T) {
+			r := proto.NewReader(strings.NewReader("*1\r\n+PONG\r\n"))
+			n, err := r.ReadRawReplyWriteTo(&shortFrameWriter{remaining: limit})
+			if n != int64(limit) || err != io.ErrShortWrite {
+				t.Fatalf("got (%d, %v), want (%d, %v)", n, err, limit, io.ErrShortWrite)
+			}
+		})
+	}
+}
