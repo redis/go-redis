@@ -176,7 +176,8 @@ func TestProcessor_LeavesClientReservedPush(t *testing.T) {
 	full := ">2\r\n$7\r\nmessage\r\n$2\r\nhi\r\n"
 	rd := proto.NewReader(strings.NewReader(full))
 	p := NewProcessor()
-	if err := p.ProcessPendingNotifications(context.Background(), NotificationHandlerContext{}, rd); err != nil {
+	handlerCtx := NotificationHandlerContext{PubSub: &MockPubSub{name: "pubsub"}}
+	if err := p.ProcessPendingNotifications(context.Background(), handlerCtx, rd); err != nil {
 		t.Fatalf("ProcessPendingNotifications: %v", err)
 	}
 	// Not consumed: the frame is still readable.
@@ -1140,7 +1141,7 @@ func TestProcessorWithFakeBuffer(t *testing.T) {
 		handlerCtx := NotificationHandlerContext{
 			Client:     nil,
 			ConnPool:   nil,
-			PubSub:     nil,
+			PubSub:     &MockPubSub{name: "pubsub"},
 			Conn:       createMockConnection(),
 			IsBlocking: false,
 		}
@@ -1401,7 +1402,7 @@ func TestVoidProcessorWithFakeBuffer(t *testing.T) {
 		handlerCtx := NotificationHandlerContext{
 			Client:     nil,
 			ConnPool:   nil,
-			PubSub:     nil,
+			PubSub:     &MockPubSub{name: "pubsub"},
 			Conn:       nil,
 			IsBlocking: false,
 		}

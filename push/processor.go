@@ -151,7 +151,7 @@ func (p *Processor) processPendingNotifications(
 			// surfaces at ReadReply below (fatal → the reply-expected drain retires
 			// the conn); a non-string name is gracefully ignored (the type assertion
 			// below fails, so no handler runs).
-		} else if willHandleNotificationInClient(notificationName) {
+		} else if shouldSkipNotification(handlerCtx, notificationName) {
 			break
 		}
 
@@ -259,7 +259,7 @@ func (v *VoidProcessor) ProcessPendingNotifications(ctx context.Context, handler
 				!errors.Is(err, proto.ErrPushNotificationNameNotString) {
 				break
 			}
-		} else if willHandleNotificationInClient(notificationName) {
+		} else if shouldSkipNotification(handlerCtx, notificationName) {
 			break
 		}
 
@@ -274,6 +274,15 @@ func (v *VoidProcessor) ProcessPendingNotifications(ctx context.Context, handler
 		}
 	}
 	return nil
+}
+
+// shouldSkipNotification reports whether a push frame must be left in the
+// reader for a specialized consumer. Pub/Sub-named pushes are only reserved
+// for a PubSub connection, which reads them itself; on any other connection
+// no consumer exists, so the processor must handle or discard the frame like
+// any other push instead of leaving it to be read as the command reply.
+func shouldSkipNotification(handlerCtx NotificationHandlerContext, notificationType string) bool {
+	return handlerCtx.PubSub != nil && willHandleNotificationInClient(notificationType)
 }
 
 // willHandleNotificationInClient checks if a notification type should be ignored by the push notification
