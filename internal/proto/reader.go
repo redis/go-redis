@@ -1413,10 +1413,16 @@ func (r *Reader) readRawReplyWriteTo(w io.Writer) (int64, error) {
 	if err != nil {
 		return written, err
 	}
+	if n != len(line) {
+		return written, io.ErrShortWrite
+	}
 	n, err = w.Write(crlf)
 	written += int64(n)
 	if err != nil {
 		return written, err
+	}
+	if n != len(crlf) {
+		return written, io.ErrShortWrite
 	}
 
 	switch line[0] {
