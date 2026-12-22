@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -311,5 +312,84 @@ func TestOpenDialBreakerDoesNotMarkThisAttemptExhausted(t *testing.T) {
 	}
 	if got := dials.Load(); got != 0 {
 		t.Fatalf("open breaker made %d dials, want 0", got)
+	}
+}
+
+// TestDialConn_ReportsAttempts covers OnDial and EndpointRetired: every attempt
+// is reported as it ends, and a retired endpoint is not dialed again.
+func TestDialConn_ReportsAttempts(t *testing.T) {
+	dialErr := errors.New("dial failed")
+	for _, tc := range []struct {
+		name      string
+		failures  int // attempts that fail before one succeeds
+		retiredAt int // attempt after which the endpoint is retired, 0 for never
+		single    bool
+		want      []error
+	}{
+		{name: "success", want: []error{nil}},
+		{name: "retries", failures: 2, want: []error{dialErr, dialErr, nil}},
+		{name: "exhausted", failures: 9, want: []error{dialErr, dialErr, dialErr, dialErr}},
+		{name: "retired", failures: 9, retiredAt: 2, want: []error{dialErr, dialErr}},
+		{name: "single dial", failures: 9, single: true, want: []error{dialErr}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dials := 0
+			var got []error
+			p := NewConnPool(&Options{
+				Dialer: func(context.Context) (net.Conn, error) {
+					if dials++; dials <= tc.failures {
+						return nil, dialErr
+					}
+					client, server := net.Pipe()
+					t.Cleanup(func() { _ = server.Close() })
+					return client, nil
+				},
+				OnDial:             func(err error) { got = append(got, err) },
+				EndpointRetired:    func() bool { return tc.retiredAt > 0 && dials >= tc.retiredAt },
+				PoolSize:           100,
+				MaxConcurrentDials: 1,
+				DialTimeout:        time.Second,
+				DialerRetries:      4,
+				DialerRetryTimeout: time.Millisecond,
+			})
+			defer p.Close()
+
+			ctx := context.Background()
+			if tc.single {
+				ctx = WithSingleDial(ctx)
+			}
+			// Get dials in the background, so the limit must survive that too.
+			cn, err := p.Get(ctx)
+			if want := tc.want[len(tc.want)-1]; err != want {
+				t.Fatalf("Get() error = %v, want %v", err, want)
+			}
+			if cn != nil {
+				p.Put(ctx, cn)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("reported attempts = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDialConn_CallerCancelIsNotReported checks that a dial cut short by its
+// caller says nothing about the endpoint.
+func TestDialConn_CallerCancelIsNotReported(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	p := NewConnPool(&Options{
+		Dialer: func(ctx context.Context) (net.Conn, error) {
+			cancel()
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		OnDial:             func(err error) { t.Errorf("OnDial(%v) after a canceled dial", err) },
+		PoolSize:           100,
+		MaxConcurrentDials: 1,
+		DialTimeout:        time.Minute,
+	})
+	defer p.Close()
+	if _, err := p.dialConn(ctx, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("dialConn() error = %v, want context.Canceled", err)
 	}
 }

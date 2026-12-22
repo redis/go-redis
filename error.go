@@ -103,7 +103,7 @@ func shouldRetry(err error, retryTimeout bool) bool {
 	// Dial errors mean TCP connection was never established — safe to retry even
 	// when wrapped inside context.DeadlineExceeded (from DialTimeout context).
 	// Must be checked before the context error check below.
-	if opErr, ok := errors.AsType[*net.OpError](err); ok && opErr.Op == "dial" {
+	if isDialError(err) {
 		return true
 	}
 
@@ -180,6 +180,14 @@ func shouldRetry(err error, retryTimeout bool) bool {
 	// -SEARCH_TIMEOUT (search-on-timeout fail): retrying would just repeat the
 	// same expensive query.
 	return false
+}
+
+// isDialError reports whether err came from a dial. DialTimeout is applied
+// with a context, so a dial timeout also matches context.DeadlineExceeded and
+// must not be mistaken for the caller's own deadline.
+func isDialError(err error) bool {
+	opErr, ok := errors.AsType[*net.OpError](err)
+	return ok && opErr.Op == "dial"
 }
 
 func isRedisError(err error) bool {

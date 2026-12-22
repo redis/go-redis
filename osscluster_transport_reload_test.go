@@ -77,6 +77,9 @@ func TestIsTransportError(t *testing.T) {
 		{fmt.Errorf("wrapped: %w", io.ErrUnexpectedEOF), true},
 		{timeout, true},
 		{&net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}, true},
+		{&net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, true},
+		// DialTimeout ends a dial through its context.
+		{&net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded}, true},
 		{proto.RedisError("CLUSTERDOWN The cluster is down"), false},
 		{pool.ErrPoolTimeout, false},
 		{context.Canceled, false},

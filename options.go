@@ -627,6 +627,11 @@ type Options struct {
 	// fingerprints the reply only after live metadata has been requested.
 	onServerHello func(map[string]interface{})
 
+	// onDial and endpointRetired connect the pools of a cluster node to the
+	// topology of its parent. See pool.Options.
+	onDial          func(error)
+	endpointRetired func() bool
+
 	// ClientSideCacheStrategy selects the invalidation architecture used when
 	// client-side caching is enabled (via ClientSideCacheConfig or
 	// ClientSideCache); it is ignored when CSC is disabled. The zero value is
@@ -1531,6 +1536,8 @@ func newConnPool(
 		Dialer: func(ctx context.Context) (net.Conn, error) {
 			return dialer(ctx, opt.Network, opt.Addr)
 		},
+		OnDial:                      opt.onDial,
+		EndpointRetired:             opt.endpointRetired,
 		PoolFIFO:                    opt.PoolFIFO,
 		PoolSize:                    poolSize,
 		MaxConcurrentDials:          opt.MaxConcurrentDials,

@@ -2891,6 +2891,8 @@ func TestClusterKeylessPipelineTopology(t *testing.T) {
 				}
 				return nil
 			}})
+			// Loading would dial the node, and a failed dial schedules a reload.
+			healthy.Masters[0].loaded.Store(1)
 			c.state.state.Store(stale)
 			c.state.load = func(context.Context) (*clusterState, error) {
 				reloads.Add(1)
