@@ -5,6 +5,8 @@ import (
 	"encoding"
 	"fmt"
 	"net"
+	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -198,6 +200,8 @@ var _ = Describe("WriteArg", func() {
 		(*time.Duration)(nil):                  "$1\r\n0\r\n",
 		(encoding.BinaryMarshaler)(&MyType{}):  "$5\r\nhello\r\n",
 		(encoding.BinaryMarshaler)(nil):        "$0\r\n\r\n",
+		(*netip.Addr)(nil):                     "$0\r\n\r\n",
+		(*url.URL)(nil):                        "$0\r\n\r\n",
 	}
 
 	for arg, expect := range args {
