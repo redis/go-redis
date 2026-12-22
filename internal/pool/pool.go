@@ -351,6 +351,9 @@ type ConnPool struct {
 	// for both. Recorders read it at collection time (PendingRequests).
 	pending atomic.Uint64
 
+	// minIdleMu serializes MinIdleConn reservations with the close transition.
+	minIdleMu sync.Mutex
+
 	_closed atomic.Uint32
 
 	// Pool hooks manager. atomic.Pointer keeps hot-path reads (Get/Put)
@@ -586,8 +589,11 @@ func (p *ConnPool) checkMinIdleConns() {
 				break
 			}
 
-			p.poolSize.Add(1)
-			p.idleConnsLen.Add(1)
+			if !p.reserveMinIdle() {
+				p.freeTurn()
+				p.releaseDialSlot()
+				break
+			}
 			go func() {
 				added := false
 				defer func() {
@@ -601,8 +607,7 @@ func (p *ConnPool) checkMinIdleConns() {
 				}()
 				defer func() {
 					if err := recover(); err != nil {
-						p.poolSize.Add(-1)
-						p.idleConnsLen.Add(-1)
+						p.releaseMinIdle()
 
 						p.freeTurn()
 						internal.Logger.Printf(context.Background(), "addIdleConn panic: %+v", err)
@@ -612,8 +617,7 @@ func (p *ConnPool) checkMinIdleConns() {
 				err := p.addIdleConn()
 				added = err == nil
 				if err != nil && err != ErrClosed {
-					p.poolSize.Add(-1)
-					p.idleConnsLen.Add(-1)
+					p.releaseMinIdle()
 				}
 				p.freeTurn()
 			}()
@@ -631,6 +635,29 @@ func (p *ConnPool) checkMinIdleConns() {
 		}
 
 		// Otherwise, loop again to handle the new requests
+	}
+}
+
+// reserveMinIdle accounts for a background dial before it is launched.
+// Close marks the pool closed under the same lock before clearing the counters.
+func (p *ConnPool) reserveMinIdle() bool {
+	p.minIdleMu.Lock()
+	defer p.minIdleMu.Unlock()
+	if p.closed() {
+		return false
+	}
+	p.poolSize.Add(1)
+	p.idleConnsLen.Add(1)
+	return true
+}
+
+// releaseMinIdle rolls back a failed dial unless Close owns the counters.
+func (p *ConnPool) releaseMinIdle() {
+	p.minIdleMu.Lock()
+	defer p.minIdleMu.Unlock()
+	if !p.closed() {
+		p.poolSize.Add(-1)
+		p.idleConnsLen.Add(-1)
 	}
 }
 
@@ -2363,7 +2390,10 @@ func (p *ConnPool) drainerPop(ctx context.Context, member drainConn) *Conn {
 }
 
 func (p *ConnPool) Close() error {
-	if !p._closed.CompareAndSwap(0, 1) {
+	p.minIdleMu.Lock()
+	firstClose := p._closed.CompareAndSwap(0, 1)
+	p.minIdleMu.Unlock()
+	if !firstClose {
 		return ErrClosed
 	}
 	close(p.closedCh)
