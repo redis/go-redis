@@ -1295,3 +1295,14 @@ func TestNegativeRetryBudgetStillExecutes(t *testing.T) {
 		t.Error("ClusterClient pipeline with MaxRedirects=-2 reported success without sending")
 	}
 }
+
+// A negative PoolTimeout is not a documented "don't wait" value: the pool
+// deadline is already in the past, so every contended Get fails at once with
+// ErrPoolTimeout. It should fall back to the same default as 0.
+func TestNegativePoolTimeoutUsesDefault(t *testing.T) {
+	opt := &Options{PoolTimeout: -time.Second}
+	opt.init()
+	if opt.PoolTimeout != 6*time.Second {
+		t.Errorf("PoolTimeout = %v, want default 6s (ReadTimeout+1s)", opt.PoolTimeout)
+	}
+}

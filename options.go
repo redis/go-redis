@@ -887,7 +887,10 @@ func (opt *Options) init() {
 	case 0:
 		opt.WriteTimeout = opt.ReadTimeout
 	}
-	if opt.PoolTimeout == 0 {
+	// <= 0, not == 0: a negative value puts the pool deadline in the past,
+	// so every contended Get returns ErrPoolTimeout at once instead of
+	// waiting. There is no documented "don't wait" value for PoolTimeout.
+	if opt.PoolTimeout <= 0 {
 		if opt.ReadTimeout > 0 {
 			opt.PoolTimeout = opt.ReadTimeout + time.Second
 		} else {
