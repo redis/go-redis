@@ -1304,7 +1304,7 @@ func (c *sentinelFailover) masterAddrOnce(ctx context.Context) (string, error) {
 		go func(i int, addr string) {
 			defer wg.Done()
 			sentinelCli, stop := c.probeSentinel(ctx, addr)
-			addrVal, err := sentinelCli.GetMasterAddrByName(ctx, c.opt.MasterName).Result()
+			_, err := c.getMasterAddr(ctx, sentinelCli)
 			if err != nil {
 				internal.Logger.Printf(ctx, "sentinel: GetMasterAddrByName addr=%s, master=%q failed: %s",
 					addr, c.opt.MasterName, err)
@@ -1316,15 +1316,23 @@ func (c *sentinelFailover) masterAddrOnce(ctx context.Context) (string, error) {
 			}
 
 			once.Do(func() {
-				if !c.setSentinel(ctx, sentinelCli, stop) {
-					errCh <- ctx.Err()
+				defer cancel()
+				// A promotion between the probe and the subscription has no
+				// listener. Read again after subscribing, while cancellation
+				// can still close the candidate and interrupt that read.
+				var fresh string
+				if err := c.setSentinel(ctx, sentinelCli, stop, func() error {
+					var err error
+					fresh, err = c.getMasterAddr(ctx, sentinelCli)
+					return err
+				}); err != nil {
+					errCh <- err
 					return
 				}
-				masterAddr = net.JoinHostPort(addrVal[0], addrVal[1])
+				masterAddr = fresh
 				// Push working sentinel to the top
 				c.sentinelAddrs[0], c.sentinelAddrs[i] = c.sentinelAddrs[i], c.sentinelAddrs[0]
 				internal.Logger.Printf(ctx, "sentinel: selected addr=%s masterAddr=%s", addr, masterAddr)
-				cancel()
 			})
 
 			if sentinelCli != c.sentinel && stop() {
@@ -1439,8 +1447,8 @@ func (c *sentinelFailover) replicaAddrsOnce(ctx context.Context, useDisconnected
 			}
 			continue
 		}
-		if !c.setSentinel(ctx, sentinel, stop) {
-			return nil, ctx.Err()
+		if err := c.setSentinel(ctx, sentinel, stop, nil); err != nil {
+			return nil, err
 		}
 		// Push working sentinel to the top.
 		c.sentinelAddrs[0], c.sentinelAddrs[i] = c.sentinelAddrs[i], c.sentinelAddrs[0]
@@ -1598,20 +1606,37 @@ func (c *sentinelFailover) switchMasterLocked(ctx context.Context, addr string) 
 	}
 }
 
-func (c *sentinelFailover) setSentinel(ctx context.Context, sentinel *SentinelClient, stop func() bool) bool {
+func (c *sentinelFailover) setSentinel(ctx context.Context, sentinel *SentinelClient, stop func() bool, recheck func() error) error {
 	if c.sentinel != nil {
 		panic("not reached")
 	}
 	c.discoverSentinels(ctx, sentinel)
-	pubsub := sentinel.Subscribe(ctx, "+switch-master", "+slave-reconf-done")
+	pubsub := sentinel.Subscribe(ctx)
+	ackTimeout := sentinel.opt.DialTimeout
+	if ackTimeout <= 0 {
+		ackTimeout = 5 * time.Second
+	}
+	if err := pubsub.Subscribe(ctx, "+switch-master", "+slave-reconf-done"); err != nil {
+		internal.Logger.Printf(ctx, "sentinel: subscribe to failover notifications: %s", err)
+	} else if _, err := pubsub.ReceiveTimeout(ctx, ackTimeout); err != nil {
+		// Keep command routing available when notification subscription fails.
+		// The listener can recover the subscription on its next read.
+		internal.Logger.Printf(ctx, "sentinel: waiting for failover subscription: %s", err)
+	}
+	if recheck != nil {
+		if err := recheck(); err != nil {
+			_ = pubsub.Close()
+			return err
+		}
+	}
 	if !stop() {
 		_ = pubsub.Close()
-		return false
+		return ctx.Err()
 	}
 	c.sentinel = sentinel
 	c.pubsub = pubsub
 	go c.listen(pubsub)
-	return true
+	return nil
 }
 
 func (c *sentinelFailover) discoverSentinels(ctx context.Context, client *SentinelClient) {
@@ -1751,8 +1776,8 @@ func NewFailoverClusterClient(failoverOpt *FailoverOptions) *ClusterClient {
 	c.onClose.register(onCloseHookIDSentinelFailover, failover.Close)
 
 	failover.mu.Lock()
-	failover.onUpdate = func(ctx context.Context) {
-		c.ReloadState(ctx)
+	failover.onUpdate = func(context.Context) {
+		c.state.lazyReload(true)
 	}
 	failover.mu.Unlock()
 

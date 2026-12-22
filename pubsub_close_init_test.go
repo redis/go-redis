@@ -256,7 +256,7 @@ func TestSentinelPubSubCloseKeepsSharedLookup(t *testing.T) {
 		t.Fatalf("first Subscribe returned %v, want ErrClosed", err)
 	}
 	resume()
-	if err := <-sibling; err != nil || queries.Load() != 1 {
-		t.Fatalf("sibling Subscribe returned %v, lookups = %d, want one", err, queries.Load())
+	if err := <-sibling; err != nil || queries.Load() != 2 {
+		t.Fatalf("sibling Subscribe returned %v, lookups = %d, want one shared probe and one confirmation", err, queries.Load())
 	}
 }

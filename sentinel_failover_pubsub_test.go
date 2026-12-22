@@ -1217,6 +1217,91 @@ func (s *fakeSwitchSentinel) switchMaster(oldAddr, newAddr string) {
 	}
 }
 
+// TestSentinelFirstLookupFollowsPromotion verifies that the first subscription
+// uses the selected Sentinel's current master after its listener is installed.
+func TestSentinelFirstLookupFollowsPromotion(t *testing.T) {
+	oldMaster := newFakePubSubMaster(t)
+	newMaster := newFakePubSubMaster(t)
+	var masterAddr atomic.Value
+	masterAddr.Store(oldMaster.addr)
+	sentinel := newFakeSwitchSentinel(t, &masterAddr)
+	hold := sentinel.holdNextLookup()
+	client := redis.NewFailoverClient(&redis.FailoverOptions{
+		MasterName: "mymaster", SentinelAddrs: []string{sentinel.addr},
+		Protocol: 2, DisableIdentity: true,
+	})
+	defer client.Close()
+	defer hold.release()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ps := client.Subscribe(ctx)
+	defer ps.Close()
+	done := make(chan error, 1)
+	go func() { done <- ps.Subscribe(ctx, "ch") }()
+	waitForSentinelEvent(t, hold.entered, "the first Sentinel lookup was not held")
+
+	masterAddr.Store(newMaster.addr)
+	sentinel.switchMaster(oldMaster.addr, newMaster.addr)
+	hold.release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case <-oldMaster.subscribed:
+		t.Fatal("the first subscription was sent to the demoted master")
+	case <-newMaster.subscribed:
+	case <-ctx.Done():
+		t.Fatal("the new master did not receive the first subscription")
+	}
+}
+
+func TestSentinelFirstLookupCancelsMasterRecheck(t *testing.T) {
+	master := newFakePubSubMaster(t)
+	var addr atomic.Value
+	addr.Store(master.addr)
+	sentinel := newFakeSwitchSentinel(t, &addr)
+	probe := sentinel.holdNextLookup()
+	client := redis.NewFailoverClient(&redis.FailoverOptions{
+		MasterName: "mymaster", SentinelAddrs: []string{sentinel.addr},
+		Protocol: 2, DisableIdentity: true, ReadTimeout: -1,
+	})
+	defer client.Close()
+	defer probe.release()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first := client.Subscribe(ctx)
+	defer first.Close()
+	done := make(chan error, 1)
+	go func() { done <- first.Subscribe(ctx, "first") }()
+	waitForSentinelEvent(t, probe.entered, "the Sentinel probe was not held")
+	recheck := sentinel.holdNextLookup()
+	defer recheck.release()
+	probe.release()
+	waitForSentinelEvent(t, recheck.entered, "the post-subscription lookup was not held")
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("first Subscribe = %v, want context.Canceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("first Subscribe did not acknowledge cancellation")
+	}
+
+	next, stop := context.WithTimeout(context.Background(), time.Second)
+	defer stop()
+	second := client.Subscribe(next)
+	defer second.Close()
+	if err := second.Subscribe(next, "second"); err != nil {
+		t.Fatalf("second Subscribe could not make progress while the abandoned reply was held: %v", err)
+	}
+}
+
 // TestSentinelPubSubDialKeepsDeadlineDuringLookup checks that a PubSub dial
 // honors its own deadline while another caller's Sentinel lookup is in
 // progress, as every other dial does: the lookup holds the failover's lock

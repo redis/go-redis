@@ -58,7 +58,7 @@ func (s *endpointSentinel) dial(context.Context, string, string) (net.Conn, erro
 				}
 			case "subscribe":
 				s.listener <- peer
-				continue
+				reply = fmt.Sprintf("*3\r\n+subscribe\r\n+%s\r\n:1\r\n", cmd[1])
 			}
 			if _, err := io.WriteString(peer, reply); err != nil {
 				return

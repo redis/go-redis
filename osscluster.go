@@ -1949,8 +1949,10 @@ type clusterStateHolder struct {
 	publishMu      sync.Mutex
 	reloadMu       sync.Mutex
 	reloadCall     *clusterStateReload
-	reloading      atomic.Uint32
-	reloadPending  atomic.Uint32 // set to 1 when reload is requested during active reload
+	// reloadMu also guards the background worker and its pending requests.
+	lazyReloading   bool
+	lazyPending     bool
+	lazyAfterChange bool
 }
 
 type clusterStateReload struct {
@@ -2047,36 +2049,48 @@ func (c *clusterStateHolder) isSentinelMaster(node *clusterNode) bool {
 }
 
 func (c *clusterStateHolder) LazyReload() {
-	// If already reloading, mark that another reload is pending
-	if !c.reloading.CompareAndSwap(0, 1) {
-		c.reloadPending.Store(1)
+	c.lazyReload(false)
+}
+
+// A Sentinel notification can invalidate a fetch already in flight.
+func (c *clusterStateHolder) lazyReload(afterChange bool) {
+	c.reloadMu.Lock()
+	if c.lazyReloading {
+		c.lazyPending = true
+		c.lazyAfterChange = c.lazyAfterChange || afterChange
+		c.reloadMu.Unlock()
 		return
 	}
+	c.lazyReloading = true
+	c.lazyAfterChange = afterChange && c.reloadCall != nil
+	c.reloadMu.Unlock()
 
 	go func() {
 		for {
 			_, err := c.Reload(context.Background())
-			if err != nil {
-				c.reloadPending.Store(0)
-				c.reloading.Store(0)
+			c.reloadMu.Lock()
+			// Ordinary requests coalesce with the current fetch. A change
+			// observed during it may require a new fetch even on success.
+			c.lazyPending = c.lazyAfterChange
+			if err != nil && !c.lazyPending {
+				c.lazyReloading = false
+				c.reloadMu.Unlock()
 				return
 			}
-
-			// Clear pending flag after reload completes, before cooldown
-			// This captures notifications that arrived during the reload
-			c.reloadPending.Store(0)
-
-			// Wait cooldown period
+			c.reloadMu.Unlock()
 			time.Sleep(200 * time.Millisecond)
 
-			// Check if another reload was requested during cooldown
-			if c.reloadPending.Load() == 0 {
-				// No pending reload, we're done
-				c.reloading.Store(0)
+			c.reloadMu.Lock()
+			if !c.lazyPending {
+				c.lazyReloading = false
+				c.reloadMu.Unlock()
 				return
 			}
-
-			// Pending reload requested, loop to reload again
+			// A foreground fetch may already have started during the cooldown.
+			// If we join it, preserve the request for a distinct fetch.
+			c.lazyAfterChange = c.lazyAfterChange && c.reloadCall != nil
+			c.lazyPending = false
+			c.reloadMu.Unlock()
 		}
 	}()
 }
@@ -4523,6 +4537,10 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...s
 // ClusterSlots the fallback is off; skip the state lookup, which would call
 // the user's ClusterSlots.
 func (c *ClusterClient) channelLessPubSubNode(ctx context.Context) (*clusterNode, error) {
+	if c.state.followSentinelMaster {
+		// On a master-routed Sentinel client, one master owns all slots.
+		return c.slotMasterNode(ctx, 0)
+	}
 	if c.opt.StandaloneFallback && c.opt.ClusterSlots == nil {
 		if state, err := c.state.Get(ctx); err == nil && state.standalone && len(state.Masters) > 0 {
 			return state.Masters[0], nil
@@ -4576,7 +4594,7 @@ func (c *ClusterClient) pubSub() *PubSub {
 				}
 			}
 			var isMaster func() bool
-			if c.state.followSentinelMaster && len(channels) > 0 {
+			if c.state.followSentinelMaster {
 				isMaster = func() bool { return c.state.isSentinelMaster(node) }
 			}
 			cn, err := node.Client.newRoutedPubSubConn(ctx, node.Client.opt.Addr, channels, isMaster, onInit...)

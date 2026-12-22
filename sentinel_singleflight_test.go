@@ -231,7 +231,7 @@ func TestSentinelOptionsMinIdleConnsZero(t *testing.T) {
 }
 
 // TestSentinelFailoverMasterAddrCoalesces checks that a cold burst of
-// MasterAddr calls shares one SENTINEL get-master-addr-by-name query (#4146).
+// MasterAddr calls shares a probe and one post-subscription lookup (#4146).
 // The fake sentinel holds its first reply until every caller has joined the
 // in-flight lookup (through onWaiter), so the burst cannot race the reply the
 // way a fixed sleep did.
@@ -320,8 +320,8 @@ func TestSentinelFailoverMasterAddrCoalesces(t *testing.T) {
 			t.Fatalf("MasterAddr = %q, want %q", addr, masterAddr)
 		}
 	}
-	if got := queries.Load(); got != 1 {
-		t.Fatalf("get-master-addr-by-name queries = %d, want 1", got)
+	if got := queries.Load(); got != 2 {
+		t.Fatalf("get-master-addr-by-name queries = %d, want 2", got)
 	}
 }
 
@@ -359,10 +359,10 @@ func serveHeldMasterAddr(
 		case strings.EqualFold(args[0], "sentinels"):
 			// No other sentinels to discover.
 			reply = "*0\r\n"
-		case strings.EqualFold(args[0], "psubscribe"):
+		case strings.EqualFold(args[0], "subscribe"):
 			var b strings.Builder
-			for i, pattern := range args[1:] {
-				fmt.Fprintf(&b, "*3\r\n$10\r\npsubscribe\r\n$%d\r\n%s\r\n:%d\r\n", len(pattern), pattern, i+1)
+			for i, channel := range args[1:] {
+				fmt.Fprintf(&b, "*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:%d\r\n", len(channel), channel, i+1)
 			}
 			reply = b.String()
 		case strings.EqualFold(args[0], "hello"):
