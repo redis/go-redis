@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"reflect"
 	"strconv"
 	"time"
 
@@ -207,7 +208,7 @@ func (w *Writer) WriteArg(v interface{}) error {
 		}
 		return w.int(v.Nanoseconds())
 	case encoding.BinaryMarshaler:
-		b, err := v.MarshalBinary()
+		b, err := MarshalBinary(v)
 		if err != nil {
 			return err
 		}
@@ -218,6 +219,21 @@ func (w *Writer) WriteArg(v interface{}) error {
 		return fmt.Errorf(
 			"redis: can't marshal %T (implement encoding.BinaryMarshaler)", v)
 	}
+}
+
+// MarshalBinary returns the bytes WriteArg sends for v. If v is a nil pointer
+// and its MarshalBinary panics, it is sent as an empty string, like a nil
+// *string. Any other panic is passed on.
+func MarshalBinary(v encoding.BinaryMarshaler) (b []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if rv := reflect.ValueOf(v); rv.Kind() != reflect.Pointer || !rv.IsNil() {
+				panic(r)
+			}
+			b, err = nil, nil
+		}
+	}()
+	return v.MarshalBinary()
 }
 
 func (w *Writer) bytes(b []byte) error {

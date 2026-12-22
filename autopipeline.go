@@ -18,6 +18,7 @@ import (
 	"github.com/redis/go-redis/v9/internal"
 	"github.com/redis/go-redis/v9/internal/otel"
 	"github.com/redis/go-redis/v9/internal/pool"
+	"github.com/redis/go-redis/v9/internal/proto"
 )
 
 // AutoPipelineOptions configures the autopipelining behavior.
@@ -3824,7 +3825,7 @@ func cmdApproxBytes(cmd Cmder) int64 {
 			// that fallback previously let several large marshaled args
 			// coalesce past MaxBatchBytes and reopen the large-payload
 			// write/reply deadlock the cap exists to bound.
-			if b, err := v.MarshalBinary(); err == nil {
+			if b, err := proto.MarshalBinary(v); err == nil {
 				n += int64(len(b))
 			} else {
 				n += unknownArgBytes
