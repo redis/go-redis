@@ -203,9 +203,27 @@ type Options struct {
 	// default: 5 seconds (same as ReadTimeout, which it follows when unset)
 	WriteTimeout time.Duration
 
-	// ContextTimeoutEnabled controls whether the client respects context timeouts and deadlines.
+	// ContextTimeoutEnabled controls whether the client respects context timeouts,
+	// deadlines, and pure cancellation on blocking commands.
 	// Socket timeouts caused by the context deadline match context.DeadlineExceeded with errors.Is.
 	// Earlier ReadTimeout or WriteTimeout limits still return network timeout errors.
+	//
+	// When enabled, canceling a context (even without a deadline, or before its
+	// deadline) interrupts an in-flight blocking command (such as BLPop, BRPop,
+	// BLMove, BZPopMin, XRead with Block, or Wait) and returns ctx.Err(). When
+	// disabled, a canceled blocking command such as BRPop(0) continues to block
+	// as before.
+	//
+	// Canceling a blocking command closes and removes the underlying connection
+	// rather than draining it (even when DrainOnContextTimeout is enabled), so an
+	// element popped by the server just after cancellation is lost. On a dedicated
+	// Client.Conn() or Tx, the underlying socket is closed immediately and the
+	// pinned connection becomes unusable ("redis: Conn is in a bad state: context canceled");
+	// callers must still call Close() to release the pool slot.
+	//
+	// PubSub is not affected: ReceiveMessage(ctx) with a canceled context still
+	// blocks until the read timeout.
+	//
 	// See https://redis.uptrace.dev/guide/go-redis-debugging.html#timeouts
 	ContextTimeoutEnabled bool
 
