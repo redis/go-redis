@@ -457,6 +457,22 @@ func TestParseSentinelURL(t *testing.T) {
 			},
 		},
 		{
+			url: "rediss://localhost:6379/5?master_name=test&addr=127.0.0.1:6380&tls_verify_node_host=true",
+			o: &redis.FailoverOptions{
+				SentinelAddrs: []string{"localhost:6379", "127.0.0.1:6380"}, MasterName: "test", DB: 5,
+				TLSConfig: &tls.Config{},
+			},
+		},
+		{
+			url: "rediss://localhost:6379/5?master_name=test&tls_verify_node_host=false",
+			o: &redis.FailoverOptions{
+				SentinelAddrs: []string{"localhost:6379"}, MasterName: "test", DB: 5,
+				TLSConfig: &tls.Config{
+					ServerName: "localhost",
+				},
+			},
+		},
+		{
 			url: "redis://localhost:6379/5?master_name=test&db=2",
 			o:   &redis.FailoverOptions{SentinelAddrs: []string{"localhost:6379"}, MasterName: "test", DB: 2},
 		},
@@ -573,6 +589,14 @@ func TestParseSentinelURL(t *testing.T) {
 		{
 			url: "rediss://localhost:6379/5?master_name=test&skip_verify=yes",
 			err: errors.New(`redis: invalid skip_verify boolean: expected true/false/1/0 or an empty string, got "yes"`),
+		},
+		{
+			url: "rediss://localhost:6379/5?master_name=test&tls_verify_node_host=yes",
+			err: errors.New(`redis: invalid tls_verify_node_host boolean: expected true/false/1/0 or an empty string, got "yes"`),
+		},
+		{
+			url: "redis://localhost:6379/5?master_name=test&tls_verify_node_host=true",
+			err: errors.New("redis: unexpected option: tls_verify_node_host"),
 		},
 		{
 			url: "http://google.com",

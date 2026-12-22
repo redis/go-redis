@@ -509,6 +509,11 @@ func (opt *FailoverOptions) clusterOptions() *ClusterOptions {
 //	or
 //	rediss://<user>:<password>@<host>:<port>/<db_number>
 //
+// For rediss URLs, TLS 1.2 is the minimum version and every sentinel, master
+// and replica is verified against the host of the first URL. To verify each
+// of them against the host it is dialed at, set tls_verify_node_host=true or
+// set TLSConfig.ServerName to "".
+//
 // To add additional addresses, specify the query parameter, "addr" one or more times. e.g:
 //
 //	redis://<user>:<password>@<host>:<port>/<db_number>?addr=<host2>:<port2>&addr=<host3>:<port3>
@@ -530,6 +535,7 @@ func (opt *FailoverOptions) clusterOptions() *ClusterOptions {
 //     names will be treated as unknown parameters
 //   - unknown parameter names will result in an error
 //   - use "skip_verify=true" to ignore TLS certificate validation
+//   - use "tls_verify_node_host=true" to verify each node against the host it is dialed at
 //
 // Example:
 //
@@ -677,6 +683,12 @@ func setupFailoverConnParams(u *url.URL, o *FailoverOptions) (*FailoverOptions, 
 
 	if o.TLSConfig != nil && q.has("skip_verify") {
 		o.TLSConfig.InsecureSkipVerify = q.bool("skip_verify")
+	}
+	// An empty ServerName makes the TLS dialer verify each sentinel, master
+	// and replica against the host it is dialed at, instead of the host of
+	// the first sentinel in the URL.
+	if o.TLSConfig != nil && q.has("tls_verify_node_host") && q.bool("tls_verify_node_host") {
+		o.TLSConfig.ServerName = ""
 	}
 	if q.err != nil {
 		return nil, q.err

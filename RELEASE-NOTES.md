@@ -10,6 +10,11 @@
   ...) can be served by a replica again under `ReadOnly`, `RouteRandomly`
   and `RouteByLatency`. With the default resolver a direct call was always
   sent to a master since 9.24.0.
+- **Failover URL TLS host verification:** `ParseFailoverURL` accepts
+  `tls_verify_node_host=true` on `rediss://` URLs, as `ParseClusterURL`
+  does. It clears `TLSConfig.ServerName`, so each sentinel, master and
+  replica is verified against the host it is dialed at and not against the
+  host of the first sentinel. The default is unchanged.
 
 # 9.24.1 (2026-11-27)
 
