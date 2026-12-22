@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -154,13 +155,66 @@ func TestClusterLeavesUnreachableOwner(t *testing.T) {
 	}
 }
 
+// TestClusterSubscribeReloadsWhenDialTimesOut covers subscribe attempts that
+// end with the context of the caller before DialTimeout. A deadline is the only
+// sign of a lost host that such a caller ever gets, so it has to reload the
+// topology. A cancellation is no sign of anything.
+func TestClusterSubscribeReloadsWhenDialTimesOut(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canceled=%v", canceled), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				hosts := &fakeHosts{nodes: map[string]func([]string) string{healthyAddr: okNodeReply}}
+				var loads atomic.Int32
+				client := hosts.newClient(t, &ClusterOptions{ClusterSlots: func(context.Context) ([]ClusterSlot, error) {
+					owner := healthyAddr
+					if loads.Add(1) == 1 {
+						owner = lostAddr
+					}
+					return []ClusterSlot{{Start: 0, End: 16383, Nodes: []ClusterNode{{Addr: owner}}}}, nil
+				}})
+				state, err := client.state.Get(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+				defer cancel()
+				if canceled {
+					time.AfterFunc(100*time.Millisecond, cancel)
+				}
+				defer client.Subscribe(ctx, "channel").Close()
+				synctest.Wait()
+				if hosts.dialCount(lostAddr) == 0 {
+					t.Fatal("the subscriber did not dial the owner")
+				}
+				if got, want := loads.Load() > 1, !canceled; got != want {
+					t.Errorf("reloaded = %v, want %v", got, want)
+				}
+				if got, want := state.Masters[0].unreachable.Load(), !canceled; got != want {
+					t.Errorf("unreachable = %v, want %v", got, want)
+				}
+			})
+		})
+	}
+}
+
 // TestClusterReloadDoesNotWaitForUnreachableNodes covers topology discovery
 // while machines are lost. A node that just stopped answering is asked last,
-// and one that is not known to be lost costs a single dial attempt.
+// and one that is not known to be lost costs a single dial attempt. A node
+// that answers again, even over an open connection, is asked first again.
 func TestClusterReloadDoesNotWaitForUnreachableNodes(t *testing.T) {
 	const otherLostAddr = "10.0.0.3:6379"
-	for _, known := range []bool{true, false} {
-		t.Run(fmt.Sprintf("known=%v", known), func(t *testing.T) {
+	const bothLost = 2*unreachableDialTimeout + time.Second
+	for _, tc := range []struct {
+		name         string
+		failed       []string // nodes whose last contact was a transport error
+		first, later time.Duration
+	}{
+		{"known", []string{lostAddr, otherLostAddr}, 0, 0},
+		{"unknown", nil, bothLost, bothLost},
+		{"healthy node failed once", []string{lostAddr, otherLostAddr, healthyAddr}, bothLost, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				hosts := &fakeHosts{nodes: map[string]func([]string) string{healthyAddr: func(args []string) string {
 					switch {
@@ -177,16 +231,12 @@ func TestClusterReloadDoesNotWaitForUnreachableNodes(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				var limit time.Duration
-				if known {
-					for _, node := range state.Masters {
-						if node.Client.opt.Addr != healthyAddr {
-							client.reloadOnTransportError(node, &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")})
-						}
+				for _, node := range state.Masters {
+					if slices.Contains(tc.failed, node.Client.opt.Addr) {
+						client.reloadOnTransportError(node, &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")})
 					}
-				} else {
-					limit = 2*unreachableDialTimeout + time.Second
 				}
+				limit := tc.first
 				for range 20 { // nodes are asked in random order
 					start := time.Now()
 					if _, err := client.state.Reload(ctx); err != nil {
@@ -195,6 +245,7 @@ func TestClusterReloadDoesNotWaitForUnreachableNodes(t *testing.T) {
 					if took := time.Since(start); took > limit {
 						t.Fatalf("reload took %v, want <= %v (dials: %d, %d)", took, limit, hosts.dialCount(lostAddr), hosts.dialCount(otherLostAddr))
 					}
+					limit = tc.later
 				}
 			})
 		})

@@ -80,6 +80,7 @@ func TestIsTransportError(t *testing.T) {
 		{&net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, true},
 		// DialTimeout ends a dial through its context.
 		{&net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded}, true},
+		{&net.OpError{Op: "dial", Net: "tcp", Err: context.Canceled}, false},
 		{proto.RedisError("CLUSTERDOWN The cluster is down"), false},
 		{pool.ErrPoolTimeout, false},
 		{context.Canceled, false},

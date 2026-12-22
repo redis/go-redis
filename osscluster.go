@@ -689,7 +689,7 @@ type clusterNode struct {
 	loaded     atomic.Uint32
 
 	// unreachable is set by a transport error and cleared by the next
-	// successful dial. Topology reloads ask such a node last.
+	// successful dial or topology reply. Topology reloads ask such a node last.
 	unreachable atomic.Bool
 
 	// last time the latency measurement was performed for the node, stored in nanoseconds from epoch
@@ -2638,7 +2638,10 @@ func isTransportError(err error) bool {
 		return true
 	}
 	if isDialError(err) {
-		return true
+		// A dial that ran out of time counts, also when the limit is the
+		// caller's: a lost host gives no other sign to a caller with a short
+		// deadline. A canceled dial says nothing about the node.
+		return !errors.Is(err, context.Canceled)
 	}
 	var netErr net.Error
 	return errors.As(err, &netErr) && !isContextError(err)
@@ -2913,6 +2916,10 @@ func (c *ClusterClient) loadState(ctx context.Context) (*clusterState, error) {
 			errors.Is(shardsErr, io.EOF) || errors.Is(shardsErr, io.ErrUnexpectedEOF) ||
 			errors.Is(shardsErr, io.ErrClosedPipe) || errors.Is(shardsErr, net.ErrClosed) || errors.Is(shardsErr, pool.ErrClosed) ||
 			errors.Is(shardsErr, pool.ErrPoolTimeout) || errors.Is(shardsErr, pool.ErrPoolExhausted)
+		if !transportErr {
+			// The node answered, maybe over a connection that was already open.
+			node.unreachable.Store(false)
+		}
 		if shardsErr == nil {
 			state, stateErr := newClusterStateFromShards(
 				c.nodes,
