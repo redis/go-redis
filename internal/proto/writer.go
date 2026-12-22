@@ -221,13 +221,18 @@ func (w *Writer) WriteArg(v interface{}) error {
 	}
 }
 
-// MarshalBinary returns the bytes WriteArg sends for v. A nil pointer is sent
-// as an empty string, like a nil *string: most MarshalBinary methods panic on
-// a nil receiver.
-func MarshalBinary(v encoding.BinaryMarshaler) ([]byte, error) {
-	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Pointer && rv.IsNil() {
-		return nil, nil
-	}
+// MarshalBinary returns the bytes WriteArg sends for v. If v is a nil pointer
+// and its MarshalBinary panics, it is sent as an empty string, like a nil
+// *string. Any other panic is passed on.
+func MarshalBinary(v encoding.BinaryMarshaler) (b []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if rv := reflect.ValueOf(v); rv.Kind() != reflect.Pointer || !rv.IsNil() {
+				panic(r)
+			}
+			b, err = nil, nil
+		}
+	}()
 	return v.MarshalBinary()
 }
 

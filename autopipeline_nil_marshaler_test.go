@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// A nil pointer argument must be sized without calling its MarshalBinary,
-// which would panic and fail the command.
+// A nil pointer argument whose MarshalBinary panics must be sized as an empty
+// string, as the writer sends it, instead of failing the command.
 func TestCmdApproxBytesNilBinaryMarshaler(t *testing.T) {
 	ctx := context.Background()
 	want, err := cmdApproxBytesSafe(NewStatusCmd(ctx, "set", "k", ""))

@@ -3,6 +3,7 @@ package proto_test
 import (
 	"bytes"
 	"encoding"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
@@ -31,6 +32,19 @@ var _ encoding.BinaryMarshaler = (*MyType)(nil)
 
 func (t *MyType) MarshalBinary() ([]byte, error) {
 	return []byte("hello"), nil
+}
+
+// jsonType has a MarshalBinary that accepts a nil receiver.
+type jsonType struct{}
+
+func (t *jsonType) MarshalBinary() ([]byte, error) {
+	return json.Marshal(t)
+}
+
+type panicType struct{}
+
+func (*panicType) MarshalBinary() ([]byte, error) {
+	panic("boom")
 }
 
 var _ = Describe("WriteBuffer", func() {
@@ -202,6 +216,7 @@ var _ = Describe("WriteArg", func() {
 		(encoding.BinaryMarshaler)(nil):        "$0\r\n\r\n",
 		(*netip.Addr)(nil):                     "$0\r\n\r\n",
 		(*url.URL)(nil):                        "$0\r\n\r\n",
+		(*jsonType)(nil):                       "$4\r\nnull\r\n",
 	}
 
 	for arg, expect := range args {
@@ -212,4 +227,8 @@ var _ = Describe("WriteArg", func() {
 			Expect(buf.String()).To(Equal(expect))
 		})
 	}
+
+	It("should not hide a panic from a non-nil marshaler", func() {
+		Expect(func() { _ = wr.WriteArg(&panicType{}) }).To(PanicWith("boom"))
+	})
 })
