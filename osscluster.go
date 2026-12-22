@@ -4439,14 +4439,20 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...s
 		}
 	}
 
-	node, err := c.slotMasterNode(ctx, slot)
-	if err != nil {
-		return err
-	}
-
+	var node *clusterNode
+	var err error
 	for attempt := 0; attempt <= c.opt.MaxRedirects; attempt++ {
 		if attempt > 0 {
 			if err := internal.Sleep(ctx, c.retryBackoff(attempt)); err != nil {
+				return err
+			}
+		}
+		if node == nil {
+			node, err = c.slotMasterNode(ctx, slot)
+			if err != nil {
+				if c.reloadTopologyForRetry(ctx, err, attempt) {
+					continue
+				}
 				return err
 			}
 		}
@@ -4488,7 +4494,13 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...s
 			continue
 		}
 
+		c.reloadOnTransportError(err)
 		if shouldRetry(err, true) {
+			if isTransportError(err) {
+				// WATCH did not run. The slot may have a new owner after the
+				// reload, so do not stay on a node that stopped answering.
+				node = nil
+			}
 			continue
 		}
 
@@ -4560,6 +4572,9 @@ func (c *ClusterClient) pubSub() *PubSub {
 			}
 			cn, err := node.Client.newPubSubConn(ctx, node.Client.opt.Addr, channels, onInit...)
 			if err != nil {
+				// A client that only subscribes sends no command that could
+				// notice a failover.
+				c.reloadOnTransportError(err)
 				return nil, err
 			}
 			nodesMu.Lock()
