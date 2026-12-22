@@ -295,6 +295,15 @@ type Options struct {
 	// If nil, dial retry backoff is constant and equals DialerRetryTimeout (default: 100ms).
 	DialerRetryBackoff func(attempt int) time.Duration
 
+	// OnDial, when set, is called with the result of every dial attempt that was
+	// not cut short by its caller.
+	OnDial func(err error)
+
+	// EndpointRetired, when set, is asked before each dial retry. True ends the
+	// sequence: the endpoint is no longer in use, so the caller has to pick
+	// another one instead of waiting for the remaining attempts.
+	EndpointRetired func() bool
+
 	// Name is a unique identifier for this pool, used in metrics.
 	// Format: addr_uniqueID (e.g., "localhost:6379_a1b2c3d4")
 	Name string
@@ -827,6 +836,19 @@ func (p *ConnPool) DialExhaustion(ctx context.Context) *atomic.Bool {
 	return exhausted
 }
 
+type singleDialKey struct{}
+
+// WithSingleDial limits a connection acquisition to one dial attempt. It suits
+// callers that can ask another endpoint and must not wait for a dead one.
+func WithSingleDial(ctx context.Context) context.Context {
+	return context.WithValue(ctx, singleDialKey{}, true)
+}
+
+func isSingleDial(ctx context.Context) bool {
+	single, _ := ctx.Value(singleDialKey{}).(bool)
+	return single
+}
+
 func (p *ConnPool) markDialExhaustion(ctx context.Context) {
 	if exhausted := p.DialExhaustion(ctx); exhausted != nil {
 		exhausted.Store(true)
@@ -860,6 +882,9 @@ func (p *ConnPool) dialConn(ctx context.Context, pooled bool) (*Conn, error) {
 	if maxRetries <= 0 {
 		maxRetries = 5 // Default value
 	}
+	if isSingleDial(ctx) {
+		maxRetries = 1
+	}
 
 	var lastErr error
 	shouldLoop := true
@@ -881,6 +906,9 @@ func (p *ConnPool) dialConn(ctx context.Context, pooled bool) (*Conn, error) {
 		if cancel != nil {
 			cancel()
 		}
+		if p.cfg.OnDial != nil && (err == nil || ctx.Err() == nil) {
+			p.cfg.OnDial(err)
+		}
 		if err != nil {
 			lastErr = err
 			// Add backoff delay for retry attempts
@@ -893,6 +921,9 @@ func (p *ConnPool) dialConn(ctx context.Context, pooled bool) (*Conn, error) {
 					shouldLoop = false
 				case <-time.After(backoffDuration):
 					// Continue with retry
+				}
+				if p.cfg.EndpointRetired != nil && p.cfg.EndpointRetired() {
+					shouldLoop = false
 				}
 			}
 			continue
@@ -1415,6 +1446,9 @@ func (p *ConnPool) queuedNewConn(ctx context.Context, wait bool) (*Conn, error) 
 
 	// Don't apply DialTimeout via context here; dialConn applies DialTimeout per attempt.
 	base := context.Background()
+	if isSingleDial(ctx) {
+		base = WithSingleDial(base)
+	}
 	// A queued dial can lose a race to another worker that supplies an idle
 	// connection. Do not let a failed losing dial mark a successful Get.
 	var dialExhausted *atomic.Bool

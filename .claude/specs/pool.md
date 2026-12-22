@@ -59,6 +59,8 @@ There used to also be an atomic `Conn.closed` bool. It was removed in #3783 beca
 
 `DialerRetries` (default 5), `DialerRetryTimeout` (default 100ms), and the optional `DialerRetryBackoff` function shape retry behaviour. `DialTimeout` is applied **per attempt**: each retry gets a fresh window (#3705 — `fix(timeout): make dial timeout per-retry`). The caller's context deadline is honored only when it's tighter than the per-attempt budget. This prevents a long backoff from eating the next attempt's I/O time.
 
+A whole sequence against a host that is gone lasts `DialerRetries` × `DialTimeout`, 25 seconds by default. The cluster client cannot wait that long, so its node pools use two callbacks: `OnDial` reports every attempt as it ends, and `EndpointRetired` ends the sequence once the endpoint is no longer in use. `WithSingleDial` limits one acquisition to a single attempt, for callers that can ask another endpoint.
+
 If all attempts fail, `tryDial` keeps probing in the background once a second so the pool can recover without a foreground request having to retry the whole sequence.
 
 ---

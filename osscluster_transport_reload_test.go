@@ -22,7 +22,7 @@ import (
 // port left behind a replaced pod). The client gets read timeouts, not MOVED,
 // so it must reload the topology to find the new primary.
 func TestClusterTransportErrorReloadsTopology(t *testing.T) {
-	for _, mode := range []string{"single", "single-nopolicy", "pipeline", "txpipeline"} {
+	for _, mode := range []string{"single", "single-nopolicy", "pipeline", "txpipeline", "watch"} {
 		t.Run(mode, func(t *testing.T) {
 			var newGets atomic.Int32
 			newSrv := "127.0.0.1" + newOKTestServer(t, &newGets)
@@ -36,6 +36,12 @@ func TestClusterTransportErrorReloadsTopology(t *testing.T) {
 					_, _ = client.Pipelined(ctx, func(pipe Pipeliner) error { get = pipe.Get(ctx, "key"); return nil })
 				case "txpipeline":
 					_, _ = client.TxPipelined(ctx, func(pipe Pipeliner) error { get = pipe.Get(ctx, "key"); return nil })
+				case "watch":
+					get = NewStringCmd(ctx)
+					err := client.Watch(ctx, func(tx *Tx) error { get = tx.Get(ctx, "key"); return get.Err() }, "key")
+					if err != nil {
+						get.SetErr(err)
+					}
 				default:
 					get = client.Get(ctx, "key")
 				}
@@ -71,6 +77,10 @@ func TestIsTransportError(t *testing.T) {
 		{fmt.Errorf("wrapped: %w", io.ErrUnexpectedEOF), true},
 		{timeout, true},
 		{&net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}, true},
+		{&net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, true},
+		// DialTimeout ends a dial through its context.
+		{&net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded}, true},
+		{&net.OpError{Op: "dial", Net: "tcp", Err: context.Canceled}, false},
 		{proto.RedisError("CLUSTERDOWN The cluster is down"), false},
 		{pool.ErrPoolTimeout, false},
 		{context.Canceled, false},
@@ -161,7 +171,7 @@ func TestClusterDialFailureReloadsTopologyWithoutRedirects(t *testing.T) {
 	refused := ln.Addr().String()
 	_ = ln.Close()
 
-	for _, mode := range []string{"single", "single-nopolicy", "multislot"} {
+	for _, mode := range []string{"single", "single-nopolicy", "multislot", "watch", "subscribe"} {
 		t.Run(mode, func(t *testing.T) {
 			var loads atomic.Int32
 			client := NewClusterClient(&ClusterOptions{
@@ -178,10 +188,17 @@ func TestClusterDialFailureReloadsTopologyWithoutRedirects(t *testing.T) {
 			})
 			t.Cleanup(func() { _ = client.Close() })
 			ctx := context.Background()
-			if mode == "multislot" {
+			switch mode {
+			case "multislot":
 				client.SetCommandInfoResolver(NewCommandMetadataResolver())
 				err = client.Del(ctx, "a", "b").Err()
-			} else {
+			case "watch":
+				err = client.Watch(ctx, func(*Tx) error { return nil }, "key")
+			case "subscribe":
+				pubsub := client.Subscribe(ctx)
+				defer pubsub.Close()
+				err = pubsub.Subscribe(ctx, "key")
+			default:
 				err = client.Get(ctx, "key").Err()
 			}
 			if err == nil {
@@ -192,6 +209,64 @@ func TestClusterDialFailureReloadsTopologyWithoutRedirects(t *testing.T) {
 			}
 			if n := loads.Load(); n < 2 {
 				t.Fatalf("topology loads = %d after a dial failure, want >= 2", n)
+			}
+		})
+	}
+}
+
+// TestClusterPubSubMovesToNewPrimary covers a client that only subscribes:
+// its reconnects must find the new primary without the help of a command.
+func TestClusterPubSubMovesToNewPrimary(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := ln.Addr().String()
+	_ = ln.Close()
+	newSrv := "127.0.0.1" + newClusterCSCTestServer(t, func(cmd string) string {
+		switch cmd {
+		case "hello":
+			return "%0\r\n"
+		case "subscribe", "ssubscribe":
+			return fmt.Sprintf(">3\r\n$%d\r\n%s\r\n$3\r\nkey\r\n:1\r\n", len(cmd), cmd)
+		}
+		return "+OK\r\n"
+	})
+
+	for _, mode := range []string{"subscribe", "ssubscribe"} {
+		t.Run(mode, func(t *testing.T) {
+			var loads atomic.Int32
+			client := NewClusterClient(&ClusterOptions{
+				Protocol:                 3,
+				DisableIdentity:          true,
+				MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
+				ClusterSlots: func(context.Context) ([]ClusterSlot, error) {
+					addr := newSrv
+					if loads.Add(1) == 1 {
+						addr = refused
+					}
+					return []ClusterSlot{{Start: 0, End: 16383, Nodes: []ClusterNode{{Addr: addr}}}}, nil
+				},
+			})
+			t.Cleanup(func() { _ = client.Close() })
+			ctx := context.Background()
+			subscribe := client.Subscribe
+			if mode == "ssubscribe" {
+				subscribe = client.SSubscribe
+			}
+			pubsub := subscribe(ctx, "key")
+			defer pubsub.Close()
+			for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				msg, err := pubsub.ReceiveTimeout(ctx, time.Second)
+				if err == nil {
+					if sub, ok := msg.(*Subscription); !ok || sub.Kind != mode {
+						t.Fatalf("received %v, want a %s confirmation", msg, mode)
+					}
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("not subscribed on the new primary: %v (topology loads: %d)", err, loads.Load())
+				}
 			}
 		})
 	}

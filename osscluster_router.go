@@ -438,7 +438,7 @@ func (c *ClusterClient) executeMultiSlotCommand(
 			continue
 		}
 
-		c.reloadOnTransportError(lastErr)
+		c.reloadOnTransportError(node, lastErr)
 		if shouldRetry(lastErr, cmd.readTimeout() == nil) && !cmd.NoRetry() {
 			if attempt > 0 {
 				node.MarkAsFailing()
@@ -687,7 +687,7 @@ func (c *ClusterClient) executeParallelTarget(
 			return lastErr
 		}
 		// process returns fan-out errors before its own reload, so reload here.
-		c.reloadOnTransportError(lastErr)
+		c.reloadOnTransportError(node, lastErr)
 		if !shouldRetry(lastErr, cmd.readTimeout() == nil) || cmd.NoRetry() {
 			return lastErr
 		}

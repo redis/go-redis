@@ -287,6 +287,11 @@ type ClusterOptions struct {
 	CommandMetadata   *CommandMetadataConfig
 	cscMetadataSource *commandMetadataStore
 
+	// onNodeDialError and nodeRetired connect the pools of every node to the
+	// topology of the client. Set by NewClusterClient.
+	onNodeDialError func(*clusterNode)
+	nodeRetired     func(*clusterNode) bool
+
 	// ShardPicker is used to pick a shard when the request_policy is
 	// ReqDefault and the command has no keys.
 	ShardPicker routing.ShardPicker
@@ -683,6 +688,10 @@ type clusterNode struct {
 	failing    atomic.Uint32
 	loaded     atomic.Uint32
 
+	// unreachable is set by a transport error and cleared by the next
+	// successful dial or topology reply. Topology reloads ask such a node last.
+	unreachable atomic.Bool
+
 	// last time the latency measurement was performed for the node, stored in nanoseconds from epoch
 	lastLatencyMeasurement atomic.Int64
 }
@@ -710,9 +719,19 @@ func newClusterNodeWithNodeAddress(clOpt *ClusterOptions, addr, nodeAddress stri
 	if opt.MaxRetryBackoff == 0 {
 		opt.MaxRetryBackoff = -1
 	}
-	node := clusterNode{
-		Client: clOpt.NewClient(opt),
+	node := &clusterNode{}
+	// The pools may dial before NewClient returns, so these callbacks must not
+	// use node.Client.
+	opt.onDial = func(err error) {
+		node.unreachable.Store(err != nil)
+		if err != nil && clOpt.onNodeDialError != nil {
+			clOpt.onNodeDialError(node)
+		}
 	}
+	if clOpt.nodeRetired != nil {
+		opt.endpointRetired = func() bool { return clOpt.nodeRetired(node) }
+	}
+	node.Client = clOpt.NewClient(opt)
 	if node.Client.csc != nil && !node.Client.opt.cscPresenceOnly {
 		// The factory discarded the node policy; do not enable unsafe negative caching.
 		node.Client.disableCSCServing(context.Background(), "node factory discarded CSC options")
@@ -720,7 +739,7 @@ func newClusterNodeWithNodeAddress(clOpt *ClusterOptions, addr, nodeAddress stri
 	}
 
 	node.latency.Store(unmeasuredNodeLatencyMicros)
-	return &node
+	return node
 }
 
 func (n *clusterNode) String() string {
@@ -1079,6 +1098,19 @@ func (c *clusterState) declaredSlaves() []*clusterNode {
 func (c *clusterState) nodeOnline(node *clusterNode) bool {
 	health, known := c.health[node]
 	return !known || health == "online"
+}
+
+// retired reports whether commands sent to node can go to another node now:
+// this topology does not list node, lists it as an unavailable replica, or
+// has a new owner for its slots. The unavailable owner of slots that nobody
+// took over yet is not retired, and neither is a node known only from a
+// redirect (generation 0).
+func (c *clusterState) retired(node *clusterNode) bool {
+	generation := node.Generation()
+	if generation == 0 {
+		return false
+	}
+	return generation < c.generation || (!c.nodeOnline(node) && !slices.Contains(c.allMasters, node))
 }
 
 func (c *clusterState) requireOnline(nodes []*clusterNode) error {
@@ -2064,6 +2096,12 @@ func (c *clusterStateHolder) LazyReload() {
 	}()
 }
 
+// retired reports whether the current topology has retired node.
+func (c *clusterStateHolder) retired(node *clusterNode) bool {
+	state, _ := c.state.Load().(*clusterState)
+	return state != nil && state.retired(node)
+}
+
 func (c *clusterStateHolder) Get(ctx context.Context) (*clusterState, error) {
 	v := c.state.Load()
 	if v == nil {
@@ -2205,6 +2243,15 @@ func NewClusterClient(opt *ClusterOptions) *ClusterClient {
 	})
 	runtime.AddCleanup(c.selfRef, func(store *commandMetadataStore) { store.signalStop() }, c.cmdMeta)
 	opt.cscMetadataSource = c.cmdMeta
+	opt.onNodeDialError = func(node *clusterNode) {
+		if owner := clusterOwner.Value(); owner != nil {
+			owner.onNodeDialError(node)
+		}
+	}
+	opt.nodeRetired = func(node *clusterNode) bool {
+		owner := clusterOwner.Value()
+		return owner != nil && owner.state.retired(node)
+	}
 	// Node callbacks remain dormant until a dynamic resolver requests live metadata.
 	c.nodes.onServerHello = c.cmdMeta.onClusterServerHelloReply
 	c.state.beforeReload = func(_, _ *clusterState) {
@@ -2363,6 +2410,11 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 			if err := internal.Sleep(ctx, c.retryBackoff(attempt)); err != nil {
 				return err
 			}
+		}
+
+		if attempt > 0 && node != nil && !moved && !ask && c.state.retired(node) {
+			// A reload during the backoff found another owner.
+			node = nil
 		}
 
 		if node == nil && needsInitialNode {
@@ -2533,7 +2585,7 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 		}
 
 		// Reload even when the command is not replayed (NoRetry, blocking).
-		c.reloadOnTransportError(lastErr)
+		c.reloadOnTransportError(node, lastErr)
 		if shouldRetry(lastErr, cmd.readTimeout() == nil) && !cmd.NoRetry() {
 			// First retry the same node.
 			if attempt == 0 {
@@ -2557,9 +2609,24 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 // (timeout, EOF, reset). A failed-over primary behind a proxy or load balancer
 // can keep accepting connections without answering, so it never sends MOVED;
 // only a reload finds the new primary. Other errors (Redis, context, pool
-// timeout, hook errors) do not trigger a reload.
-func (c *ClusterClient) reloadOnTransportError(err error) {
+// timeout, hook errors) do not trigger a reload. node is the node that failed,
+// or nil if the caller does not know it.
+func (c *ClusterClient) reloadOnTransportError(node *clusterNode, err error) {
 	if isTransportError(err) {
+		if node != nil {
+			node.unreachable.Store(true)
+		}
+		c.state.LazyReload()
+	}
+}
+
+// onNodeDialError schedules a topology reload after a failed dial attempt. A
+// host that is gone never sends MOVED, and a caller with a deadline gives up
+// before the dial sequence ends, so the attempt itself has to ask for the
+// reload. A node the topology no longer routes to needs none.
+func (c *ClusterClient) onNodeDialError(node *clusterNode) {
+	state, _ := c.state.state.Load().(*clusterState)
+	if state != nil && !state.retired(node) {
 		c.state.LazyReload()
 	}
 }
@@ -2569,6 +2636,12 @@ func (c *ClusterClient) reloadOnTransportError(err error) {
 func isTransportError(err error) bool {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
+	}
+	if isDialError(err) {
+		// A dial that ran out of time counts, also when the limit is the
+		// caller's: a lost host gives no other sign to a caller with a short
+		// deadline. A canceled dial says nothing about the node.
+		return !errors.Is(err, context.Canceled)
 	}
 	var netErr net.Error
 	return errors.As(err, &netErr) && !isContextError(err)
@@ -2782,16 +2855,25 @@ func (c *ClusterClient) loadState(ctx context.Context) (*clusterState, error) {
 		return nil, err
 	}
 	rand.Shuffle(len(addrs), func(i, j int) { addrs[i], addrs[j] = addrs[j], addrs[i] })
+	dialCtx := ctx
 	if current := c.state.state.Load(); current != nil {
+		if len(addrs) > 1 {
+			// Another node can answer: do not spend a whole dial sequence on
+			// one that is gone.
+			dialCtx = pool.WithSingleDial(ctx)
+		}
 		state := current.(*clusterState)
 		online := make(map[string]bool, len(state.Masters)+len(state.Slaves))
 		for _, nodes := range [][]*clusterNode{state.Masters, state.Slaves} {
 			for _, node := range nodes {
-				online[node.Client.opt.Addr] = true
+				if !node.unreachable.Load() {
+					online[node.Client.opt.Addr] = true
+				}
 			}
 		}
 		// Keep every seed as a fallback, but avoid waiting for a node already
-		// reported unavailable before trying known online endpoints.
+		// reported unavailable, or that just stopped answering, before trying
+		// known online endpoints.
 		preferred := 0
 		for i, addr := range addrs {
 			if online[addr] {
@@ -2827,13 +2909,17 @@ func (c *ClusterClient) loadState(ctx context.Context) (*clusterState, error) {
 			continue
 		}
 
-		shards, shardsErr := node.Client.ClusterShards(ctx).Result()
+		shards, shardsErr := node.Client.ClusterShards(dialCtx).Result()
 		var netErr net.Error
 		_, timeout := isTimeoutError(shardsErr)
 		transportErr := timeout || errors.As(shardsErr, &netErr) || isContextError(shardsErr) ||
 			errors.Is(shardsErr, io.EOF) || errors.Is(shardsErr, io.ErrUnexpectedEOF) ||
 			errors.Is(shardsErr, io.ErrClosedPipe) || errors.Is(shardsErr, net.ErrClosed) || errors.Is(shardsErr, pool.ErrClosed) ||
 			errors.Is(shardsErr, pool.ErrPoolTimeout) || errors.Is(shardsErr, pool.ErrPoolExhausted)
+		if !transportErr {
+			// The node answered, maybe over a connection that was already open.
+			node.unreachable.Store(false)
+		}
 		if shardsErr == nil {
 			state, stateErr := newClusterStateFromShards(
 				c.nodes,
@@ -2851,6 +2937,7 @@ func (c *ClusterClient) loadState(ctx context.Context) (*clusterState, error) {
 		}
 		if transportErr {
 			// A connection failure will also affect SLOTS; try another node.
+			node.unreachable.Store(true)
 			if firstErr == nil {
 				firstErr = shardsErr
 			}
@@ -2859,7 +2946,7 @@ func (c *ClusterClient) loadState(ctx context.Context) (*clusterState, error) {
 
 		// Fall back for older servers, ACL restrictions, or an unusable SHARDS
 		// reply, including unknown health values in compatible implementations.
-		slots, slotsErr := node.Client.ClusterSlots(ctx).Result()
+		slots, slotsErr := node.Client.ClusterSlots(dialCtx).Result()
 		if slotsErr == nil {
 			return newClusterState(c.nodes, slots, addr)
 		}
@@ -3546,10 +3633,10 @@ func (c *ClusterClient) processPipelineNode(
 					}
 				}
 			} else {
-				if !isContextError(err) {
+				if isDialError(err) || !isContextError(err) {
 					node.MarkAsFailing()
 				}
-				c.reloadOnTransportError(err)
+				c.reloadOnTransportError(node, err)
 				_ = c.mapCmdsByNodeInView(ctx, failedCmds, cmds, route)
 			}
 			setCmdsErr(cmds, err)
@@ -3611,7 +3698,7 @@ func (c *ClusterClient) processPipelineNodeConn(
 		if isBadConn(err, false, node.Client.getAddr()) {
 			node.MarkAsFailing()
 		}
-		c.reloadOnTransportError(err)
+		c.reloadOnTransportError(node, err)
 		if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) {
 			_ = c.mapCmdsByNodeInView(ctx, failedCmds, cmds, route)
 		}
@@ -3627,7 +3714,7 @@ func (c *ClusterClient) processPipelineNodeConn(
 			if isBadConn(err, false, node.Client.getAddr()) {
 				node.MarkAsFailing()
 			}
-			c.reloadOnTransportError(err)
+			c.reloadOnTransportError(node, err)
 			if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) {
 				_ = c.mapCmdsByNodeInView(ctx, failedCmds, cmds, route)
 			}
@@ -3702,7 +3789,7 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 	for i, cmd := range cmds {
 		if flags != nil && flags[i] != 0 {
 			if err := node.Client.readCSCPipelinePrefix(ctx, cn, rd); err != nil {
-				c.reloadOnTransportError(err)
+				c.reloadOnTransportError(node, err)
 				setCmdsErr(cmds[i:], err)
 				return err
 			}
@@ -3740,7 +3827,7 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 		if c.opt.ReadOnly && isBadConn(err, false, node.Client.getAddr()) {
 			node.MarkAsFailing()
 		}
-		c.reloadOnTransportError(err)
+		c.reloadOnTransportError(node, err)
 
 		if !isRedisError(err) {
 			if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) {
@@ -4013,6 +4100,10 @@ func (c *ClusterClient) processTxPipeline(ctx context.Context, cmds []Cmder) (re
 			// slot is still importing). ASKING is harmless if the migration
 			// has since completed, since the flag is only consulted for
 			// importing slots.
+			if outcome.kind == txRetryConn && !asking && c.state.retired(node) {
+				// A reload found another owner while this one did not answer.
+				node = nil
+			}
 		case txFatal:
 			// Mark every queued-but-never-executed command with the abort
 			// error; the command that triggered EXECABORT already has its
@@ -4173,7 +4264,7 @@ func (c *ClusterClient) processTxPipelineNode(
 		})
 		if !entered && err != nil {
 			// Connection acquisition failed — fn never ran.
-			if dialExhausted != nil && dialExhausted.Load() {
+			if dialExhausted != nil && dialExhausted.Load() && !c.state.retired(node) {
 				outcome = &txOutcome{kind: txFatal, err: err}
 			} else if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) {
 				outcome = &txOutcome{kind: txRetryConn, err: err}
@@ -4194,7 +4285,7 @@ func (c *ClusterClient) processTxPipelineNode(
 	if outcome == nil {
 		outcome = &txOutcome{kind: txFatal, err: fmt.Errorf("redis: tx pipeline produced no outcome")}
 	}
-	c.reloadOnTransportError(outcome.err)
+	c.reloadOnTransportError(node, outcome.err)
 	return outcome
 }
 
@@ -4439,14 +4530,20 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...s
 		}
 	}
 
-	node, err := c.slotMasterNode(ctx, slot)
-	if err != nil {
-		return err
-	}
-
+	var node *clusterNode
+	var err error
 	for attempt := 0; attempt <= c.opt.MaxRedirects; attempt++ {
 		if attempt > 0 {
 			if err := internal.Sleep(ctx, c.retryBackoff(attempt)); err != nil {
+				return err
+			}
+		}
+		if node == nil {
+			node, err = c.slotMasterNode(ctx, slot)
+			if err != nil {
+				if c.reloadTopologyForRetry(ctx, err, attempt) {
+					continue
+				}
 				return err
 			}
 		}
@@ -4488,7 +4585,13 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...s
 			continue
 		}
 
+		c.reloadOnTransportError(node, err)
 		if shouldRetry(err, true) {
+			if isTransportError(err) {
+				// WATCH did not run. The slot may have a new owner after the
+				// reload, so do not stay on a node that stopped answering.
+				node = nil
+			}
 			continue
 		}
 
@@ -4560,6 +4663,9 @@ func (c *ClusterClient) pubSub() *PubSub {
 			}
 			cn, err := node.Client.newPubSubConn(ctx, node.Client.opt.Addr, channels, onInit...)
 			if err != nil {
+				// A client that only subscribes sends no command that could
+				// notice a failover.
+				c.reloadOnTransportError(node, err)
 				return nil, err
 			}
 			nodesMu.Lock()
