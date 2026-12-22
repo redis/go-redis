@@ -537,6 +537,15 @@ func (r *Reader) readStringReply(line []byte) (string, error) {
 		return "", err
 	}
 
+	if total, ok := bulkTotal(n); ok && total <= r.rd.Buffered() {
+		// The payload and CRLF are already buffered. Copy just the payload
+		// into an owned string before the reader can reuse its buffer.
+		b, _ := r.rd.Peek(n)
+		s := string(b)
+		_, _ = r.rd.Discard(total)
+		return s, nil
+	}
+
 	b, err := r.readBulkBody(n)
 	if err != nil {
 		return "", err
