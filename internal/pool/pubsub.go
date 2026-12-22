@@ -101,6 +101,17 @@ func (p *PubSubPool) UntrackConn(cn *Conn) {
 	atomic.AddUint32(&p.stats.Untracked, 1)
 }
 
+// Filter closes the tracked connections for which fn returns true. The PubSub
+// of a closed connection fails its next read, untracks it and reconnects.
+func (p *PubSubPool) Filter(fn func(*Conn) bool) {
+	p.activeConns.Range(func(_, value interface{}) bool {
+		if cn := value.(*Conn); fn(cn) {
+			_ = cn.Close()
+		}
+		return true
+	})
+}
+
 func (p *PubSubPool) Close() error {
 	p.closed.Store(true)
 	livePoolsMu.Lock()

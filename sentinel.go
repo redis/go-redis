@@ -833,6 +833,15 @@ func NewFailoverClient(failoverOpt *FailoverOptions) *Client {
 				return cn.RemoteAddr().String() != addr
 			})
 		}
+		// Pub/Sub connections are tracked apart. If the old master is lost or
+		// cut off, nothing else closes them: the subscriber would wait there for
+		// messages that are published on the new one. A ReplicaOnly client is
+		// subscribed on a replica, which follows the new master.
+		if !failoverOpt.ReplicaOnly {
+			rdb.pubSubPool.Filter(func(cn *pool.Conn) bool {
+				return cn.RemoteAddr().String() != addr
+			})
+		}
 	}
 	failover.mu.Unlock()
 
