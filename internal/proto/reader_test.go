@@ -182,6 +182,20 @@ func BenchmarkReader_ReadString_64B(b *testing.B)   { benchmarkReadString(b, 64)
 func BenchmarkReader_ReadString_4KiB(b *testing.B)  { benchmarkReadString(b, 4*1024) }
 func BenchmarkReader_ReadString_64KiB(b *testing.B) { benchmarkReadString(b, 64*1024) }
 
+func BenchmarkReader_WideBulkReply(b *testing.B) {
+	// A 105-field HMGET reply with missing, empty, flag, and fixed-width values.
+	const fields = "_\r\n$0\r\n\r\n$1\r\n1\r\n$8\r\nabcdefgh\r\n$16\r\n9007199254740993\r\n"
+	frame := []byte("*105\r\n" + strings.Repeat(fields, 21))
+	r := proto.NewReader(&loopFrameReader{frame: frame})
+	b.SetBytes(int64(len(frame)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if values, err := r.ReadSlice(); err != nil || len(values) != 105 {
+			b.Fatalf("ReadSlice: got %d fields, err=%v", len(values), err)
+		}
+	}
+}
+
 func benchmarkParseReply(b *testing.B, reply string, wanterr bool) {
 	buf := new(bytes.Buffer)
 	for i := 0; i < b.N; i++ {
@@ -616,6 +630,46 @@ func TestReadStringStillReadsABulkBody(t *testing.T) {
 	}
 	if got != "hello" {
 		t.Fatalf("ReadString = %q, want %q", got, "hello")
+	}
+}
+
+func TestReadStringBufferedBulkOwnership(t *testing.T) {
+	const value = "a\x00b\r\nc\xffxyz"
+	const frame = "$10\r\n" + value + "\r\n"
+	// Split the CRLF, fit the frame exactly, or buffer both replies.
+	for _, size := range []int{len(frame) - 1, len(frame), 64} {
+		r := proto.NewReaderSize(strings.NewReader(frame+"+0123456789abc\r\n"), size)
+		got, err := r.ReadString()
+		if err != nil {
+			t.Fatalf("buffer %d: ReadString: %v", size, err)
+		}
+		if next, err := r.ReadString(); err != nil || next != "0123456789abc" {
+			t.Fatalf("buffer %d: next reply = %q, %v", size, next, err)
+		}
+		if got != value {
+			t.Fatalf("buffer %d: retained %q, want %q", size, got, value)
+		}
+	}
+}
+
+func TestReadStringTruncatedBulkTerminator(t *testing.T) {
+	for _, frame := range []string{"$0\r\n\r", "$3\r\nabc", "$3\r\nabc\r"} {
+		r := proto.NewReader(strings.NewReader(frame))
+		if got, err := r.ReadString(); err != io.ErrUnexpectedEOF {
+			t.Fatalf("%q: ReadString = %q, %v, want unexpected EOF", frame, got, err)
+		}
+	}
+}
+
+func TestReadStringBufferedEmptyBulkAllocs(t *testing.T) {
+	r := proto.NewReader(&loopFrameReader{frame: []byte("$0\r\n\r\n")})
+	allocs := testing.AllocsPerRun(100, func() {
+		if got, err := r.ReadString(); err != nil || got != "" {
+			t.Fatalf("ReadString = %q, %v", got, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("buffered empty bulk string: %.0f allocs/op, want 0", allocs)
 	}
 }
 
