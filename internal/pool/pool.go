@@ -601,8 +601,7 @@ func (p *ConnPool) checkMinIdleConns() {
 				}()
 				defer func() {
 					if err := recover(); err != nil {
-						p.poolSize.Add(-1)
-						p.idleConnsLen.Add(-1)
+						p.cancelIdleConnReservation()
 
 						p.freeTurn()
 						internal.Logger.Printf(context.Background(), "addIdleConn panic: %+v", err)
@@ -612,8 +611,7 @@ func (p *ConnPool) checkMinIdleConns() {
 				err := p.addIdleConn()
 				added = err == nil
 				if err != nil && err != ErrClosed {
-					p.poolSize.Add(-1)
-					p.idleConnsLen.Add(-1)
+					p.cancelIdleConnReservation()
 				}
 				p.freeTurn()
 			}()
@@ -632,6 +630,17 @@ func (p *ConnPool) checkMinIdleConns() {
 
 		// Otherwise, loop again to handle the new requests
 	}
+}
+
+// cancelIdleConnReservation releases the counters checkMinIdleConns reserved
+// for a failed dial. Close() already reset them if the pool is closed.
+func (p *ConnPool) cancelIdleConnReservation() {
+	p.connsMu.Lock()
+	if !p.closed() {
+		p.poolSize.Add(-1)
+		p.idleConnsLen.Add(-1)
+	}
+	p.connsMu.Unlock()
 }
 
 // addIdleConn is called with a dial slot already held by checkMinIdleConns.

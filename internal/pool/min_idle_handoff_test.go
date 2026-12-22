@@ -2,9 +2,11 @@ package pool
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 )
 
 func TestMinIdleCheckConcurrentRaise(t *testing.T) {
@@ -41,4 +43,28 @@ func TestMinIdleCheckConcurrentRaise(t *testing.T) {
 			t.Fatalf("iteration %d: concurrent raise lost its refill request", i)
 		}
 	}
+}
+
+func TestMinIdleDialFailureAfterClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{}, 2)
+		release := make(chan struct{})
+		p := NewConnPool(&Options{
+			PoolSize: 8, MinIdleConns: 2, MaxConcurrentDials: 2, DialerRetries: 1,
+			Dialer: func(context.Context) (net.Conn, error) {
+				started <- struct{}{}
+				<-release
+				return nil, errors.New("dial failed")
+			},
+		})
+		<-started
+		<-started
+		_ = p.Close()
+		close(release)
+		synctest.Wait()
+
+		if idle, size := p.IdleLen(), p.poolSize.Load(); idle != 0 || size != 0 {
+			t.Fatalf("IdleLen = %d, poolSize = %d after Close, want 0", idle, size)
+		}
+	})
 }
