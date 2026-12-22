@@ -692,7 +692,7 @@ func (c cmdable) JSONSetWithArgs(ctx context.Context, key, path string, value in
 	}
 	cmd := NewStatusCmd(ctx, args...)
 	if err != nil {
-		cmd.SetErr(err)
+		c.processClientError(ctx, cmd, err)
 	} else {
 		_ = c(ctx, cmd)
 	}

@@ -42,7 +42,7 @@ func (c cmdable) GeoRadius(
 ) *GeoLocationCmd {
 	cmd := NewGeoLocationCmd(ctx, query, "georadius_ro", key, longitude, latitude)
 	if query.Store != "" || query.StoreDist != "" {
-		cmd.SetErr(errors.New("GeoRadius does not support Store or StoreDist"))
+		c.processClientError(ctx, cmd, errors.New("GeoRadius does not support Store or StoreDist"))
 		return cmd
 	}
 	_ = c(ctx, cmd)
@@ -56,7 +56,7 @@ func (c cmdable) GeoRadiusStore(
 	args := geoLocationArgs(query, "georadius", key, longitude, latitude)
 	cmd := NewIntCmd(ctx, args...)
 	if query.Store == "" && query.StoreDist == "" {
-		cmd.SetErr(errors.New("GeoRadiusStore requires Store or StoreDist"))
+		c.processClientError(ctx, cmd, errors.New("GeoRadiusStore requires Store or StoreDist"))
 		return cmd
 	}
 	_ = c(ctx, cmd)
@@ -72,7 +72,7 @@ func (c cmdable) GeoRadiusByMember(
 ) *GeoLocationCmd {
 	cmd := NewGeoLocationCmd(ctx, query, "georadiusbymember_ro", key, member)
 	if query.Store != "" || query.StoreDist != "" {
-		cmd.SetErr(errors.New("GeoRadiusByMember does not support Store or StoreDist"))
+		c.processClientError(ctx, cmd, errors.New("GeoRadiusByMember does not support Store or StoreDist"))
 		return cmd
 	}
 	_ = c(ctx, cmd)
@@ -86,7 +86,7 @@ func (c cmdable) GeoRadiusByMemberStore(
 	args := geoLocationArgs(query, "georadiusbymember", key, member)
 	cmd := NewIntCmd(ctx, args...)
 	if query.Store == "" && query.StoreDist == "" {
-		cmd.SetErr(errors.New("GeoRadiusByMemberStore requires Store or StoreDist"))
+		c.processClientError(ctx, cmd, errors.New("GeoRadiusByMemberStore requires Store or StoreDist"))
 		return cmd
 	}
 	_ = c(ctx, cmd)

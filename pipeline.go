@@ -57,6 +57,7 @@ type Pipeline struct {
 
 	exec pipelineExecer
 	cmds []Cmder
+	tx   bool
 }
 
 func (c *Pipeline) init() {
@@ -73,10 +74,10 @@ func (c *Pipeline) Len() int {
 func (c *Pipeline) Do(ctx context.Context, args ...interface{}) *Cmd {
 	cmd := NewCmd(ctx, args...)
 	if len(args) == 0 {
-		cmd.SetErr(errors.New("redis: please enter the command to be executed"))
-		return cmd
+		c.processClientError(ctx, cmd, errors.New("redis: please enter the command to be executed"))
+	} else {
+		_ = c.Process(ctx, cmd)
 	}
-	_ = c.Process(ctx, cmd)
 	return cmd
 }
 
@@ -118,9 +119,37 @@ func (c *Pipeline) Exec(ctx context.Context) ([]Cmder, error) {
 	cmds := c.cmds
 	c.cmds = nil
 
+	firstClientError := -1
+	valid := make([]Cmder, 0, len(cmds))
+	for i, cmd := range cmds {
+		if cmd.isClientError() {
+			if firstClientError == -1 {
+				firstClientError = i
+			}
+			continue
+		}
+		valid = append(valid, cmd)
+	}
+	if firstClientError == -1 {
+		// Public pipeline commands are uncached. Do not pass an Exec mark to
+		// internal connection initialization or Cluster topology queries.
+		return cmds, c.exec(cscUnmarkedContext(ctx), cmds)
+	}
+	if c.tx || len(valid) == 0 {
+		err := cmds[firstClientError].rawErr()
+		if c.tx {
+			setCmdsErr(cmds, err)
+		}
+		return cmds, err
+	}
+
 	// Public pipeline commands are uncached. Do not pass an Exec mark to
 	// internal connection initialization or Cluster topology queries.
-	return cmds, c.exec(cscUnmarkedContext(ctx), cmds)
+	execErr := c.exec(cscUnmarkedContext(ctx), valid)
+	if err := cmdsFirstErr(cmds); err != nil {
+		return cmds, err
+	}
+	return cmds, execErr
 }
 
 func (c *Pipeline) Pipelined(ctx context.Context, fn func(Pipeliner) error) ([]Cmder, error) {

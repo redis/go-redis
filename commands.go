@@ -304,6 +304,12 @@ var (
 
 type cmdable func(ctx context.Context, cmd Cmder) error
 
+func (c cmdable) processClientError(ctx context.Context, cmd Cmder, err error) {
+	cmd.SetErr(err)
+	cmd.markClientError()
+	_ = c(ctx, cmd)
+}
+
 type statefulCmdable func(ctx context.Context, cmd Cmder) error
 
 //------------------------------------------------------------------------------
@@ -642,7 +648,7 @@ func (c cmdable) ClientTrackingOn(ctx context.Context, opt *ClientTrackingOption
 	if opt != nil {
 		if err := validateClientTrackingOptions(opt); err != nil {
 			cmd := NewStatusCmd(ctx, args...)
-			cmd.SetErr(err)
+			c.processClientError(ctx, cmd, err)
 			return cmd
 		}
 		args = appendClientTrackingOptions(args, opt)
@@ -914,7 +920,7 @@ func (c cmdable) MemoryUsage(ctx context.Context, key string, samples ...int) *I
 	if len(samples) > 0 {
 		if len(samples) != 1 {
 			cmd := NewIntCmd(ctx)
-			cmd.SetErr(errors.New("MemoryUsage expects single sample count"))
+			c.processClientError(ctx, cmd, errors.New("MemoryUsage expects single sample count"))
 			return cmd
 		}
 		args = append(args, "SAMPLES", samples[0])
@@ -955,7 +961,7 @@ func (c *ModuleLoadexConfig) toArgs() []interface{} {
 func (c cmdable) ModuleLoadex(ctx context.Context, conf *ModuleLoadexConfig) *StringCmd {
 	if conf == nil {
 		cmd := NewStringCmd(ctx)
-		cmd.SetErr(errors.New("redis: ModuleLoadex nil config"))
+		c.processClientError(ctx, cmd, errors.New("redis: ModuleLoadex nil config"))
 		return cmd
 	}
 	cmd := NewStringCmd(ctx, conf.toArgs()...)
