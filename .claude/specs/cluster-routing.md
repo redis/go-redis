@@ -160,6 +160,7 @@ Two history points:
 
 - `MOVED` errors (canonical case).
 - A `CLUSTER SHARDS` owner reported as `fail` or `loading` when routing needs it.
+- Transport errors (refused dial, timeout, EOF, reset) of a command, pipeline, transaction or `Watch`, or while connecting for Pub/Sub. A dead node never sends `MOVED`.
 - Periodic refresh.
 - `SMIGRATED` notifications from the maintenance-notifications subsystem (it can target a partial reload by passing the affected slot ranges).
 
