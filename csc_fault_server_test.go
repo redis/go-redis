@@ -38,6 +38,7 @@ type cscFaultServer struct {
 
 	mu       sync.Mutex
 	kv       map[string]string
+	lists    map[string][]string
 	armed    map[string]map[*faultConn]struct{}
 	conns    []*faultConn
 	holdReq  []faultGate
@@ -128,6 +129,7 @@ func newCSCFaultServer(t testing.TB) *cscFaultServer {
 	s := &cscFaultServer{
 		t: t, ln: ln, addr: ln.Addr().String(),
 		kv:    make(map[string]string),
+		lists: make(map[string][]string),
 		armed: make(map[string]map[*faultConn]struct{}),
 	}
 	s.wg.Add(1)
@@ -426,11 +428,28 @@ func (s *cscFaultServer) execLocked(fc *faultConn, args []string, self *[]faultF
 				delete(s.kv, k)
 				n++
 			}
+			if _, ok := s.lists[k]; ok {
+				delete(s.lists, k)
+				n++
+			}
 			s.invalidateLocked(fc, k, self)
 		}
 		return ":" + strconv.Itoa(n) + "\r\n"
+	case "rpush":
+		s.lists[args[1]] = append(s.lists[args[1]], args[2:]...)
+		s.invalidateLocked(fc, args[1], self)
+		return ":" + strconv.Itoa(len(s.lists[args[1]])) + "\r\n"
+	case "lrange": // whole list only (LRANGE k 0 -1)
+		l := s.lists[args[1]]
+		s.armLocked(fc, args[1])
+		out := "*" + strconv.Itoa(len(l)) + "\r\n"
+		for _, v := range l {
+			out += respBulk(v)
+		}
+		return out
 	case "flushdb", "flushall":
 		s.kv = make(map[string]string)
+		s.lists = make(map[string][]string)
 		s.armed = make(map[string]map[*faultConn]struct{})
 		null := []byte(">2\r\n" + respBulk("invalidate") + "_\r\n")
 		// Redis sends the flush push to every tracking conn at once; the
