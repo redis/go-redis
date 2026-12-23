@@ -133,7 +133,21 @@ func (s StructValue) decode(field *structField, v reflect.Value, value string) e
 			// Copy: both contracts allow decoding in place, so the bytes must
 			// not alias value's backing array (internal/proto.Scan copies
 			// before UnmarshalBinary for the same reason).
-			return scan.UnmarshalText([]byte(value))
+			err := scan.UnmarshalText([]byte(value))
+			if err == nil {
+				return nil
+			}
+			// HSET stores a value that implements encoding.BinaryMarshaler
+			// (e.g. netip.Addr) in its MarshalBinary form (proto.Writer),
+			// which UnmarshalText may reject. Text is still tried first, so
+			// every value that scanned before scans the same way. If
+			// UnmarshalBinary fails too, the UnmarshalText error is returned.
+			nv := reflect.New(v.Type().Elem())
+			if bu, ok := nv.Interface().(encoding.BinaryUnmarshaler); ok && bu.UnmarshalBinary([]byte(value)) == nil {
+				v.Elem().Set(nv.Elem())
+				return nil
+			}
+			return err
 		case encoding.BinaryUnmarshaler:
 			return scan.UnmarshalBinary([]byte(value))
 		}

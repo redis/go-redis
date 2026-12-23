@@ -1,8 +1,10 @@
 package hscan
 
 import (
+	"errors"
 	"math"
 	"net"
+	"net/netip"
 	"reflect"
 	"strconv"
 	"strings"
@@ -545,4 +547,91 @@ func TestScanIPRawBytesAndText(t *testing.T) {
 	if err := Scan(&d, i{"ip"}, i{"not an ip"}); err == nil {
 		t.Error("Scan() expected error for invalid IP, got nil")
 	}
+}
+
+func TestScanBinaryMarshaledTextUnmarshaler(t *testing.T) {
+	type addrData struct {
+		Addr     netip.Addr      `redis:"addr"`
+		AddrPort netip.AddrPort  `redis:"addrport"`
+		Prefix   *netip.Prefix   `redis:"prefix"`
+		Raw      binaryOnlyValue `redis:"raw"`
+	}
+
+	addr := netip.MustParseAddr("2001:db8::1")
+	addrPort := netip.MustParseAddrPort("10.1.2.3:6379")
+	prefix := netip.MustParsePrefix("10.0.0.0/8")
+
+	// HSET stores these with MarshalBinary (proto.Writer), not as text.
+	marshal := func(m interface{ MarshalBinary() ([]byte, error) }) string {
+		b, err := m.MarshalBinary()
+		if err != nil {
+			t.Fatalf("MarshalBinary() error: %v", err)
+		}
+		return string(b)
+	}
+
+	var d addrData
+	err := Scan(&d,
+		i{"addr", "addrport", "prefix", "raw"},
+		i{marshal(addr), marshal(addrPort), marshal(prefix), "\x00\x01\x02"},
+	)
+	if err != nil {
+		t.Fatalf("Scan() unexpected error: %v", err)
+	}
+	if d.Addr != addr {
+		t.Errorf("Scan() Addr = %v, want %v", d.Addr, addr)
+	}
+	if d.AddrPort != addrPort {
+		t.Errorf("Scan() AddrPort = %v, want %v", d.AddrPort, addrPort)
+	}
+	if d.Prefix == nil || *d.Prefix != prefix {
+		t.Errorf("Scan() Prefix = %v, want %v", d.Prefix, prefix)
+	}
+	if d.Raw.b != "\x00\x01\x02" {
+		t.Errorf("Scan() Raw = %q, want %q", d.Raw.b, "\x00\x01\x02")
+	}
+
+	// Text still scans as before.
+	if err := Scan(&d, i{"addr"}, i{"10.1.2.3"}); err != nil {
+		t.Errorf("Scan() unexpected error for text: %v", err)
+	}
+	if want := netip.MustParseAddr("10.1.2.3"); d.Addr != want {
+		t.Errorf("Scan() Addr = %v, want %v", d.Addr, want)
+	}
+
+	// A value that is not text but has a valid binary length is read as
+	// binary, as net.IP does for 4 and 16 bytes.
+	if err := Scan(&d, i{"addr"}, i{"abcd"}); err != nil {
+		t.Errorf("Scan() unexpected error for 4 bytes: %v", err)
+	}
+	if want := netip.AddrFrom4([4]byte{'a', 'b', 'c', 'd'}); d.Addr != want {
+		t.Errorf("Scan() Addr = %v, want %v", d.Addr, want)
+	}
+
+	// A value neither form accepts keeps the UnmarshalText error.
+	err = Scan(&d, i{"addr"}, i{"not an address"})
+	if err == nil {
+		t.Fatal("Scan() expected error for invalid value, got nil")
+	}
+	if want := new(netip.Addr).UnmarshalText([]byte("not an address")); err.Error() != want.Error() {
+		t.Errorf("Scan() error = %q, want %q", err, want)
+	}
+}
+
+// binaryOnlyValue accepts any bytes as binary but only "ok" as text.
+type binaryOnlyValue struct {
+	b string
+}
+
+func (v *binaryOnlyValue) UnmarshalText(data []byte) error {
+	if string(data) != "ok" {
+		return errors.New("binaryOnlyValue: invalid text")
+	}
+	v.b = string(data)
+	return nil
+}
+
+func (v *binaryOnlyValue) UnmarshalBinary(data []byte) error {
+	v.b = string(data)
+	return nil
 }
