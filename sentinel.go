@@ -369,6 +369,7 @@ func (opt *FailoverOptions) sentinelOptions(addr string) *Options {
 		OnConnect: onConnect,
 
 		DB:                0,
+		Protocol:          opt.Protocol,
 		Username:          opt.SentinelUsername,
 		Password:          opt.SentinelPassword,
 		AuthEmptyPassword: opt.SentinelAuthEmptyPassword,
