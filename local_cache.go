@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/redis/go-redis/v9/internal/util"
 )
 
 // cacheEntryState tracks the lifecycle of a local cache entry.
@@ -237,6 +239,7 @@ func NewLocalCache(cfg CacheConfig) *LocalCache {
 		shardMask:  uint32(shardCount - 1),
 		sizer:      sizer,
 	}
+	c.barrier.init(maxEntries)
 	for i := range c.shards {
 		s := &c.shards[i]
 		s.entries = make(map[string]*cacheEntry)
@@ -258,6 +261,7 @@ func NewLocalCache(cfg CacheConfig) *LocalCache {
 			}
 		}
 		s.maxStaleness = cfg.MaxStaleness
+		s.barrier = &c.barrier
 		s.sizer = sizer
 		s.staleTimeout = staleTimeout
 	}
@@ -297,6 +301,9 @@ type LocalCache struct {
 	invalidations atomic.Uint64
 	deletions     atomic.Uint64
 	deletionsNoop atomic.Uint64
+
+	// barrier holds pending own writes; Reserve refuses dirty keys.
+	barrier cscWriteBarrier
 }
 
 var _ Cache = (*LocalCache)(nil)
@@ -318,6 +325,10 @@ type cacheShard struct {
 	maxStaleness   time.Duration
 	sizer          CacheSizer
 	staleTimeout   time.Duration
+
+	// barrier is the owning cache's write barrier; its presence filter counts
+	// the redis keys indexed in byRedisKey.
+	barrier *cscWriteBarrier
 }
 
 // collectHotAndDeleteBatch applies a whole invalidation batch under ONE
@@ -491,15 +502,26 @@ func (c *LocalCache) get(ctx context.Context, cacheKey string, clone bool) ([]by
 // get is the read-side hot path. clone=false returns a slice ALIASING the
 // entry (see LocalCache.getShared for why that is safe and who may use it).
 func (s *cacheShard) get(ctx context.Context, cacheKey string, clone bool) ([]byte, bool) {
+	value, r := s.lookup(ctx, cacheKey, clone, true)
+	return value, r == cachePeekHit
+}
+
+// lookup is get with a choice: wait=false never parks on an in-progress
+// entry and reports cachePeekInProgress instead. cacheKey is not retained.
+func (s *cacheShard) lookup(ctx context.Context, cacheKey string, clone, wait bool) ([]byte, cachePeekResult) {
 	for {
 		s.mu.RLock()
 		entry, ok := s.entries[cacheKey]
 		if !ok {
 			s.mu.RUnlock()
-			return nil, false
+			return nil, cachePeekMiss
 		}
 
 		if entry.state == cacheEntryInProgress {
+			if !wait {
+				s.mu.RUnlock()
+				return nil, cachePeekInProgress
+			}
 			waitCh := entry.waitCh
 			// Bound the wait by the placeholder's remaining stale window so an
 			// abandoned reservation cannot block waiters indefinitely.
@@ -507,11 +529,11 @@ func (s *cacheShard) get(ctx context.Context, cacheKey string, clone bool) ([]by
 			s.mu.RUnlock()
 			if waitCh == nil {
 				// Defensive: treat a missing waitCh as a miss to avoid busy-looping.
-				return nil, false
+				return nil, cachePeekMiss
 			}
 			if remaining <= 0 {
 				// Placeholder already stale; miss so the caller refetches.
-				return nil, false
+				return nil, cachePeekMiss
 			}
 			// Wait for the in-flight fetch to either publish (Fulfill) or abort (Cancel/Delete/Flush).
 			timer := time.NewTimer(remaining)
@@ -520,16 +542,16 @@ func (s *cacheShard) get(ctx context.Context, cacheKey string, clone bool) ([]by
 				timer.Stop()
 			case <-ctx.Done():
 				timer.Stop()
-				return nil, false
+				return nil, cachePeekMiss
 			case <-timer.C:
-				return nil, false
+				return nil, cachePeekMiss
 			}
 			continue
 		}
 
 		if entry.state != cacheEntryValid {
 			s.mu.RUnlock()
-			return nil, false
+			return nil, cachePeekMiss
 		}
 
 		// Max-staleness backstop: a Valid entry older than maxStaleness is treated
@@ -541,10 +563,10 @@ func (s *cacheShard) get(ctx context.Context, cacheKey string, clone bool) ([]by
 			s.mu.RUnlock()
 			s.mu.Lock()
 			if cur, ok := s.entries[cacheKey]; ok && cur == entry {
-				s.removeEntryLocked(cacheKey)
+				s.removeEntryLocked(entry.cacheKey)
 			}
 			s.mu.Unlock()
-			return nil, false
+			return nil, cachePeekMiss
 		}
 
 		value := entry.value
@@ -570,8 +592,42 @@ func (s *cacheShard) get(ctx context.Context, cacheKey string, clone bool) ([]by
 			entry.readSinceSweep.Store(true)
 		}
 		s.mu.RUnlock()
-		return value, true
+		return value, cachePeekHit
 	}
+}
+
+// cachePeekResult is the outcome of a non-blocking cache lookup.
+type cachePeekResult uint8
+
+const (
+	cachePeekMiss cachePeekResult = iota
+	cachePeekHit
+	cachePeekInProgress // a fetch holds a reservation; peek does not wait
+)
+
+// cachePeeker is an optional Cache capability: look an entry up without
+// waiting on an in-progress fetch. *LocalCache implements it; caches that do
+// not are never probed by the autopipeliner.
+type cachePeeker interface {
+	peek(cacheKey []byte, countMiss bool) ([]byte, cachePeekResult)
+}
+
+var _ cachePeeker = (*LocalCache)(nil)
+
+// peek is a non-blocking getShared: an in-progress entry reads as
+// cachePeekInProgress, never parks. The returned slice aliases the entry (see
+// getShared). cacheKey is only read during the call. A hit is always
+// counted; a miss or in-progress result only with countMiss, for callers
+// that run no later Get.
+func (c *LocalCache) peek(cacheKey []byte, countMiss bool) ([]byte, cachePeekResult) {
+	k := util.BytesToString(cacheKey)
+	value, r := c.shardFor(k).lookup(context.Background(), k, false, false)
+	if r == cachePeekHit {
+		c.hits.Add(1)
+	} else if countMiss {
+		c.misses.Add(1)
+	}
+	return value, r
 }
 
 // Stats returns cumulative activity and current residency.
@@ -581,6 +637,9 @@ func (c *LocalCache) Stats() CSCStats {
 		Misses:           c.misses.Load(),
 		Entries:          c.Len(),
 		MemoryUsageBytes: c.MemoryUsage(),
+
+		WriteBarrierBypasses: c.barrier.bypasses.Load(),
+		WriteBarrierFlushes:  c.barrier.flushes.Load(),
 	}
 }
 
@@ -639,6 +698,16 @@ func (c *LocalCache) Reserve(cacheKey string, redisKeys []string) (token uint64,
 	entry.lastAccessNs.Store(nextLRUToken())
 
 	s.setEntryLocked(entry)
+	// Write barrier: a key with a pending own write is fetched uncached. The
+	// placeholder is inserted (and counted in the presence filter) before the
+	// check; writeBegin marks before it reads the filter. With sequentially
+	// consistent atomics one side always sees the other: either this check
+	// sees the mark, or the write sees the placeholder and deletes it.
+	if c.barrier.dirtyAny(keysCopy) {
+		s.removeEntryLocked(cacheKey)
+		c.barrier.bypasses.Add(1)
+		return 0, true
+	}
 	// Evict only Valid victims. If still over capacity the shard holds only
 	// in-flight placeholders: rather than abort a peer's fetch, drop this
 	// reservation (the caller fetches uncached). The hard cap holds either way.
@@ -911,6 +980,7 @@ func (s *cacheShard) setEntryLocked(entry *cacheEntry) {
 		if cacheKeys == nil {
 			cacheKeys = make(map[string]struct{})
 			s.byRedisKey[redisKey] = cacheKeys
+			s.barrier.presentAdd(redisKey, 1)
 		}
 		cacheKeys[entry.cacheKey] = struct{}{}
 	}
@@ -936,6 +1006,7 @@ func (s *cacheShard) removeEntryLocked(cacheKey string) bool {
 		delete(cacheKeys, cacheKey)
 		if len(cacheKeys) == 0 {
 			delete(s.byRedisKey, redisKey)
+			s.barrier.presentAdd(redisKey, -1)
 		}
 	}
 

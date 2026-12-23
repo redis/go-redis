@@ -9,6 +9,15 @@ type CSCStats struct {
 	Misses           uint64
 	Entries          int
 	MemoryUsageBytes int64
+
+	// WriteBarrierBypasses counts cache misses fetched without storing the
+	// reply, because the same client had an autopipeliner write to one of
+	// their keys pending.
+	WriteBarrierBypasses uint64
+	// WriteBarrierFlushes counts whole-cache flushes caused by autopipeliner
+	// writes whose keys cannot be listed: EVAL, EVALSHA, FCALL, FLUSHDB,
+	// FLUSHALL, SWAPDB and transactions containing them.
+	WriteBarrierFlushes uint64
 }
 
 // cacheStatsReporter is an optional interface a Cache implementation may
