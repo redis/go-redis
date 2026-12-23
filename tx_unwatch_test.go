@@ -431,4 +431,31 @@ var _ = Describe("Tx UNWATCH elision", func() {
 		Expect(err).NotTo(HaveOccurred(), "a leaked WATCH would abort this transaction with TxFailedErr")
 		Expect(c.Get(ctx, "fresh").Val()).To(Equal("ok"))
 	})
+
+	It("does not leak a watch when the context ends inside fn", func() {
+		opt := redisOptions()
+		opt.PoolSize = 1
+		opt.MinIdleConns = 0
+		c := redis.NewClient(opt)
+		defer c.Close()
+
+		watchCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		err := c.Watch(watchCtx, func(tx *redis.Tx) error {
+			cancel()
+			return tx.Get(watchCtx, "guard").Err()
+		}, "guard")
+		Expect(err).To(MatchError(context.Canceled))
+
+		Expect(client.Incr(ctx, "guard").Err()).NotTo(HaveOccurred())
+
+		err = c.Watch(ctx, func(tx *redis.Tx) error {
+			_, err := tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+				pipe.Set(ctx, "fresh", "ok", 0)
+				return nil
+			})
+			return err
+		}, "fresh")
+		Expect(err).NotTo(HaveOccurred(), "a leaked WATCH would abort this transaction with TxFailedErr")
+	})
 })
