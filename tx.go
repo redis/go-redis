@@ -119,15 +119,25 @@ func (c *Tx) Close(ctx context.Context) error {
 	// WATCH/.../EXEC paths leave nothing to release and avoid the extra round
 	// trip.
 	if c.watchArmed {
+		// The caller's context may have ended inside the callback. Cleanup must
+		// still run, or the connection is pooled with its keys watched and the
+		// next borrower's EXEC aborts. With ContextTimeoutEnabled the context
+		// keeps bounding the UNWATCH round trip; if it has ended, UNWATCH fails
+		// and the connection is removed below.
+		cleanupCtx := context.WithoutCancel(ctx)
+		unwatchCtx := cleanupCtx
+		if c.opt.ContextTimeoutEnabled {
+			unwatchCtx = ctx
+		}
 		// Cleanup must not inherit the caller's cache intent.
-		_ = c.Unwatch(cscUnmarkedContext(ctx)).Err()
+		_ = c.Unwatch(cscUnmarkedContext(unwatchCtx)).Err()
 		if c.watchArmed {
 			// A refused or queued UNWATCH is a complete reply, but does not
 			// prove that the connection is safe for another borrower. Remove
 			// the pinned connection without replaying cleanup or changing the
 			// callback's error. Get cannot dial here: WATCH already pinned it.
-			if cn, err := c.connPool.Get(ctx); err == nil {
-				c.connPool.Remove(ctx, cn, errors.New("redis: UNWATCH did not clear transaction state"))
+			if cn, err := c.connPool.Get(cleanupCtx); err == nil {
+				c.connPool.Remove(cleanupCtx, cn, errors.New("redis: UNWATCH did not clear transaction state"))
 			}
 		}
 	}

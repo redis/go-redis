@@ -25,6 +25,8 @@ func TestTxCleanupPoolState(t *testing.T) {
 		execReply   string
 		transaction bool
 		watch       bool
+		cancel      bool
+		ctxTimeout  bool
 		discard     bool
 	}{
 		{name: "refused UNWATCH", cleanup: "-NOPERM cleanup refused\r\n", watch: true, discard: true},
@@ -33,6 +35,9 @@ func TestTxCleanupPoolState(t *testing.T) {
 		{name: "refused EXEC with WATCH", transaction: true, watch: true, execReply: "-NOPERM exec refused\r\n", discard: true},
 		{name: "refused EXEC without WATCH", transaction: true, execReply: "-NOPERM exec refused\r\n", discard: true},
 		{name: "successful UNWATCH", cleanup: "+OK\r\n", watch: true},
+		{name: "canceled context", watch: true, cancel: true},
+		{name: "canceled context, refused UNWATCH", cleanup: "-NOPERM cleanup refused\r\n", watch: true, cancel: true, discard: true},
+		{name: "canceled context with ContextTimeoutEnabled", watch: true, cancel: true, ctxTimeout: true, discard: true},
 		{name: "committed EXEC", transaction: true, watch: true, execReply: "*1\r\n+OK\r\n"},
 		{name: "aborted EXEC", transaction: true, watch: true, execReply: "*-1\r\n"},
 		{name: "EXECABORT", transaction: true, watch: true, execReply: "-EXECABORT transaction discarded\r\n"},
@@ -116,18 +121,23 @@ func TestTxCleanupPoolState(t *testing.T) {
 				Addr: ln.Addr().String(), Protocol: 3, DisableIdentity: true,
 				MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
 				PoolSize:                 1, PipelinePoolSize: -1, ReadTimeout: time.Second,
-				MaxRetries: -1,
+				MaxRetries: -1, ContextTimeoutEnabled: tc.ctxTimeout,
 			})
 			defer client.Close()
 			ctx := context.Background()
+			watchCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
 			stop := errors.New("validation stopped before EXEC")
 			callbackCalls := 0
 			var keys []string
 			if tc.watch {
 				keys = []string{"source"}
 			}
-			err = client.Watch(ctx, func(tx *redis.Tx) error {
+			err = client.Watch(watchCtx, func(tx *redis.Tx) error {
 				callbackCalls++
+				if tc.cancel {
+					cancel()
+				}
 				if !tc.transaction {
 					return stop
 				}
