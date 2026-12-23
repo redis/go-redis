@@ -453,3 +453,62 @@ func TestRedisLazyExpireSelfPush(t *testing.T) {
 		})
 	}
 }
+
+// tsrvTrackedKeys returns INFO stats tracking_total_keys (server-wide).
+func tsrvTrackedKeys(t *testing.T, srv tsrvServer) int {
+	t.Helper()
+	f := srv.dial(t).do("INFO", "stats")
+	for _, line := range strings.Split(f, "\r\n") {
+		if v, ok := strings.CutPrefix(line, "tracking_total_keys:"); ok {
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+	}
+	t.Fatalf("no tracking_total_keys in INFO stats: %.200q", f)
+	return 0
+}
+
+// T-SRV-8: OPT-IN on a pipelined stream, as the pipeline-pool conns use it.
+// CLIENT CACHING YES then GET k in one write: the stream is +OK, then the
+// reply; a foreign SET k later puts the push before the next reply. A GET j
+// without the prefix arms nothing. CLIENT CACHING NO is an error on an OPTIN
+// conn and leaves the stream in sync. FLUSHDB sends a null push to an OPTIN
+// conn that armed nothing.
+func TestRedisOptInPipe(t *testing.T) {
+	srv := tsrvStart(t)
+	k, j := tsrvKey(t, "optin-k"), tsrvKey(t, "optin-j")
+	x, b := srv.dial(t), srv.dial(t)
+	x.track(tsrvModes[1])
+	x.send([]string{"CLIENT", "CACHING", "YES"}, []string{"GET", k}, []string{"GET", j})
+	x.expect("reply:OK", "reply:nil", "reply:nil")
+	b.do("SET", j, "1")
+	b.do("SET", k, "1")
+	x.send([]string{"PING"})
+	x.expect(tsrvPush(k), "reply:PONG")
+	x.expectNothing()
+
+	if f := x.do("CLIENT", "CACHING", "NO"); !strings.HasPrefix(f, "reply:ERR:") {
+		t.Fatalf("CLIENT CACHING NO on an OPTIN conn = %s, want an error", f)
+	}
+	if f := x.do("PING"); f != "reply:PONG" {
+		t.Fatalf("stream out of sync after the rejected prefix: %s", f)
+	}
+
+	if !srv.private {
+		return
+	}
+	j2 := tsrvKey(t, "optin-j2")
+	before := tsrvTrackedKeys(t, srv)
+	if f := x.do("GET", j2); f != "reply:nil" {
+		t.Fatalf("GET = %s", f)
+	}
+	if got := tsrvTrackedKeys(t, srv); got != before {
+		t.Fatalf("an unprefixed OPTIN read changed tracking_total_keys %d -> %d", before, got)
+	}
+	b.do("FLUSHDB")
+	x.send([]string{"PING"})
+	x.expect("push:invalidate nil", "reply:PONG")
+}
