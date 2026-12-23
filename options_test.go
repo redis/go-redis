@@ -921,6 +921,14 @@ func TestFailoverOptionsDialerRetries(t *testing.T) {
 	}
 }
 
+func TestFailoverOptionsSentinelProtocol(t *testing.T) {
+	failoverOpt := &FailoverOptions{Protocol: 2}
+
+	if got := failoverOpt.sentinelOptions("localhost:26379").Protocol; got != 2 {
+		t.Errorf("expected sentinel Protocol=2, got %d", got)
+	}
+}
+
 func TestUniversalOptionsDialerRetryBackoff(t *testing.T) {
 	u := &UniversalOptions{
 		DialerRetryBackoff: func(int) time.Duration { return 42 * time.Millisecond },
