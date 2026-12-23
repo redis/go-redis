@@ -19,7 +19,8 @@ One background goroutine (`fd.run`) owns the engine. Per session it runs:
 - `attempt` — leases and initializes ONE connection from the pipeline pool, then
   runs `session`. Without CSC, the lease may spill to the main pool when the pipeline
   pool cannot serve it. With CSC attached, it uses blocking `Get` on the pipeline
-  pool to keep native FD sessions untracked, even after CSC serving stops. The
+  pool, whose conns track in OPTIN mode (see `csc-autopipeline.md`), even after
+  CSC serving stops. The
   pipeline pool's `PoolTimeout` bounds the wait for a pool turn and a drainer
   handoff, not dialing or connection initialization. Acquisition is cancelled by
   `Close`; lease failures follow the existing retry policy. Its deferred release
@@ -265,21 +266,10 @@ even though Redis and the pools are still up. See `onCloseHooks.run` and `sentin
 
 These are documented gaps, tracked as follow-ups, not fixed in the current PR.
 
-- **CSC on the FD fast path.** When client-side caching is active, the submit
-  captures the command's cache intent (`cscBegin`), but only an EXPLICITLY
-  marked context (`WithCache`/`WithoutCache`) reaches `cscAdmitMarked` —
-  `submitToken` gates it on `cmd.cacheState().mark() != cacheUnmarked`
-  (autopipeline.go:2223-2225). A marked command on the ordered async face is
-  FORCE-bypassed (`cscForceBypass`) and streams straight to the FD writer; a
-  marked BLOCKING call diverts to the normal cache-aware path instead (so
-  hit/populate work for it). An UNMARKED context — the default, including
-  `TrackingModePlain` clients whose cacheability the policy, not the caller,
-  decides — never reaches the gate: a blocking `ap.Get(ctx, key)` streams
-  straight to FD and neither hits nor populates the cache while FD is active,
-  unlike the half-duplex single-command path, which routes cacheable commands
-  through `process`. The cache is involved only when a retryable reply diverts
-  to the normal client path. Routing cacheable FD submits through the
-  cache-aware path (reserve/capture/fulfill) before streaming is a follow-up.
+- **CSC on the cluster and MultiDB FD paths.** A standalone FD autopipeliner
+  serves and stores cache reads at submit (see `csc-autopipeline.md`). Cluster and
+  MultiDB FD submits do not consult CSC; the cache is involved only when a
+  retryable reply diverts to the normal client path.
 
 - **Terminal-failure duration metrics.** A command that terminates through
   `failReqs`/`failQueue` (lease failure, limiter denial, retry exhaustion, failed Close
