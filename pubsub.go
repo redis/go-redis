@@ -99,6 +99,22 @@ func (c *PubSub) recorder() otel.Recorder {
 	return c.rec
 }
 
+// recordReAuth reports one in-place AUTH outcome on this Pub/Sub connection.
+// Callers must hold c.mu, except for the write-error path in reauthLocked
+// (which also holds it).
+func (c *PubSub) recordReAuth(ctx context.Context, outcome string) {
+	otel.RecordConnectionReAuth(ctx, c.recorder(), ReAuthConnectionKindPubSub, outcome)
+}
+
+// clearPendingAuthLocked drops authPending and reports every unanswered AUTH
+// as a transport error. Caller holds c.mu.
+func (c *PubSub) clearPendingAuthLocked(ctx context.Context) {
+	for range c.authPending {
+		c.recordReAuth(ctx, ReAuthOutcomeTransportError)
+	}
+	c.authPending = 0
+}
+
 func (c *PubSub) String() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -281,7 +297,7 @@ func (c *PubSub) closeTheCn(reason error) error {
 		return nil
 	}
 	c.cn.SetPubSubReAuth(nil)
-	c.authPending = 0
+	c.clearPendingAuthLocked(context.Background())
 	c.closeRotatedFrom()
 	c.rotatedFrom = nil
 	c.rotationUnsubs = nil
@@ -638,6 +654,7 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 				// fails with NOPERM.
 				if c.authPending > 0 && isAuthReplyError(err) {
 					c.authPending--
+					c.recordReAuth(ctx, ReAuthOutcomeRejected)
 					c.reconnect(ctx, err)
 					c.mu.Unlock()
 					return nil, err
@@ -662,6 +679,7 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 		if c.authPending > 0 {
 			if val, ok := cmd.Val().(string); ok && strings.EqualFold(val, "OK") {
 				c.authPending--
+				c.recordReAuth(ctx, ReAuthOutcomeAccepted)
 				c.mu.Unlock()
 				continue
 			}
@@ -1136,6 +1154,7 @@ func (c *PubSub) reauthLocked(target *pool.Conn, username, password string) (rot
 	err = c.writeCmd(ctx, cn, cmd)
 	c.releaseConn(ctx, cn, err, false)
 	if err != nil {
+		c.recordReAuth(ctx, ReAuthOutcomeTransportError)
 		return false, err
 	}
 	if c.cn == cn {
@@ -1217,7 +1236,7 @@ func (c *PubSub) rotateRESP2(target *pool.Conn) error {
 		return fmt.Errorf("redis: pubsub credentials rotation: %w", err)
 	}
 	target.SetPubSubReAuth(nil)
-	c.authPending = 0
+	c.clearPendingAuthLocked(ctx)
 	c.cn = newCn
 	c.rotatedFrom = target
 	c.rotatedFromClosed = false
