@@ -1196,33 +1196,21 @@ func (c *Ring) Watch(ctx context.Context, fn func(*Tx) error, keys ...string) er
 		return fmt.Errorf("redis: Watch requires at least one key")
 	}
 
-	var shards []*ringShard
-
-	for _, key := range keys {
-		if key != "" {
-			shard, err := c.sharding.GetByKey(key)
-			if err != nil {
-				return err
-			}
-
-			shards = append(shards, shard)
+	client, err := c.GetShardClientForKey(keys[0])
+	if err != nil {
+		return err
+	}
+	for _, key := range keys[1:] {
+		other, err := c.GetShardClientForKey(key)
+		if err != nil {
+			return err
+		}
+		if other != client {
+			return fmt.Errorf("redis: Watch requires all keys to be in the same shard")
 		}
 	}
 
-	if len(shards) == 0 {
-		return fmt.Errorf("redis: Watch requires at least one shard")
-	}
-
-	if len(shards) > 1 {
-		for _, shard := range shards[1:] {
-			if shard.Client != shards[0].Client {
-				err := fmt.Errorf("redis: Watch requires all keys to be in the same shard")
-				return err
-			}
-		}
-	}
-
-	return shards[0].Client.Watch(ctx, fn, keys...)
+	return client.Watch(ctx, fn, keys...)
 }
 
 // Close closes the ring client, releasing any open resources.

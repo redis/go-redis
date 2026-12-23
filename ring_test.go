@@ -552,6 +552,44 @@ var _ = Describe("Ring watch", func() {
 		Expect(ring.Close()).NotTo(HaveOccurred())
 	})
 
+	It("should Watch an empty key on its owning shard", func() {
+		err := ring.Watch(ctx, func(tx *redis.Tx) error {
+			if err := ring.Set(ctx, "", "concurrent", 0).Err(); err != nil {
+				return err
+			}
+			_, err := tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+				pipe.Set(ctx, "", "unexpected", 0)
+				return nil
+			})
+			return err
+		}, "")
+		Expect(err).To(MatchError(redis.TxFailedErr))
+		Expect(ring.Get(ctx, "").Val()).To(Equal("concurrent"))
+	})
+
+	It("should reject Watch across shards with an empty key", func() {
+		owner, err := ring.GetShardClientForKey("")
+		Expect(err).NotTo(HaveOccurred())
+		for i := 0; i < 100; i++ {
+			key := fmt.Sprintf("key%d", i)
+			other, err := ring.GetShardClientForKey(key)
+			Expect(err).NotTo(HaveOccurred())
+			if other == owner {
+				continue
+			}
+
+			for _, keys := range [][]string{{"", key}, {key, ""}} {
+				err := ring.Watch(ctx, func(*redis.Tx) error {
+					Fail("cross-shard Watch must not run the transaction")
+					return nil
+				}, keys...)
+				Expect(err).To(MatchError("redis: Watch requires all keys to be in the same shard"))
+			}
+			return
+		}
+		Fail("could not find a key on a different shard")
+	})
+
 	It("should Watch", func() {
 		var incr func(string) error
 
