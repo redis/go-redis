@@ -13,6 +13,21 @@ import (
 // ErrorTypeNil is the error type reported to OTelRecorder.RecordError for a Nil reply.
 const ErrorTypeNil = "NIL"
 
+// Connection kinds and outcomes reported to OTelReAuthRecorder.
+const (
+	// ReAuthConnectionKindPooled is a connection owned by the main or pipeline pool.
+	ReAuthConnectionKindPooled = "pooled"
+	// ReAuthConnectionKindPubSub is a Pub/Sub connection.
+	ReAuthConnectionKindPubSub = "pubsub"
+
+	// ReAuthOutcomeAccepted means Redis replied OK to AUTH.
+	ReAuthOutcomeAccepted = "accepted"
+	// ReAuthOutcomeRejected means Redis rejected the credentials.
+	ReAuthOutcomeRejected = "rejected"
+	// ReAuthOutcomeTransportError means the write or read failed before a reply arrived.
+	ReAuthOutcomeTransportError = "transport_error"
+)
+
 // ConnInfo provides information about a Redis connection for metrics.
 type ConnInfo interface {
 	RemoteAddr() net.Addr
@@ -34,8 +49,8 @@ type PubSubPooler interface {
 // A recorder may also implement Enabled() bool. go-redis consults it before
 // metric work whose inputs are expensive to obtain and skips recording while
 // it returns false; a recorder without it is always on. The other optional
-// capabilities are OTelConnectionCounter, OTelMultiDBRecorder and
-// OTelPoolRegistrar.
+// capabilities are OTelConnectionCounter, OTelMultiDBRecorder, OTelReAuthRecorder
+// and OTelPoolRegistrar.
 type OTelRecorder interface {
 	// RecordOperationDuration records the total operation duration (including all retries)
 	RecordOperationDuration(ctx context.Context, duration time.Duration, cmd Cmder, attempts int, err error, cn ConnInfo, dbIndex int)
@@ -108,6 +123,19 @@ type OTelConnectionCounter interface {
 	// delta: +1 when request starts waiting, -1 when request stops waiting
 	// poolName is passed explicitly because we may not have a connection yet when request starts
 	RecordPendingRequests(ctx context.Context, delta int, cn ConnInfo, poolName string)
+}
+
+// OTelReAuthRecorder is an optional capability interface for recording
+// in-place re-authentication outcomes (AUTH sent with rotated streaming
+// credentials on an existing connection). Initial handshakes, RESP2 Pub/Sub
+// reconnects and provider errors where no AUTH was sent are not reported.
+// This is kept separate from OTelRecorder to avoid breaking existing
+// third-party implementations when new methods are added.
+type OTelReAuthRecorder interface {
+	// RecordConnectionReAuth records one in-place AUTH attempt.
+	// connectionKind is "pooled" or "pubsub"; outcome is "accepted",
+	// "rejected" or "transport_error".
+	RecordConnectionReAuth(ctx context.Context, connectionKind, outcome string)
 }
 
 // OTelMultiDBRecorder is an optional capability interface for recording
@@ -287,6 +315,12 @@ func (a *otelRecorderAdapter) RecordMultiDBCircuitStateChange(ctx context.Contex
 func (a *otelRecorderAdapter) RecordMultiDBHealthCheck(ctx context.Context, dbFQDN string, success bool, duration time.Duration) {
 	if r, ok := a.recorder.(OTelMultiDBRecorder); ok {
 		r.RecordMultiDBHealthCheck(ctx, dbFQDN, success, duration)
+	}
+}
+
+func (a *otelRecorderAdapter) RecordConnectionReAuth(ctx context.Context, connectionKind, outcome string) {
+	if r, ok := a.recorder.(OTelReAuthRecorder); ok {
+		r.RecordConnectionReAuth(ctx, connectionKind, outcome)
 	}
 }
 

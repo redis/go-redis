@@ -30,6 +30,7 @@ const (
 	MetricConnectionRelaxedTimeout = "redis.client.connection.relaxed_timeout"
 	MetricConnectionHandoff        = "redis.client.connection.handoff"
 	MetricConnectionClosed         = "redis.client.connection.closed"
+	MetricConnectionReAuth         = "redis.client.connection.reauth"
 
 	// Resiliency metrics
 	MetricClientErrors             = "redis.client.errors"
@@ -418,6 +419,7 @@ func (o *ObservabilityInstance) createRecorder(meter metric.Meter, cfg config, s
 
 	var connectionWaitTime metric.Float64Histogram
 	var connectionClosed metric.Int64Counter
+	var connectionReAuth metric.Int64Counter
 	var connectionPendingReqs metric.Int64ObservableUpDownCounter // OTel semconv: UpDownCounter
 
 	if cfg.isMetricGroupEnabled(MetricGroupConnectionAdvanced) {
@@ -442,6 +444,14 @@ func (o *ObservabilityInstance) createRecorder(meter metric.Meter, cfg config, s
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create connection closed metric: %w", err)
+		}
+
+		connectionReAuth, err = meter.Int64Counter(
+			MetricConnectionReAuth,
+			metric.WithDescription("Number of in-place re-authentication attempts by outcome"),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create connection reauth metric: %w", err)
 		}
 
 		connectionPendingReqs, err = meter.Int64ObservableUpDownCounter(
@@ -584,6 +594,7 @@ func (o *ObservabilityInstance) createRecorder(meter metric.Meter, cfg config, s
 		maintenanceNotifications: maintenanceNotifications,
 		connectionWaitTime:       connectionWaitTime,
 		connectionClosed:         connectionClosed,
+		connectionReAuth:         connectionReAuth,
 		pubsubMessages:           pubsubMessages,
 		streamLag:                streamLag,
 

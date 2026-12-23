@@ -142,6 +142,10 @@ func (r *countingRecorder) RecordPendingRequests(context.Context, int, ConnInfo,
 	r.bump("pending")
 }
 
+func (r *countingRecorder) RecordConnectionReAuth(_ context.Context, kind, outcome string) {
+	r.bump("reauth:" + kind + ":" + outcome)
+}
+
 var (
 	_ OTelConnectionCounter = (*countingRecorder)(nil)
 	_ OTelPoolRegistrar     = (*countingRecorder)(nil)

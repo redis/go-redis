@@ -195,6 +195,20 @@ func Scoped(r Recorder) Recorder {
 	return scopedGlobal{}
 }
 
+// ReAuthRecorder is implemented by recorders that record in-place
+// re-authentication outcomes. Use RecordConnectionReAuth to call it.
+type ReAuthRecorder interface {
+	RecordConnectionReAuth(ctx context.Context, connectionKind, outcome string)
+}
+
+// RecordConnectionReAuth reports one in-place AUTH outcome to r when r
+// supports it; other recorders ignore it.
+func RecordConnectionReAuth(ctx context.Context, r Recorder, connectionKind, outcome string) {
+	if rr, ok := resolve(r).(ReAuthRecorder); ok {
+		rr.RecordConnectionReAuth(ctx, connectionKind, outcome)
+	}
+}
+
 // PendingDeltaFilter is implemented by recorders that may not use the pending
 // request +1/-1 events, e.g. one that reads the pools at collection time. When
 // WantsPendingDeltas returns false, the pool skips RecordPendingRequests.
