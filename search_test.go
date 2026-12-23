@@ -4350,6 +4350,23 @@ var _ = Describe("FT.HYBRID Commands", func() {
 		}
 	})
 
+	It("should filter fused results immediately after VSIM", Label("search", "fthybrid", "filter"), func() {
+		SkipBeforeRedisVersion("8.6", "PARAMS-based vector support requires Redis 8.6+")
+		options := &redis.FTHybridOptions{
+			SearchExpressions: []redis.FTHybridSearchExpression{{Query: "@color:{red}"}},
+			VectorExpressions: []redis.FTHybridVectorExpression{{
+				VectorField: "embedding",
+				VectorData:  &redis.VectorFP32{Val: encodeFloat32Vector([]float32{1, 2, 7, 8})},
+			}},
+			Filter: "@__score < 0",
+		}
+
+		// All RRF scores are positive. The filter must also exclude text matches.
+		res, err := client.FTHybridWithArgs(ctx, "hybrid_idx", options).Result()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.Results).To(BeEmpty())
+	})
+
 	It("should perform hybrid search with scorer (8.6+ PARAMS)", Label("search", "fthybrid", "scorer", "params"), func() {
 		SkipBeforeRedisVersion("8.6", "PARAMS-based vector support requires Redis 8.6+")
 		// Test with TFIDF scorer
