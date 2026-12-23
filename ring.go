@@ -198,7 +198,9 @@ func (opt *RingOptions) init() {
 		}
 	}
 
-	if opt.HeartbeatFrequency == 0 {
+	// <= 0, not == 0: a negative frequency reaches time.NewTicker in the
+	// heartbeat goroutine, which panics and takes the process down.
+	if opt.HeartbeatFrequency <= 0 {
 		opt.HeartbeatFrequency = 500 * time.Millisecond
 	}
 
