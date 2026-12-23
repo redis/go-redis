@@ -4121,6 +4121,8 @@ func (c cmdable) FTHybridWithArgs(ctx context.Context, index string, options *FT
 			}
 		}
 
+		vectorEnd := len(args)
+
 		// Add combine/fusion options
 		if options.Combine != nil {
 			// Build combine parameters
@@ -4203,6 +4205,11 @@ func (c cmdable) FTHybridWithArgs(ctx context.Context, index string, options *FT
 
 		// Add FILTER (post-filter)
 		if options.Filter != "" {
+			// Directly after VSIM, Redis treats FILTER as a vector filter.
+			// Spell out the default fusion method to start the result pipeline.
+			if len(args) == vectorEnd && len(options.VectorExpressions) > 0 {
+				args = append(args, "COMBINE", string(FTHybridCombineRRF), 0)
+			}
 			args = append(args, "FILTER", options.Filter)
 		}
 
