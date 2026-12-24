@@ -209,3 +209,55 @@ var _ = Describe("WriteArg", func() {
 		})
 	}
 })
+
+// nilCapableValue is a value type, so its MarshalBinary method is promoted to
+// *nilCapableValue and calling it on a nil pointer dereferences nil.
+type nilCapableValue struct{ name string }
+
+var _ encoding.BinaryMarshaler = nilCapableValue{}
+
+func (v nilCapableValue) MarshalBinary() ([]byte, error) { return []byte(v.name), nil }
+
+var _ = Describe("WriteArg with a nil BinaryMarshaler pointer", func() {
+	It("writes an empty bulk string instead of panicking", func() {
+		buf := new(bytes.Buffer)
+		wr := proto.NewWriter(buf)
+
+		var nilValue *nilCapableValue
+		Expect(func() { _ = wr.WriteArg(nilValue) }).NotTo(Panic())
+		Expect(buf.String()).To(Equal("$0\r\n\r\n"))
+
+		buf.Reset()
+		Expect(wr.WriteArg(&nilCapableValue{name: "ip"})).To(Succeed())
+		Expect(buf.String()).To(Equal("$2\r\nip\r\n"))
+	})
+})
+
+// nilAwareMarshaler has a pointer-receiver MarshalBinary that handles nil, so a
+// nil *nilAwareMarshaler must still be marshaled instead of replaced with an
+// empty string.
+type nilAwareMarshaler struct{ name string }
+
+var _ encoding.BinaryMarshaler = (*nilAwareMarshaler)(nil)
+
+func (v *nilAwareMarshaler) MarshalBinary() ([]byte, error) {
+	if v == nil {
+		return []byte("null"), nil
+	}
+	return []byte(v.name), nil
+}
+
+var _ = Describe("WriteArg with a nil-aware pointer-receiver marshaler", func() {
+	It("still calls MarshalBinary on the nil pointer", func() {
+		buf := new(bytes.Buffer)
+		wr := proto.NewWriter(buf)
+
+		var nilValue *nilAwareMarshaler
+		Expect(wr.WriteArg(nilValue)).To(Succeed())
+		Expect(buf.String()).To(Equal("$4\r\nnull\r\n"))
+
+		buf.Reset()
+		Expect(wr.WriteArg(&nilAwareMarshaler{name: "ip"})).To(Succeed())
+		Expect(buf.String()).To(Equal("$2\r\nip\r\n"))
+	})
+})
