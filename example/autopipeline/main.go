@@ -13,25 +13,22 @@
 //
 //  2. AutoPipeline() blocking   — the blocking face: ap.Set(...) blocks until
 //     executed, exactly like a normal client (drop-in). Per-goroutine ordered,
-//     and the flusher coalesces all goroutines' commands into deep,
-//     back-to-back pipelines (one ordered batch stream by default), so it
-//     reaches ~1M+ ops/sec with no code change beyond the constructor.
+//     and all goroutines' commands stream over one held connection without
+//     waiting for earlier replies (full duplex), so it reaches ~1M+ ops/sec with no code change beyond the constructor.
 //
 //  3. AsyncAutoPipeline() ordered, read later — the deferred face: ap.Set(...)
 //     returns immediately; submit a window of commands, then read their results.
-//     Ordered (default) AND fastest: the window keeps each pipeline deep
-//     (~2-3M). Best when you can defer reading results.
+//     Ordered AND fastest: the window keeps the connection full (~2-3M). Best when you can defer reading results.
 //
-//  4. AsyncAutoPipeline() unordered, read later — same windowed style with a
-//     parallel-batch config (MaxConcurrentBatches>1 + Unordered:true). Gives up
-//     global ordering for peak throughput; use for independent / order-
-//     insensitive bulk work.
+//  4. AsyncAutoPipeline() on several connections, read later — same windowed
+//     style with FullDuplexPipes>1. Order then holds per key, not for the whole
+//     submit stream. Pays off only when one connection is saturated.
 //
 // Decision guide:
 //   - Need simplest code / low concurrency      -> 1 (normal).
 //   - Want a drop-in speedup, keep ordering      -> 2 (AutoPipeline, blocking).
 //   - High throughput, can read results later    -> 3 (AsyncAutoPipeline, ordered).
-//   - Max throughput, order does not matter       -> 4 (AsyncAutoPipeline, unordered).
+//   - One connection is saturated, per-key order  -> 4 (AsyncAutoPipeline, FullDuplexPipes).
 //
 // Both faces return a CACHED, client-shared instance: the first call's config
 // wins, later configs are ignored, and Close stops the instance for every
@@ -47,7 +44,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -188,17 +184,17 @@ func usageTour(ctx context.Context) {
 	}
 	fmt.Println("  do: raw command ran on a normal connection (not batched)")
 
-	// --- e. A bounded queue: MaxQueuedCommands ----------------------------
-	// By default the autopipeliner accepts every command, so a server slower
-	// than the producers grows client memory without bound. MaxQueuedCommands
-	// caps the commands accepted but not yet completed. A command over the cap
-	// is not sent: it fails at once with ErrAutoPipelineQueueFull, and the
-	// caller backs off and retries it. Rejection is per command, so check the
-	// error of a command a later one depends on. Its own client: the
-	// autopipeliner is cached per client, and the first config wins.
+	// --- e. A bounded window: FullDuplexWindow ----------------------------
+	// FullDuplexWindow bounds the commands in flight on the connection. When it
+	// is full, a submit blocks until replies free a slot (its ctx bounds the
+	// wait), so a server slower than the producers slows them down instead of
+	// growing client memory. Commands run outside the pipe (Do, blocking
+	// commands) are bounded by MaxQueuedCommands, which rejects with
+	// ErrAutoPipelineQueueFull. Its own client: the autopipeliner is cached per
+	// client, and the first config wins.
 	bounded := redis.NewClient(&redis.Options{Addr: addr()})
 	defer bounded.Close()
-	bap, err := bounded.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{MaxQueuedCommands: 16})
+	bap, err := bounded.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{FullDuplexWindow: 16})
 	if err != nil {
 		fatalf("AsyncAutoPipelineWithOptions: %v", err)
 	}
@@ -206,39 +202,26 @@ func usageTour(ctx context.Context) {
 	const burst = 10000
 	sets := make([]*redis.StatusCmd, burst)
 	for i := range sets {
-		sets[i] = bap.Set(ctx, fmt.Sprintf("tour:bounded:%d", i), i, 0) // submitted faster than they complete
+		sets[i] = bap.Set(ctx, fmt.Sprintf("tour:bounded:%d", i), i, 0) // blocks while the window is full
 	}
-	rejected := 0
 	for i, c := range sets {
-		err := c.Err()
-		if errors.Is(err, redis.ErrAutoPipelineQueueFull) {
-			rejected++
-		}
-		for errors.Is(err, redis.ErrAutoPipelineQueueFull) {
-			time.Sleep(100 * time.Microsecond) // back off, then retry
-			err = bap.Set(ctx, fmt.Sprintf("tour:bounded:%d", i), i, 0).Err()
-		}
-		if err != nil {
+		if err := c.Err(); err != nil {
 			fatalf("bounded set %d: %v", i, err)
 		}
 	}
-	fmt.Printf("  bounded queue: %d SETs at MaxQueuedCommands 16: %d rejected at once, all retried\n",
-		burst, rejected)
+	fmt.Printf("  bounded window: %d SETs at FullDuplexWindow 16, none rejected\n", burst)
 
 	// --- f. Tuning notes (in code, so they stay honest) --------------------
-	// For peak throughput on the async face give up global ordering:
+	// When one connection is saturated, use more:
 	//
 	//	rdb.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-	//		MaxConcurrentBatches: 4, // small values suffice
-	//		Unordered:            true,
+	//		FullDuplexPipes: 4,
 	//	})
 	//
-	// Extra permits add overlapping batches (each occupies a pipeline
-	// connection for its round trip, so the pipeline pool size is the real
-	// ceiling); they do not deepen batches — measure before raising. Leave
-	// NumShards at 0 (one deep queue; cluster clients shard by slot
-	// automatically). Remember the instance is cached per client: the FIRST
-	// call's config wins.
+	// Each pipe holds a pipeline-pool connection (PipelinePoolSize must cover
+	// them) and order then holds per key. With few callers more pipes are slower:
+	// measure before raising. Remember the instance is cached per client: the
+	// FIRST call's config wins.
 
 	// --- g. Cluster (env-gated) -------------------------------------------
 	if addrs := os.Getenv("REDIS_CLUSTER_ADDRS"); addrs != "" {
@@ -279,7 +262,7 @@ func throughputComparison(ctx context.Context) {
 		{"1. normal blocking", "ordered", benchNormalBlocking(ctx)},
 		{"2. autopipeline ordered, blocking read", "ordered", benchOrderedBlocking(ctx)},
 		{"3. autopipeline ordered, read later", "ordered", benchOrderedReadLater(ctx)},
-		{"4. autopipeline unordered, read later", "UNORDERED", benchUnorderedReadLater(ctx)},
+		{"4. autopipeline 4 pipes, read later", "per key", benchPipesReadLater(ctx)},
 	}
 
 	base := results[0].ops
@@ -292,13 +275,9 @@ func throughputComparison(ctx context.Context) {
 Notes:
   - Read-later (3,4) is far faster than blocking-read (2) because it keeps the
     pipeline deep instead of one command in flight per goroutine.
-  - Unordered (4) overlaps a few batches and is typically ~10-20% faster than
-    ordered read-later (3); the gap widens with more concurrent callers. Both are
-    bounded by the Go client's per-command overhead (object alloc + signalling),
-    so they land somewhat below what the server alone can do, and the difference
-    between 3 and 4 can look small at moderate load.
-  - Prefer 3 (ordered, read later) unless you've measured that 4's extra
-    throughput matters for your workload and you don't need ordering.`)
+  - Four pipes (4) help only when one connection is saturated, and order then
+    holds per key only. Prefer 3 unless you've measured that 4 is faster for
+    your load.`)
 }
 
 // 1. Plain client: each Set is a synchronous round-trip. Ordered. PoolSize is
@@ -319,14 +298,14 @@ func benchNormalBlocking(ctx context.Context) float64 {
 }
 
 // 2. Blocking autopipeline: ap.Set(...) blocks until executed, exactly like a
-// normal client. Drop-in; per-goroutine ordered. The flusher still batches this
-// caller's command with the other goroutines' commands, so throughput is far
-// above a plain client.
+// normal client. Drop-in; per-goroutine ordered. This caller's command shares
+// the pipe with the other goroutines' commands, so throughput is far above a
+// plain client.
 func benchOrderedBlocking(ctx context.Context) float64 {
 	rdb := redis.NewClient(&redis.Options{Addr: addr()})
 	defer rdb.Close()
 	rdb.FlushDB(ctx)
-	ap, err := rdb.AutoPipeline() // blocking face (default: single ordered batch stream)
+	ap, err := rdb.AutoPipeline() // blocking face (default: one ordered pipe)
 	if err != nil {
 		fatalf("AutoPipeline: %v", err)
 	}
@@ -340,13 +319,12 @@ func benchOrderedBlocking(ctx context.Context) float64 {
 }
 
 // 3. Async autopipeline, ordered, read later: submit a window of commands without
-// reading (non-blocking), then drain results. Ordered (default) and fast — the
-// window keeps the pipeline deep.
+// reading (non-blocking), then drain results. Ordered and fast — the window
+// keeps the connection full.
 func benchOrderedReadLater(ctx context.Context) float64 {
 	rdb := redis.NewClient(&redis.Options{Addr: addr()})
 	defer rdb.Close()
 	rdb.FlushDB(ctx)
-	// Default async config is ordered (MaxConcurrentBatches=1).
 	ap, err := rdb.AsyncAutoPipeline()
 	if err != nil {
 		fatalf("AsyncAutoPipeline: %v", err)
@@ -354,20 +332,14 @@ func benchOrderedReadLater(ctx context.Context) float64 {
 	return benchReadLater(ctx, ap)
 }
 
-// 4. Async autopipeline, unordered, read later: a few overlapping batches for
-// peak throughput. MaxConcurrentBatches>1 gives up global ordering, so
-// Unordered must be true. A handful of concurrent batches is plenty — batch
-// N+1 accumulates and executes while batch N's replies are in flight; higher
-// values only add more overlapping batches (bounded by the pipeline pool
-// size), they don't deepen them.
-func benchUnorderedReadLater(ctx context.Context) float64 {
+// 4. Async autopipeline on four connections, read later. Order holds per key.
+func benchPipesReadLater(ctx context.Context) float64 {
 	rdb := redis.NewClient(&redis.Options{Addr: addr()})
 	defer rdb.Close()
 	rdb.FlushDB(ctx)
 	ap, err := rdb.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		MaxBatchSize:         300,
-		MaxConcurrentBatches: 4,
-		Unordered:            true, // required for MaxConcurrentBatches > 1
+		MaxBatchSize:    300,
+		FullDuplexPipes: 4,
 	})
 	if err != nil {
 		fatalf("AsyncAutoPipeline: %v", err)

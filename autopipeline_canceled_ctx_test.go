@@ -8,39 +8,38 @@ import (
 
 // A command submitted with an already canceled context is not sent and
 // returns the context error, as Client.Process does; a write leaves no
-// write-barrier registration behind. Covers both faces, half and full
-// duplex, and the pipeline entry points.
+// write-barrier registration behind. Covers both faces
+// and the pipeline entry points.
 func TestAPCanceledContextNotSent(t *testing.T) {
 	type path struct {
-		name   string
-		fdOnly bool
-		run    func(ctx context.Context, ap *AutoPipeliner) error
+		name string
+		run  func(ctx context.Context, ap *AutoPipeliner) error
 	}
 	paths := []path{
-		{"Set", false, func(ctx context.Context, ap *AutoPipeliner) error {
+		{"Set", func(ctx context.Context, ap *AutoPipeliner) error {
 			return ap.Set(ctx, "k", "v2", 0).Err()
 		}},
-		{"Get", false, func(ctx context.Context, ap *AutoPipeliner) error {
+		{"Get", func(ctx context.Context, ap *AutoPipeliner) error {
 			return ap.Get(ctx, "k").Err()
 		}},
-		{"Do", false, func(ctx context.Context, ap *AutoPipeliner) error {
+		{"Do", func(ctx context.Context, ap *AutoPipeliner) error {
 			return ap.Do(ctx, "set", "k", "v2").Err()
 		}},
-		{"Pipelined", false, func(ctx context.Context, ap *AutoPipeliner) error {
+		{"Pipelined", func(ctx context.Context, ap *AutoPipeliner) error {
 			_, err := ap.Pipelined(ctx, func(p Pipeliner) error {
 				p.Set(ctx, "k", "v2", 0)
 				return nil
 			})
 			return err
 		}},
-		{"TxPipelined", false, func(ctx context.Context, ap *AutoPipeliner) error {
+		{"TxPipelined", func(ctx context.Context, ap *AutoPipeliner) error {
 			_, err := ap.TxPipelined(ctx, func(p Pipeliner) error {
 				p.Set(ctx, "k", "v2", 0)
 				return nil
 			})
 			return err
 		}},
-		{"Watch", false, func(ctx context.Context, ap *AutoPipeliner) error {
+		{"Watch", func(ctx context.Context, ap *AutoPipeliner) error {
 			return ap.Watch(ctx, func(tx *Tx) error {
 				_, err := tx.TxPipelined(ctx, func(p Pipeliner) error {
 					p.Set(ctx, "k", "v2", 0)
@@ -49,15 +48,12 @@ func TestAPCanceledContextNotSent(t *testing.T) {
 				return err
 			}, "k")
 		}},
-		{"FDPipelined", true, func(ctx context.Context, ap *AutoPipeliner) error {
+		{"FDPipelined", func(ctx context.Context, ap *AutoPipeliner) error {
 			return ap.FDPipelined(ctx, []Cmder{NewStatusCmd(ctx, "set", "k", "v2")})
 		}},
 	}
 	for _, m := range apBarrierModes {
 		for _, p := range paths {
-			if p.fdOnly && !m.fd {
-				continue
-			}
 			t.Run(m.name+"/"+p.name, func(t *testing.T) {
 				s := newCSCFaultServer(t)
 				c, lc := newBarrierTestClient(t, s)

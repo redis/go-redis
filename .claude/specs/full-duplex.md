@@ -1,12 +1,13 @@
 # Full-duplex autopipeline engine
 
-Design notes for the ordered full-duplex (FD) autopipeline engine
+Design notes for the full-duplex (FD) autopipeline engine
 (`autopipeline_fullduplex.go`, `autopipeline.go`, `autopipeline_cluster_fd.go`).
 Read this before changing the engine. It records invariants and decisions that
 are not obvious from the code.
 
-FD is opt-in (`AutoPipelineOptions.FullDuplex`). The engine itself (`fdEngine`)
-holds ONE connection for MANY callers and streams commands on it while a reader
+FD is the only autopipeline engine. (Before, a half-duplex engine sent one batch
+per round trip and FD was opt-in; `AutoPipelineOptions.FullDuplex` is now a no-op.)
+The engine itself (`fdEngine`) holds ONE connection for MANY callers and streams commands on it while a reader
 drains replies in FIFO order, so a caller does not wait for a round trip before
 the next command is written. A single `fdEngine` instance always belongs to one
 standalone `*Client` — but that `*Client` may be a `ClusterClient` node child, not
@@ -52,19 +53,18 @@ lease. Pinned by `TestWriteCarryChunkedStopsOnHandoff` / `TestWriteCarryChunkedS
 ## Cluster support
 
 A `*ClusterClient` has no connection of its own to hold full-duplex on, but every
-master node's `node.Client` is a standalone `*Client` with its own pipeline pool
+node's `node.Client` is a standalone `*Client` with its own pipeline pool
 — so `clusterFDRouter` (`autopipeline_cluster_fd.go`) keeps one FD child
-`AutoPipeliner` per master node and routes each command to the child owning its
-slot, instead of running the half-duplex shard flushers. The parent
+`AutoPipeliner` per node and routes each command to the child on the node
+`cmdNodeWithDecision` picks: the slot's master, or a replica for reads with
+`ReadOnly`, `RouteByLatency` or `RouteRandomly` (node connections send `READONLY`
+at init). The parent
 `AutoPipeliner` still owns diversion (blocking / fan-out / `ReqSpecial`) on the
 `*ClusterClient` itself, so cluster-wide commands keep fanning out and
 aggregating correctly; only single-node commands route through a child.
 
-- **Child config**: derived once from the parent's `AutoPipelineOptions`,
-  forcing the ordered single-shard FD combo (`FullDuplex/!Unordered/
-  MaxConcurrentBatches<=1/NumShards<=1/FullDuplexPipes<=1`) the engine requires
-  (one pipe per master: a parent's `FullDuplexPipes` must not multiply per node), and stripping the
-  cluster-only `contentSharded` bit so it cannot leak onto a node child.
+- **Child config**: derived once from the parent's effective `AutoPipelineOptions`,
+  with one pipe per node (a parent's `FullDuplexPipes` must not multiply per node).
 - **Redirects**: each child's `fdEngine.reprocess` is wired to
   `clusterReprocess`, which re-runs a MOVED/ASK (or otherwise retryable) reply
   through the redirect-aware `cc.process` — MOVED targets the right node with a
@@ -156,8 +156,10 @@ the member's cached getters) — a standalone engine on a `*Client` member, a
     re-issues; a failed lease reroutes at once (no lease retries against a dead
     member; `CommandRetries=MaxInt` must not hang).
 - **Ordered async face (lanes)**: commands go to ONE lane at a time — the active
-  member's child, or a private ordered half-duplex MultiDB autopipeliner (`hd`)
-  for commands off the fast path. Switching lanes Closes the old lane and waits
+  member's child, or the fallback lane (`fallback`)
+  for commands off the fast path. The fallback lane is an `fdEngine` without a
+  connection (`newFDOwnerLane`): it runs its queue through `fdReroute` in ordered
+  batches of up to `MaxBatchSize`, and the next batch collects while one executes. Switching lanes Closes the old lane and waits
   for its drain first, so submit order holds across failover, fallback and
   breaker transitions. Only the fast path (picked lane == current lane) runs
   without `laneSem` (a 1-slot channel semaphore); a switch picks, drains and
@@ -184,7 +186,7 @@ the member's cached getters) — a standalone engine on a `*Client` member, a
   its own error, not `ErrClosed`. A transport failure aborts only the rest of
   its reroute batch (those commands complete with the error); later batches
   and the tail reroute still run, as with separate `rerouteReqs` calls.
-- **No-FD members** (no pipeline pool, replica routing): remembered in `noFD`,
+- **No-FD members** (no pipeline pool): remembered in `noFD`,
   their commands divert without rebuilding a child.
 - **Cluster member misses**: a command the member's `clusterFDRouter` cannot
   place on a node child (keyless, topology miss, non-FD node) runs through
@@ -193,7 +195,7 @@ the member's cached getters) — a standalone engine on a `*Client` member, a
 - **Member removal**: each child registers on `multidbDatabase.onRemove`;
   `RemoveDatabase` runs it before closing the member's client, which drains and
   closes the child.
-- `Len` counts the children and the `hd` lane (`hd` is atomic so `Len` does not
+- `Len` counts the children and the fallback lane (`fallback` is atomic so `Len` does not
   wait out a lane switch's drain).
 - **v1 limits**: `MultiDBClient.AddHook` hooks do not run on the FD path. A
   standalone member's hooks (`AddDatabaseHook`) do; a cluster member's do not,
@@ -201,11 +203,10 @@ the member's cached getters) — a standalone engine on a `*Client` member, a
   FD router sends through node clients (same as plain cluster FD, see
   "Cluster-level process hooks on the cluster FD fast path"; register per node
   via `OnNewNode`). `Pipeline()`/`TxPipeline()` stay on MultiDB's pipeline path;
-  NumShards forced to 1; outcomes count toward the episode/window current when
+  one pipe per member; outcomes count toward the episode/window current when
   the reply lands. `Config().FullDuplex` means the router is installed, not that
   every member runs FD: a member that cannot host it (`PipelinePoolSize < 0`,
-  replica routing on a cluster member, a build error) always goes half-duplex,
-  and any member does while the fast path is unavailable (no active member,
+  a build error) always uses MultiDB's pipeline path, and any member does while the fast path is unavailable (no active member,
   failover pending, breaker open/half-open).
 
 ## Panic boundaries
@@ -223,9 +224,8 @@ or let a live/half-initialized connection return to the pool. The boundaries:
 - Carry / in-session Close sizing: `fdBatchEndSafe` recovers a panicking `Args()` during
   carry replay — the session-start command (taken straight from `fd.q`) and the
   in-session Close backlog (`flushBacklogForClose` drains `fd.q` inline, then
-  `writeCarryChunked`), which never passed the serve loop's `cmdApproxBytesSafe`
+  `writeCarryChunked`), which never passed the serve loop's sizing
   admission. It fails+drops just the offending command and keeps the healthy connection.
-- Serve-loop sizing: `cmdApproxBytesSafe` (same fail+drop behavior).
 - Idle / between-sessions Close (`takeQueue` → `shutdownFlush` → `flushReqs`): this flush
   is ORDERED, so it deliberately does NOT drop-and-continue. A panicking `Args()`/
   `NoRetry()` is contained by the outer shutdown-flush recover, which fails the affected
@@ -269,7 +269,9 @@ These are documented gaps, tracked as follow-ups, not fixed in the current PR.
 - **CSC on the cluster and MultiDB FD paths.** A standalone FD autopipeliner
   serves and stores cache reads at submit (see `csc-autopipeline.md`). Cluster and
   MultiDB FD submits do not consult CSC; the cache is involved only when a
-  retryable reply diverts to the normal client path.
+  command runs on the normal client path (a `WithCache` read on the blocking face
+  or with `Unordered`, or a retryable reply). The half-duplex engine sent a lone
+  read there, so low-concurrency cluster reads could hit the cache.
 
 - **Terminal-failure duration metrics.** A command that terminates through
   `failReqs`/`failQueue` (lease failure, limiter denial, retry exhaustion, failed Close
@@ -283,8 +285,7 @@ These are documented gaps, tracked as follow-ups, not fixed in the current PR.
   native full-duplex routes each command straight to the owning node child's FD engine,
   whose host runs the NODE client's process-hook chain. Hooks registered directly on the
   `ClusterClient` (its own `AddHook`, or the parent `AutoPipeliner.AddHook`, which
-  delegates to it) do NOT run on this path, unlike the half-duplex cluster face, which
-  runs them via `withProcessPipelineHook`. This does not affect the common
+  delegates to it) do NOT run on this path. This does not affect the common
   instrumentation case: `redisotel` tracing and metrics attach per node through
   `OnNewNode` (node-level `AddHook`), so they run on the FD path already; operation
   duration/error metrics go through the global recorder the FD reader already emits.

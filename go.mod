@@ -7,10 +7,12 @@ require (
 	github.com/bsm/gomega v1.27.10
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/zeebo/xxh3 v1.1.0
-	golang.org/x/sys v0.50.0
 )
 
-require github.com/klauspost/cpuid/v2 v2.4.0 // indirect
+require (
+	github.com/klauspost/cpuid/v2 v2.4.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+)
 
 retract (
 	v9.15.1 // This version is used to retract v9.15.0

@@ -2,7 +2,7 @@
 
 > **EXPERIMENTAL:** the autopipelining API is subject to change in a future release.
 
-With `FullDuplex: true` the autopipeliner sends every goroutine's commands
+The autopipeliner sends every goroutine's commands
 over **one held connection**. The writer keeps sending while the reader
 receives, and replies are matched to commands by their position on the wire,
 so there is no request-response wait between batches.
@@ -23,10 +23,8 @@ go run .
 
 ## What it shows
 
-1. **Turning it on.** `AutoPipelineWithOptions(&redis.AutoPipelineOptions{FullDuplex: true})`.
-   `Config().FullDuplex` reports whether it engaged. It needs a standalone
-   `*Client` with a pipeline pool, which every client has unless
-   `PipelinePoolSize < 0`.
+1. **Creating it.** `rdb.AutoPipeline()`. It needs the pipeline pool, which
+   every client has unless `PipelinePoolSize < 0`.
 2. **Drop-in use.** 200 goroutines run `SET`/`GET` with the plain-client call
    shape; each reads its own writes, and the client uses one connection for
    all of them, plus the main pool's.
@@ -43,7 +41,7 @@ go run .
 Sample output:
 
 ```
-1. full duplex engaged: true
+1. autopipeliner ready, pipes: 1
 2. 200 goroutines x 50 SET+GET, read-your-writes held; connections named "fd-example": 2
 3. pipeline on the FD connection: INCR=1 LRANGE=[a b c] GET missing=redis: nil (Exec err: redis: nil)
    FDPipelined: INCR, INCR -> 2, 3
@@ -65,8 +63,8 @@ done
   runs; `ReadTimeout` bounds each reply.
 - **A bounded queue.** `FullDuplexWindow` bounds the commands on the
   connection, and a full window blocks the submitter (its ctx bounds the
-  wait) instead of rejecting. So `MaxQueuedCommands`, the half-duplex cap
-  that rejects with `ErrAutoPipelineQueueFull`, limits only the commands run
-  outside the pipeline here (blocking commands, `Do`).
+  wait) instead of rejecting. `MaxQueuedCommands`, which rejects
+  with `ErrAutoPipelineQueueFull`, limits only the commands run outside the
+  pipeline (blocking commands, `Do`).
 - **Cluster.** On a `ClusterClient`, full duplex runs one engine per node;
   `FDPipelined` is for a standalone `*Client` only.

@@ -288,12 +288,12 @@ func TestFDCSC_OwnWrite(t *testing.T) {
 				switch phase {
 				case "queued":
 					s.HoldRequests(faultOnPipe(faultCmd("set", "k")), true)
-					setDone = startWrite(apBarrierMode{fd: true, async: m.async}, func() Cmder { return ap.Set(ctx, "k", "v2", 0) })
+					setDone = startWrite(apBarrierMode{async: m.async}, func() Cmder { return ap.Set(ctx, "k", "v2", 0) })
 					barrierWaitFor(t, 3*time.Second, func() bool { return s.HeldRequests() == 1 })
 				case "on-wire":
 					s.HoldReplies(faultOnPipe(faultCmd("set", "k")), true)
 					applied := s.Executed(faultOnPipe(faultCmd("set", "k")))
-					setDone = startWrite(apBarrierMode{fd: true, async: m.async}, func() Cmder { return ap.Set(ctx, "k", "v2", 0) })
+					setDone = startWrite(apBarrierMode{async: m.async}, func() Cmder { return ap.Set(ctx, "k", "v2", 0) })
 					waitClosed(t, applied, "SET applied")
 				case "acked-push-held":
 					s.HoldPushes(func(fc *faultConn) bool { return true })
@@ -541,7 +541,7 @@ func TestFDCSC_WritePipeA_ReadPipeB(t *testing.T) {
 	}
 	s.HoldReplies(faultOnPipe(faultCmd("mset")), true)
 	applied := s.Executed(faultOnPipe(faultCmd("mset")))
-	done := startWrite(apBarrierMode{fd: true}, func() Cmder { return ap.MSet(ctx, a, "2", b, "2") })
+	done := startWrite(apBarrierMode{}, func() Cmder { return ap.MSet(ctx, a, "2", b, "2") })
 	waitClosed(t, applied, "MSET applied")
 	h := c.CSCStats().Hits
 	if v := ap.Get(ctx, b).Val(); v != "2" || c.CSCStats().Hits != h {
@@ -671,9 +671,9 @@ func TestFDCSC_HitAllocs(t *testing.T) {
 	}
 }
 
-// Out of scope: HD, Unordered, cluster and MultiDB autopipeliners keep
-// master's read handling (no FD cache read path).
-func TestFDCSC_OutOfScope(t *testing.T) {
+// Unordered only changes where diverted commands run: the pipe keeps the cache
+// read path.
+func TestFDCSC_UnorderedKeepsReadPath(t *testing.T) {
 	s := newCSCFaultServer(t)
 	c, _ := newFDCSCClient(t, s)
 	for _, o := range []AutoPipelineOptions{{}, {Unordered: true}} {
@@ -681,18 +681,9 @@ func TestFDCSC_OutOfScope(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ap.cscReadPath() {
-			t.Fatalf("%+v is on the FD cache read path", o)
+		if !ap.cscReadPath() {
+			t.Fatalf("%+v is not on the cache read path", o)
 		}
 		_ = ap.Close()
-	}
-	noPipe, _ := newBarrierTestClient(t, s, func(o *Options) { o.PipelinePoolSize = -1 })
-	ap, err := noPipe.AutoPipelineWithOptions(&AutoPipelineOptions{FullDuplex: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ap.Close()
-	if ap.cscReadPath() {
-		t.Fatal("FD without a pipeline pool is on the read path")
 	}
 }

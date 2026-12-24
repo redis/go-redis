@@ -202,14 +202,11 @@ jobs:
           - "8.12.x" # Redis CE 8.12
         go-version:
           - "stable"
-        # One AutoPipeliner face per cell: the half-duplex blocking and async
-        # faces, and both with FullDuplex on (see newUniversalSubject in
+        # One AutoPipeliner face per cell (see newUniversalSubject in
         # main_test.go). Cells run in parallel and a red one names the face.
         subject:
           - ap-blocking
           - ap-async
-          - ap-fd-blocking
-          - ap-fd
     steps:
       - name: Checkout code
         uses: actions/checkout@v7

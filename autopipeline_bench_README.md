@@ -50,9 +50,9 @@ executed commands:
 
 1. **Normal** — a plain client; each `Set` is a blocking round-trip. Bounded by
    Redis's non-pipelined ceiling (like `redis-benchmark` without `-P`).
-2. **AutoPipelineBlocking** — the blocking face with a parallel-batch config:
+2. **AutoPipelineBlocking** — the blocking face:
    `ap.Set(...)` blocks until executed, the same call shape as a normal client.
-   Only one command per caller is in flight, but the flusher batches across the
+   Only one command per caller is in flight, but the pipe is shared by the
    2000 callers into deep pipelines.
 3. **AutoPipelineWindowed** — the deferred face: each caller submits a window of
    200 commands, then reads the results. Keeps pipelines deepest.
@@ -79,14 +79,6 @@ As one concrete example: an Apple Silicon laptop with a loopback Redis puts
 runner with dockerized Redis lands near half that on the CPU-bound variants —
 different absolutes, same multipliers and ordering.
 
-The autopipeline variants use an explicit parallel-batch config
-(`MaxBatchSize: 300, MaxConcurrentBatches: 80, Unordered: true`) — **not the
-ordered default**. The default (`MaxConcurrentBatches: 1`,
-`DefaultAutoPipelineOptions` / `DefaultBlockingAutoPipelineOptions`) serializes
-batch execution: blocking usage lands at roughly half the parallel-batch
-multiplier, while windowed submission stays well into the tens-of-x even
-ordered.
-
 ## The other benchmarks
 
 - **BenchmarkIndividualCommands** — plain-client baseline: one blocking
@@ -97,9 +89,8 @@ ordered.
   of a round-trip per command). The ceiling autopipelining approaches
   without anyone writing pipeline code.
 - **BenchmarkDispatchPath** — the engine's per-command dispatch cost with
-  honest `b.N` accounting: ns/op and allocs/op per executed command
-  (4 allocs/cmd on the submit path; unordered dispatch roughly halves the
-  ordered ns/op), plus the lone-command blocking fast path (~1 RTT).
+  honest `b.N` accounting: ns/op and allocs/op per executed command, plus a
+  lone blocking caller (~1 RTT).
 - **BenchmarkFutureFace** — the typed future face on the ordered default
   config: per-command reads (`InOrder`) vs windowed reads (`Window200`,
   roughly 2x InOrder).

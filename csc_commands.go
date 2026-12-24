@@ -594,7 +594,7 @@ func cscIntArg(cmd Cmder, pos int) (int, bool) {
 }
 
 // cscCanExtractRedisKeys applies the same invocation checks without allocating
-// the key slice that AutoPipeline's solo-dispatch gate does not need.
+// the key slice, for callers that only need the verdict.
 func cscCanExtractRedisKeys(meta cscCommandMeta, cmd Cmder) bool {
 	first, step, count := cscRedisKeyLayout(meta, cmd)
 	for i := range count {

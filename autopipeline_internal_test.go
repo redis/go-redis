@@ -55,11 +55,9 @@ func TestAutoPipelineLoneCallerFlushesImmediately(t *testing.T) {
 		t.Fatalf("flushdb: %v", err)
 	}
 	ap, err := newAutoPipeliner(client, &AutoPipelineOptions{
-		MaxBatchSize:         300,
-		MaxFlushDelay:        0, // default: no coalescing wait when idle
-		AdaptiveDelay:        false,
-		MaxConcurrentBatches: 5,
-		Unordered:            true,
+		MaxBatchSize:  300,
+		MaxFlushDelay: 0, // default: no coalescing wait when idle
+		Unordered:     true,
 	}, true)
 	if err != nil {
 		t.Fatalf("newAutoPipeliner: %v", err)
@@ -89,105 +87,6 @@ func TestAutoPipelineLoneCallerFlushesImmediately(t *testing.T) {
 
 	if v, err := client.Get(ctx, "lc-key").Result(); err != nil || v != "v" {
 		t.Fatalf("get lc-key = %q, %v; want \"v\", nil", v, err)
-	}
-}
-
-// TestAutoPipelineExplicitDelayWaitsFullWindow guards the gating: an explicit
-// MaxFlushDelay is an intentional accumulation window and must still be waited
-// in full (the idle fast path must NOT short-circuit it), so a later change
-// can't silently turn every explicit-delay command into an immediate flush.
-func TestAutoPipelineExplicitDelayWaitsFullWindow(t *testing.T) {
-	const delay = 100 * time.Millisecond
-
-	ctx := context.Background()
-	client := NewClient(&Options{Addr: internalTestRedisAddr()})
-	defer client.Close()
-
-	if err := probeRedis(internalTestRedisAddr()); err != nil {
-		t.Skipf("no redis: %v", err)
-	}
-	if err := client.Ping(ctx).Err(); err != nil {
-		t.Skipf("no redis: %v", err)
-	}
-	if err := client.FlushDB(ctx).Err(); err != nil {
-		t.Fatalf("flushdb: %v", err)
-	}
-	ap, err := newAutoPipeliner(client, &AutoPipelineOptions{
-		MaxBatchSize:         10000, // large: only the timer flushes
-		MaxFlushDelay:        delay,
-		AdaptiveDelay:        false,
-		MaxConcurrentBatches: 5,
-		Unordered:            true,
-	}, true)
-	if err != nil {
-		t.Fatalf("newAutoPipeliner: %v", err)
-	}
-	defer ap.Close()
-
-	start := time.Now()
-	// Typed call: goes through the engine (Do bypasses the pipeline entirely).
-	cmd := ap.Set(ctx, "ed-key", "v", 0)
-	if err := cmd.Err(); err != nil {
-		t.Fatalf("set: %v", err)
-	}
-	elapsed := time.Since(start)
-
-	// It should wait roughly the full delay (not flush early on a stalled queue).
-	if elapsed < delay/2 {
-		t.Fatalf("single command flushed in %v; explicit MaxFlushDelay=%v was not "+
-			"honored (the idle fast path must not apply to an explicit window)", elapsed, delay)
-	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("single command took %v; timer flush appears broken", elapsed)
-	}
-
-	if v, err := client.Get(ctx, "ed-key").Result(); err != nil || v != "v" {
-		t.Fatalf("get ed-key = %q, %v; want \"v\", nil", v, err)
-	}
-}
-
-// TestObserveBatchExecEWMA pins the round-trip smoothing behavior.
-func TestObserveBatchExecEWMA(t *testing.T) {
-	ap := &AutoPipeliner{}
-	ap.observeBatchExec(0) // ignored
-	if got := ap.execEWMA.Load(); got != 0 {
-		t.Fatalf("zero sample stored: %d", got)
-	}
-	ap.observeBatchExec(80 * time.Millisecond) // first sample: stored as-is
-	if got := ap.execEWMA.Load(); got != int64(80*time.Millisecond) {
-		t.Fatalf("first sample = %d", got)
-	}
-	ap.observeBatchExec(160 * time.Millisecond) // ewma += (sample-ewma)/8
-	want := int64(80*time.Millisecond) + int64(80*time.Millisecond)/8
-	if got := ap.execEWMA.Load(); got != want {
-		t.Fatalf("ewma after second sample = %d, want %d", got, want)
-	}
-}
-
-// TestSilenceGap pins the silence-fallback derivation: loopback round trips
-// clamp to the floor, slow links scale as exec/8, and the ceiling bounds how
-// long a stale expectation can delay a flush.
-func TestSilenceGap(t *testing.T) {
-	cases := []struct {
-		name string
-		ewma time.Duration
-		want time.Duration
-	}{
-		{"no sample yet", 0, silenceGapFloor},
-		{"loopback 100µs", 100 * time.Microsecond, silenceGapFloor},
-		{"fast lan 1ms", time.Millisecond, silenceGapFloor},
-		{"lan 4ms", 4 * time.Millisecond, 500 * time.Microsecond},
-		{"wan 12ms", 12 * time.Millisecond, 1500 * time.Microsecond},
-		{"slow wan 200ms (ceiling)", 200 * time.Millisecond, silenceGapCeil},
-	}
-	for _, c := range cases {
-		ap := &AutoPipeliner{}
-		if c.ewma > 0 {
-			ap.execEWMA.Store(int64(c.ewma))
-		}
-		if got := ap.silenceGap(); got != c.want {
-			t.Errorf("%s: silenceGap() with ewma %v = %v, want %v", c.name, c.ewma, got, c.want)
-		}
 	}
 }
 
@@ -282,46 +181,6 @@ func TestSubmitRejectedOnBlockingFace(t *testing.T) {
 	}
 }
 
-// TestNumShardsRequiresUnorderedOnAsyncFace verifies construction fails for
-// NumShards>1 on the ordered async face (round-robin shards flush concurrently
-// and do not preserve submit order), while the blocking face and Unordered
-// configs are accepted.
-func TestNumShardsRequiresUnorderedOnAsyncFace(t *testing.T) {
-	client := NewClient(&Options{Addr: internalTestRedisAddr()})
-	defer client.Close()
-
-	if _, err := client.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{NumShards: 4}); err == nil ||
-		!strings.Contains(err.Error(), "Unordered") {
-		t.Fatalf("async ordered NumShards=4: got err %v, want Unordered requirement", err)
-	}
-
-	aap, err := client.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{NumShards: 4, MaxConcurrentBatches: 4, Unordered: true})
-	if err != nil {
-		t.Fatalf("async unordered NumShards=4: %v", err)
-	}
-	_ = aap.Close()
-
-	// Blocking face is exempt: callers wait per command and Submit is rejected.
-	ap, err := client.AutoPipelineWithOptions(&AutoPipelineOptions{NumShards: 4})
-	if err != nil {
-		t.Fatalf("blocking NumShards=4: %v", err)
-	}
-	_ = ap.Close()
-}
-
-// TestAdaptiveDelayRequiresMaxFlushDelay verifies the silent-no-op combination
-// is rejected at construction.
-func TestAdaptiveDelayRequiresMaxFlushDelay(t *testing.T) {
-	cfg := &AutoPipelineOptions{AdaptiveDelay: true}
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "MaxFlushDelay") {
-		t.Fatalf("AdaptiveDelay without MaxFlushDelay: got %v, want validation error", err)
-	}
-	ok := &AutoPipelineOptions{AdaptiveDelay: true, MaxFlushDelay: time.Millisecond}
-	if err := ok.Validate(); err != nil {
-		t.Fatalf("AdaptiveDelay with MaxFlushDelay: %v", err)
-	}
-}
-
 // TestDoBypassesPipeline verifies Do runs on a normal connection: a
 // connection-state command through Do must not poison the shared pipeline
 // pool for later batched commands.
@@ -409,40 +268,6 @@ func TestDoBypassesPipeline(t *testing.T) {
 	}
 }
 
-// ===== from autopipeline_shards_test.go =====
-// TestAutoPipelineShardCountDecoupled verifies that the shard count no longer
-// follows MaxConcurrentBatches: a standalone autopipeliner defaults to a single
-// deep queue regardless of the permit budget, and NumShards overrides it.
-func TestAutoPipelineShardCountDecoupled(t *testing.T) {
-	client := NewClient(&Options{Addr: internalTestRedisAddr()})
-	defer client.Close()
-
-	ap, err := client.AutoPipelineWithOptions(&AutoPipelineOptions{
-		MaxConcurrentBatches: 4,
-		Unordered:            true,
-	})
-	if err != nil {
-		t.Fatalf("AutoPipeline: %v", err)
-	}
-	if got := ap.numShards(); got != 1 {
-		t.Fatalf("standalone default shards = %d, want 1 (must not follow MaxConcurrentBatches)", got)
-	}
-	_ = ap.Close()
-
-	ap2, err := client.AutoPipelineWithOptions(&AutoPipelineOptions{
-		MaxConcurrentBatches: 2,
-		Unordered:            true,
-		NumShards:            4,
-	})
-	if err != nil {
-		t.Fatalf("AutoPipeline with NumShards: %v", err)
-	}
-	if got := ap2.numShards(); got != 4 {
-		t.Fatalf("NumShards=4 gave %d shards, want 4", got)
-	}
-	_ = ap2.Close()
-}
-
 // TestAutoPipelineNumShardsValidation verifies a negative NumShards is rejected
 // at construction instead of being silently coerced.
 func TestAutoPipelineNumShardsValidation(t *testing.T) {
@@ -452,45 +277,6 @@ func TestAutoPipelineNumShardsValidation(t *testing.T) {
 	_, err := client.AutoPipelineWithOptions(&AutoPipelineOptions{NumShards: -1})
 	if err == nil || !strings.Contains(err.Error(), "NumShards") {
 		t.Fatalf("NumShards=-1: got err %v, want NumShards validation error", err)
-	}
-}
-
-// TestClusterAutoPipelineOptionsShardDefault verifies the cluster wiring fills
-// in a multi-shard default (slot routing needs several shards) without mutating
-// the caller's config, and leaves an explicit NumShards untouched.
-func TestClusterAutoPipelineOptionsShardDefault(t *testing.T) {
-	user := &AutoPipelineOptions{MaxConcurrentBatches: 8, Unordered: true}
-	got := clusterAutoPipelineOptions(user)
-	if got == user {
-		t.Fatalf("expected a copy when filling the default, got the same pointer")
-	}
-	if user.NumShards != 0 {
-		t.Fatalf("caller's config mutated: NumShards=%d, want 0", user.NumShards)
-	}
-	if want := numAutoPipelineShards(); got.NumShards != want {
-		t.Fatalf("cluster default NumShards = %d, want %d", got.NumShards, want)
-	}
-	if !got.contentSharded {
-		t.Fatalf("cluster default must mark contentSharded (slot routing preserves per-key order)")
-	}
-
-	// The DEFAULT config (MaxConcurrentBatches=1) must still get several
-	// slot-routed shards — deriving the shard count from the permit budget
-	// once collapsed cluster slot routing to a single shard at the default.
-	def := clusterAutoPipelineOptions(DefaultAutoPipelineOptions())
-	if want := numAutoPipelineShards(); def.NumShards != want {
-		t.Fatalf("cluster default-config NumShards = %d, want %d (slot routing must not be collapsed by the permit budget)", def.NumShards, want)
-	}
-
-	// An explicit NumShards is preserved, but the cluster still marks
-	// contentSharded so slot routing (which keeps per-key order) is not rejected
-	// on the deferred (async) face; the caller's config must not be mutated.
-	explicit := &AutoPipelineOptions{MaxConcurrentBatches: 8, Unordered: true, NumShards: 3}
-	if got := clusterAutoPipelineOptions(explicit); got.NumShards != 3 || !got.contentSharded {
-		t.Fatalf("explicit NumShards must be preserved with contentSharded set, got %+v", got)
-	}
-	if explicit.contentSharded {
-		t.Fatalf("caller config mutated: contentSharded set on the original")
 	}
 }
 
@@ -1206,52 +992,6 @@ func TestFDLimiterReplyLevelErrorReportsNil(t *testing.T) {
 	}
 }
 
-// TestDispatchChunkedAbortsAfterFailedPrefix pins chunked dispatch's
-// ordered-stream contract at the unit level: when an earlier chunk dies on a
-// transport-class failure (here a hook abort), later chunks are NOT
-// dispatched — the unchunked path fails the batch as a unit, and later
-// commands must not overtake a failed prefix. All commands carry the failure.
-// (Unit-level on purpose: through the public API the byte cap wakes the
-// flusher mid-submission, so one logical batch may split into several drains
-// and the "single dispatch" assertion races. Direct dispatch pins one drain.)
-func TestDispatchChunkedAbortsAfterFailedPrefix(t *testing.T) {
-	ctx := context.Background()
-	client := NewClient(&Options{Addr: internalTestRedisAddr(), MaxRetries: -1})
-	defer client.Close()
-	if err := probeRedis(internalTestRedisAddr()); err != nil {
-		t.Skipf("no redis: %v", err)
-	}
-	if err := client.Ping(ctx).Err(); err != nil {
-		t.Skipf("no redis: %v", err)
-	}
-	var dispatches atomic.Int32
-	client.AddHook(chunkBreakerHook{dispatches: &dispatches})
-
-	ap, err := client.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{
-		MaxBatchSize:  100,
-		MaxBatchBytes: 150 * 1024, // ~2 x 64KiB per chunk -> 5 chunks of 2
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	value := strings.Repeat("x", 64*1024)
-	cmds := make([]Cmder, 10)
-	for i := range cmds {
-		cmds[i] = NewStatusCmd(ctx, "set", "cab:"+strconv.Itoa(i), value)
-	}
-	ap.dispatchCmdsMaybeChunked(ctx, [][]Cmder{cmds}, len(cmds))
-
-	for i, cmd := range cmds {
-		if err := cmd.Err(); err == nil || !strings.Contains(err.Error(), "chunk breaker") {
-			t.Fatalf("cmd %d: err = %v, want the chunk breaker error on every command", i, err)
-		}
-	}
-	if n := dispatches.Load(); n != 1 {
-		t.Fatalf("hook saw %d chunk dispatches, want exactly 1 (later chunks must not run after a failed prefix)", n)
-	}
-}
-
 // chunkBreakerHook aborts every pipeline dispatch it sees (without calling
 // next) and counts them.
 type chunkBreakerHook struct {
@@ -1264,39 +1004,6 @@ func (h chunkBreakerHook) ProcessPipelineHook(next ProcessPipelineHook) ProcessP
 	return func(ctx context.Context, cmds []Cmder) error {
 		h.dispatches.Add(1)
 		return errors.New("chunk breaker")
-	}
-}
-
-// TestEnqueueStampsReadyUnderStripeLock pins the setReady ordering the
-// cluster node-executor registration depends on: on the deferred face the
-// gating batch is published on the command BEFORE it becomes visible to a
-// drain (both sides hold the stripe lock), so a flush racing the submitter
-// can never take a command whose readyBatch is still nil — which would skip
-// its batch during node-executor registration and let a node hook
-// self-deadlock (codex on #3942).
-func TestEnqueueStampsReadyUnderStripeLock(t *testing.T) {
-	client := NewClient(&Options{Addr: internalTestRedisAddr()})
-	defer client.Close()
-	if err := client.Ping(context.Background()).Err(); err != nil {
-		t.Skipf("no redis: %v", err)
-	}
-	ap, err := client.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{
-		MaxBatchSize:  100,
-		MaxFlushDelay: time.Hour, // hold the drain so the queue state is inspectable
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := NewStatusCmd(context.Background(), "set", "readystamp", "v")
-	batch := ap.enqueue(cmd)
-	if got := cmd.readyBatch(); got != batch {
-		t.Fatalf("readyBatch right after enqueue = %p, want the enqueued batch %p (must be stamped under the stripe lock)", got, batch)
-	}
-	if err := ap.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Err(); err != nil {
-		t.Fatalf("drained command: %v", err)
 	}
 }
 
@@ -1757,40 +1464,6 @@ func (h dispatchGateHook) ProcessPipelineHook(next ProcessPipelineHook) ProcessP
 	}
 }
 
-// TestConfigDoesNotLeakInternalSharding pins that the exported effective config
-// carries no internal-only bits: a cluster autopipeliner sets contentSharded to
-// tell Validate its shards are slot-routed, and copying that config into a
-// STANDALONE async autopipeliner would silence the NumShards>1 ordering
-// requirement for round-robin shards, which really do reorder (codex on #3942).
-func TestConfigDoesNotLeakInternalSharding(t *testing.T) {
-	ctx := context.Background()
-	cc := NewClusterClient(&ClusterOptions{Addrs: []string{":16600", ":16601", ":16602"}})
-	defer cc.Close()
-	if err := cc.Ping(ctx).Err(); err != nil {
-		t.Skipf("no cluster: %v", err)
-	}
-	clusterAP, err := cc.AsyncAutoPipeline()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer clusterAP.Close()
-
-	cfg := clusterAP.Config()
-	if cfg.contentSharded {
-		t.Error("Config() exposes the internal contentSharded flag")
-	}
-
-	// The round-trip must be rejected: many shards, ordered, deferred face.
-	cfg.NumShards = 4
-	cfg.Unordered = false
-	client := NewClient(&Options{Addr: internalTestRedisAddr()})
-	defer client.Close()
-	if _, err := client.AsyncAutoPipelineWithOptions(&cfg); err == nil {
-		t.Error("standalone async autopipeliner accepted NumShards>1 without Unordered, " +
-			"via a config copied from a cluster autopipeliner — the ordering check was bypassed")
-	}
-}
-
 // TestEvalDoesNotAwaitOnAsyncFace pins the deferred contract for the Eval
 // family: the NOSCRIPT normalization must not read the result while it is still
 // pending, or every ap.Eval/EvalSha becomes synchronous (codex on #3942).
@@ -1891,64 +1564,6 @@ func TestBlockingSetCoversEveryReadTimeoutHelper(t *testing.T) {
 	} {
 		if isBlockingCmd(NewCmd(ctx, args...)) {
 			t.Errorf("isBlockingCmd(%v) = true, want false", args)
-		}
-	}
-}
-
-// TestNoRetryRunsIsolatePolicyAndPreserveOrder pins BOTH halves of retry
-// isolation. A zero-copy read forbids retries because its reply decodes into a
-// caller buffer, and cmdsContainNoRetry applies that verdict to a whole
-// dispatched slice — so a shared batch must not put one in with retryable
-// commands. But the split must never REORDER: grouping all retryable commands
-// ahead of the no-retry ones would run a later SET before an earlier zero-copy
-// GET of the same key, and the ordered faces promise submit order. Contiguous
-// runs satisfy both (both findings by codex on #3942 — the reordering bug came
-// from the first fix for the retry leak).
-func TestNoRetryRunsIsolatePolicyAndPreserveOrder(t *testing.T) {
-	ctx := context.Background()
-	mk := func(tag string) Cmder { return NewStatusCmd(ctx, "set", tag, "v") }
-	mkZC := func(tag string) Cmder {
-		return NewZeroCopyStringCmd(ctx, make([]byte, 8), "get", tag)
-	}
-	if !mkZC("x").NoRetry() {
-		t.Fatal("precondition: zero-copy read should forbid retries")
-	}
-
-	// Uniform batches: no split at all, so no extra dispatch and no allocation.
-	if runs := splitRetryRuns([]Cmder{mk("a"), mk("b"), mk("c")}); runs != nil {
-		t.Errorf("all-retryable batch was split into %d runs, want no split", len(runs))
-	}
-	if runs := splitRetryRuns([]Cmder{mkZC("a"), mkZC("b")}); runs != nil {
-		t.Errorf("all-no-retry batch was split into %d runs, want no split", len(runs))
-	}
-
-	// Mixed: contiguous runs, each policy-uniform, concatenating back to the
-	// ORIGINAL order.
-	zc, s1, s2, zc2 := mkZC("zc1"), mk("s1"), mk("s2"), mkZC("zc2")
-	original := []Cmder{zc, s1, s2, zc2}
-	runs := splitRetryRuns(original)
-	if len(runs) != 3 {
-		t.Fatalf("got %d runs, want 3 (noRetry | retryable,retryable | noRetry)", len(runs))
-	}
-	var flat []Cmder
-	for _, run := range runs {
-		if len(run) == 0 {
-			t.Fatal("empty run")
-		}
-		policy := run[0].NoRetry()
-		for _, cmd := range run {
-			if cmd.NoRetry() != policy {
-				t.Error("run mixes retry policies: cmdsContainNoRetry would leak across callers")
-			}
-		}
-		flat = append(flat, run...)
-	}
-	if len(flat) != len(original) {
-		t.Fatalf("runs cover %d commands, want %d", len(flat), len(original))
-	}
-	for i := range original {
-		if flat[i] != original[i] {
-			t.Fatalf("ORDER VIOLATION at %d: runs reorder the batch, so a later write could execute before an earlier read", i)
 		}
 	}
 }
@@ -2075,72 +1690,6 @@ func (h cacheHook) ProcessPipelineHook(next ProcessPipelineHook) ProcessPipeline
 	}
 }
 
-// TestSuccessfulHookShortCircuitIsHonored pins hook parity with plain
-// pipelines: a hook that supplies results and returns nil without calling next
-// has succeeded, and the engine must not overwrite that with an error. It used
-// to synthesize one, so a caching hook that works on Pipeline made every
-// autopipelined batch fail (codex on #3942).
-func TestSuccessfulHookShortCircuitIsHonored(t *testing.T) {
-	ctx := context.Background()
-	client := NewClient(&Options{Addr: internalTestRedisAddr()})
-	defer client.Close()
-	if err := probeRedis(internalTestRedisAddr()); err != nil {
-		t.Skipf("no redis: %v", err)
-	}
-	if err := client.Ping(ctx).Err(); err != nil {
-		t.Skipf("no redis: %v", err)
-	}
-	var armed atomic.Bool
-	var calls atomic.Int32
-	client.AddHook(cacheHook{armed: &armed, value: "from-cache", calls: &calls})
-
-	// Baseline: a plain pipeline accepts the successful short-circuit.
-	armed.Store(true)
-	pipe := client.Pipeline()
-	pg := pipe.Get(ctx, "sc:key")
-	if _, err := pipe.Exec(ctx); err != nil {
-		t.Fatalf("plain pipeline rejected a successful short-circuit: %v", err)
-	}
-	if v, err := pg.Result(); err != nil || v != "from-cache" {
-		t.Fatalf("plain pipeline: v=%q err=%v, want the cached value", v, err)
-	}
-	armed.Store(false)
-
-	for _, tc := range []struct {
-		name  string
-		build func() (*AutoPipeliner, error)
-	}{
-		{"async", func() (*AutoPipeliner, error) { return client.AsyncAutoPipeline() }},
-		{"blocking", func() (*AutoPipeliner, error) { return client.AutoPipeline() }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ap, err := tc.build()
-			if err != nil {
-				t.Fatal(err)
-			}
-			armed.Store(true)
-			defer armed.Store(false)
-			// Several commands so the batched path (not just the solo one) runs.
-			gets := make([]*StringCmd, 4)
-			for i := range gets {
-				gets[i] = ap.Get(ctx, "sc:key:"+strconv.Itoa(i))
-			}
-			for i, g := range gets {
-				v, err := g.Result()
-				if err != nil {
-					t.Fatalf("cmd %d: err = %v, want nil — a successful short-circuit was rewritten to an error", i, err)
-				}
-				if v != "from-cache" {
-					t.Fatalf("cmd %d: v = %q, want the value the hook supplied", i, v)
-				}
-			}
-		})
-	}
-	if calls.Load() == 0 {
-		t.Error("the hook never ran; the test proved nothing")
-	}
-}
-
 // TestRoutingKeepsCommandOffTheBatchPath pins the hook cluster wiring uses
 // for commands whose routing is not slot-derived (ReqSpecial, e.g. FT.CURSOR
 // READ): batched, mapCmdsByNode would route them by slot and reach the wrong
@@ -2190,50 +1739,6 @@ func TestRoutingKeepsCommandOffTheBatchPath(t *testing.T) {
 	}
 }
 
-// TestRetryRunsStopAfterFailedPrefix pins the ordered-stream contract for the
-// retry-policy runs, the same rule the byte chunker follows: once a run dies on
-// a transport-class failure, later runs must NOT be dispatched — they would
-// overtake a failed prefix — and must carry that error. Both paths now share
-// dispatchSequential precisely because each got this wrong on its own (codex on
-// #3942).
-func TestRetryRunsStopAfterFailedPrefix(t *testing.T) {
-	ctx := context.Background()
-	client := NewClient(&Options{Addr: internalTestRedisAddr(), MaxRetries: -1})
-	defer client.Close()
-	if err := probeRedis(internalTestRedisAddr()); err != nil {
-		t.Skipf("no redis: %v", err)
-	}
-	if err := client.Ping(ctx).Err(); err != nil {
-		t.Skipf("no redis: %v", err)
-	}
-	var dispatches atomic.Int32
-	client.AddHook(chunkBreakerHook{dispatches: &dispatches})
-
-	ap, err := client.AsyncAutoPipeline()
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Mixed batch -> several runs. The first run must fail and stop the rest.
-	zc := NewZeroCopyStringCmd(ctx, make([]byte, 8), "get", "runs:zc")
-	cmds := []Cmder{
-		zc,
-		NewStatusCmd(ctx, "set", "runs:a", "v"),
-		NewStatusCmd(ctx, "set", "runs:b", "v"),
-		NewZeroCopyStringCmd(ctx, make([]byte, 8), "get", "runs:zc2"),
-	}
-	ap.dispatchCmds(ctx, [][]Cmder{cmds}, len(cmds))
-
-	if n := dispatches.Load(); n != 1 {
-		t.Fatalf("hook saw %d run dispatches, want exactly 1 (later runs must not overtake a failed prefix)", n)
-	}
-	for i, cmd := range cmds {
-		err := cmd.rawErr()
-		if err == nil || !strings.Contains(err.Error(), "chunk breaker") {
-			t.Fatalf("cmd %d: err = %v, want the prefix failure on every command", i, err)
-		}
-	}
-}
-
 // TestAsyncProcessReportsSubmitRejection pins that the deferred face's Process
 // returns SUBMIT-time errors. Callers reaching the engine through
 // UniversalClient.Process only see this return value, so swallowing a rejection
@@ -2273,86 +1778,7 @@ func TestAsyncProcessReportsSubmitRejection(t *testing.T) {
 	}
 }
 
-// TestAutopipelineSoloRoutingGate pins #3962: a cacheable solo straggler is
-// routed through the cache-honoring Process path (main pool) ONLY when the
-// client has client-side caching active. A non-CSC client (the default) must
-// keep cacheable solos on the pipeline pool the straggler gate probed, so
-// the live eligibility gate must report false there and true for a cacheable
-// command on a CSC client — and false again after CSC disables itself mid-life.
-func TestAutopipelineSoloRoutingGate(t *testing.T) {
-	ctx := context.Background()
-
-	// Non-CSC client: dial-free and deterministic.
-	plain := NewClient(&Options{Addr: "localhost:1", Protocol: 3})
-	defer plain.Close()
-	ap, err := plain.AsyncAutoPipeline()
-	if err != nil {
-		t.Fatalf("AsyncAutoPipeline: %v", err)
-	}
-	defer ap.Close()
-	if ap.cscActiveFn == nil || ap.cscActiveFn() {
-		t.Fatal("non-CSC client: cache-honoring solo path is active")
-	}
-
-	cluster := NewClusterClient(&ClusterOptions{
-		Addrs:                 []string{"localhost:1"},
-		Protocol:              3,
-		ClientSideCacheConfig: &ClientSideCacheConfig{MaxEntries: 128},
-	})
-	defer cluster.Close()
-	clusterAP, err := cluster.AsyncAutoPipeline()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer clusterAP.Close()
-	if clusterAP.cscActiveFn == nil || !clusterAP.cscActiveFn() ||
-		clusterAP.cscEligibleFn == nil || !clusterAP.cscEligibleFn(NewStringCmd(ctx, "get", "k")) {
-		t.Fatal("cluster CSC client: GET must reach the node's cache-honoring path")
-	}
-	if clusterAP.cscEligibleFn(NewDurationCmd(ctx, time.Second, "ttl", "k")) {
-		t.Fatal("cluster CSC client: TTL must stay on the pipeline path")
-	}
-
-	// CSC client: needs a live RESP3 server for CLIENT TRACKING to attach.
-	if err := probeRedis(internalTestRedisAddr()); err != nil {
-		t.Skipf("no redis for the CSC half: %v", err)
-	}
-	if err := NewClient(&Options{Addr: internalTestRedisAddr(), Protocol: 3}).Ping(ctx).Err(); err != nil {
-		t.Skipf("no redis for the CSC half: %v", err)
-	}
-	cscC := NewClient(&Options{
-		Addr:                  internalTestRedisAddr(),
-		Protocol:              3,
-		ClientSideCacheConfig: &ClientSideCacheConfig{MaxEntries: 128},
-	})
-	defer cscC.Close()
-	if err := cscC.Ping(ctx).Err(); err != nil {
-		t.Skipf("no redis: %v", err)
-	}
-	if !cscC.autopipelineCSCActive() {
-		t.Skip("client-side caching did not attach (server lacks CLIENT TRACKING?)")
-	}
-	apc, err := cscC.AsyncAutoPipeline()
-	if err != nil {
-		t.Fatalf("AsyncAutoPipeline (csc): %v", err)
-	}
-	defer apc.Close()
-	if apc.cscActiveFn == nil || !apc.cscActiveFn() ||
-		apc.cscEligibleFn == nil || !apc.cscEligibleFn(NewStringCmd(ctx, "get", "k")) {
-		t.Fatal("CSC client: GET is not eligible for the cache-honoring solo path")
-	}
-	if apc.cscEligibleFn(NewDurationCmd(ctx, time.Second, "ttl", "k")) {
-		t.Fatal("CSC client: TTL must stay on the pipeline path")
-	}
-	// Mid-life disable (RESP3 fallback, processor damping): the LIVE gate must
-	// flip so cacheable solos return to the pipeline pool.
-	cscC.disableCSCServing(ctx, "test: mid-life disable")
-	if apc.cscActiveFn() {
-		t.Fatal("CSC gate still reports active after CSC disabled itself mid-life")
-	}
-}
-
-func TestAutopipelineCSCEligibilityUsesMetadataOverrides(t *testing.T) {
+func TestCSCInvocationEligibilityUsesMetadataOverrides(t *testing.T) {
 	store := newCommandMetadataStore(&CommandMetadataConfig{
 		Overrides: map[string]*CommandInfo{
 			"get": nil,
@@ -2365,15 +1791,15 @@ func TestAutopipelineCSCEligibilityUsesMetadataOverrides(t *testing.T) {
 	defer store.stopAndJoin()
 
 	c := &baseClient{cmdMeta: store}
-	if c.autopipelineCSCEligible(NewStringCmd(context.Background(), "get", "k")) {
-		t.Fatal("nil GET override must disable the cache-honoring solo path")
+	if _, ok := cscInvocationMeta(c.metadataView(), NewStringCmd(context.Background(), "get", "k")); ok {
+		t.Fatal("nil GET override must make GET uncacheable")
 	}
-	if !c.autopipelineCSCEligible(NewStringCmd(context.Background(), "module.read", "k")) {
-		t.Fatal("cacheable application override must enable the cache-honoring solo path")
+	if _, ok := cscInvocationMeta(c.metadataView(), NewStringCmd(context.Background(), "module.read", "k")); !ok {
+		t.Fatal("an application override must make its command cacheable")
 	}
 }
 
-func TestAutopipelineCSCEligibilityChecksInvocation(t *testing.T) {
+func TestCSCInvocationEligibilityChecksInvocation(t *testing.T) {
 	c := &baseClient{}
 	for _, tc := range []struct {
 		cmd  Cmder
@@ -2389,7 +1815,7 @@ func TestAutopipelineCSCEligibilityChecksInvocation(t *testing.T) {
 		{makeCmd("zdiff", 3, "one", "two"), false},
 		{makeCmd("hget", "key", clusterBinaryKey("field")), false},
 	} {
-		if got := c.autopipelineCSCEligible(tc.cmd); got != tc.want {
+		if _, got := cscInvocationMeta(c.metadataView(), tc.cmd); got != tc.want {
 			t.Errorf("%v: eligible=%v, want %v", tc.cmd.Args(), got, tc.want)
 		}
 	}
@@ -2458,84 +1884,6 @@ func (panicNoRetryCmd) NoRetry() bool { panic("test: NoRetry panic") }
 type panicSetErrCmd struct{ Cmder }
 
 func (panicSetErrCmd) SetErr(error) { panic("test: SetErr panic") }
-
-// A custom Cmder's Args() runs on the full-duplex writer's recover-less serve
-// loop when sizing a batch. cmdApproxBytesSafe must convert a panic there into an
-// error (wrapping errFDPanicRecovered) so the caller can drop the one command
-// instead of crashing the engine.
-func TestCmdApproxBytesSafeRecoversArgsPanic(t *testing.T) {
-	ctx := context.Background()
-	if n, err := cmdApproxBytesSafe(NewStatusCmd(ctx, "get", "k")); err != nil || n <= 0 {
-		t.Fatalf("clean sizing: n=%d err=%v; want n>0, err=nil", n, err)
-	}
-	n, err := cmdApproxBytesSafe(panicArgsCmd{NewStatusCmd(ctx, "get", "k")})
-	if err == nil {
-		t.Fatal("panicking Args(): want error, got nil")
-	}
-	if !errors.Is(err, errFDPanicRecovered) {
-		t.Fatalf("panicking Args(): err=%v; want it to wrap errFDPanicRecovered", err)
-	}
-	if n != 0 {
-		t.Fatalf("panicking Args(): n=%d; want 0", n)
-	}
-}
-
-// TestEnqueueSizingPanicDoesNotWedgeStripe pins the half-duplex enqueue sizing
-// fix (cursor bugbot + codex on #4002): with MaxBatchBytes on by default,
-// enqueue sizes every command, and sizing runs user code (cmd.Args() on a
-// custom Cmder, MarshalBinary on a BinaryMarshaler arg). It used to run under
-// the stripe mutex, so a panic there left the stripe locked forever: every
-// later enqueue on it parked and Close could only time out. Sizing now runs
-// before the lock, panic-safely, and fails just that command.
-//
-// Red-check: move the sizing back under st.mu.Lock (or call cmdApproxBytes
-// there) -> the panic escapes enqueue with the stripe still locked, and the
-// TryLock below fails.
-func TestEnqueueSizingPanicDoesNotWedgeStripe(t *testing.T) {
-	client := NewClient(&Options{Addr: "localhost:1"}) // never dialed
-	t.Cleanup(func() { _ = client.Close() })
-	ap, err := newAutoPipeliner(client, &AutoPipelineOptions{}, true)
-	if err != nil {
-		t.Fatalf("newAutoPipeliner: %v", err)
-	}
-	t.Cleanup(func() { _ = ap.Close() })
-	if ap.config.MaxBatchBytes <= 0 {
-		t.Fatal("precondition: MaxBatchBytes must default on, or enqueue never sizes")
-	}
-
-	cmd := panicArgsCmd{NewStatusCmd(context.Background(), "get", "k")}
-	var escaped interface{}
-	var batch *apBatch
-	func() {
-		defer func() { escaped = recover() }()
-		batch = ap.enqueue(cmd)
-	}()
-	if escaped != nil {
-		t.Fatalf("sizing panic escaped enqueue (stripe left locked): %v", escaped)
-	}
-	if batch != completedBatch {
-		t.Fatal("a command that panics while sizing must be failed and dropped (completedBatch), not queued")
-	}
-	if !errors.Is(cmd.Err(), errFDPanicRecovered) {
-		t.Fatalf("cmd.Err() = %v; want it to wrap errFDPanicRecovered", cmd.Err())
-	}
-	// Every stripe must still be lockable and empty: nothing may hold a mutex
-	// after the panic, and the poisoned command must not have been queued.
-	// TryLock never blocks, so a wedged stripe fails here instead of hanging.
-	for i, s := range ap.shards {
-		for j := range s.stripes {
-			st := &s.stripes[j]
-			if !st.mu.TryLock() {
-				t.Fatalf("shard %d stripe %d mutex still held after a sizing panic", i, j)
-			}
-			st.mu.Unlock()
-			if st.queueLen.Load() != 0 || st.queueBytes.Load() != 0 {
-				t.Fatalf("shard %d stripe %d queued the panicking command: len=%d bytes=%d",
-					i, j, st.queueLen.Load(), st.queueBytes.Load())
-			}
-		}
-	}
-}
 
 // TestIsHImportCmdMatchesRawByName pins codex on #4002: HIMPORT submitted as a
 // raw command (NewCmd/NewStatusCmd(ctx, "himport", ...)) carries no himportCmder
@@ -2746,25 +2094,6 @@ func TestNewFDEnginePublishesResolvedDefaults(t *testing.T) {
 	}
 }
 
-// The full-duplex tuning fields are consumed only when FullDuplex is enabled, so a
-// negative on one of them must not reject an otherwise valid half-duplex config; it
-// is still rejected when FullDuplex is on.
-func TestFullDuplexTuningValidatedOnlyWhenEnabled(t *testing.T) {
-	off := &AutoPipelineOptions{FullDuplexWindow: -1, FullDuplexIdleTimeout: -1, FullDuplexMaxHold: -1}
-	if err := off.Validate(); err != nil {
-		t.Errorf("FullDuplex off: negative FD tuning should not error, got %v", err)
-	}
-	for _, on := range []*AutoPipelineOptions{
-		{FullDuplex: true, FullDuplexWindow: -1},
-		{FullDuplex: true, FullDuplexIdleTimeout: -1},
-		{FullDuplex: true, FullDuplexMaxHold: -1},
-	} {
-		if err := on.Validate(); err == nil {
-			t.Errorf("FullDuplex on with a negative FD field %+v: want error, got nil", on)
-		}
-	}
-}
-
 // TestGetOrCreateAutoPipelinerDrainsEngineLostToSharedClose pins the getter's
 // handling of a sharer Close that lands between its entry check and its close-hook
 // registration (cursor bugbot on #4002). The engine it just built must be fully
@@ -2838,12 +2167,8 @@ func TestAutoPipelineMaxQueuedCommandsValidate(t *testing.T) {
 	if err := (&AutoPipelineOptions{MaxQueuedCommands: -1}).Validate(); err == nil {
 		t.Fatal("negative MaxQueuedCommands must be rejected")
 	}
-	// Allowed with FullDuplex: it then caps the commands run outside the pipeline.
-	if err := (&AutoPipelineOptions{MaxQueuedCommands: 10, FullDuplex: true}).Validate(); err != nil {
-		t.Fatalf("MaxQueuedCommands with FullDuplex must be valid: %v", err)
-	}
 	if err := (&AutoPipelineOptions{MaxQueuedCommands: 10}).Validate(); err != nil {
-		t.Fatalf("half-duplex MaxQueuedCommands must be valid: %v", err)
+		t.Fatalf("MaxQueuedCommands must be valid: %v", err)
 	}
 }
 
@@ -2877,61 +2202,10 @@ func waitQueuedZero(t *testing.T, ap *AutoPipeliner) {
 	}
 }
 
-// TestAutoPipelineMaxQueuedCommandsRejectsAsync fills the limit with commands
-// that cannot complete, checks the next ones fail at once with
-// ErrAutoPipelineQueueFull, then checks the slots come back.
-func TestAutoPipelineMaxQueuedCommandsRejectsAsync(t *testing.T) {
-	ctx := context.Background()
-	client, gate, armed := maxQueuedTestClient(t)
-
-	const limit = 4
-	ap, err := newAutoPipeliner(client, &AutoPipelineOptions{MaxQueuedCommands: limit}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ap.Close()
-	armed.Store(true)
-
-	// One diverted command (Do runs outside the pipeline) plus queued SETs.
-	accepted := []Cmder{ap.Do(ctx, "PING")}
-	for i := 0; i < limit-1; i++ {
-		accepted = append(accepted, ap.Set(ctx, "mq:k", i, 0))
-	}
-	if got := ap.queued.Load(); got != limit {
-		t.Fatalf("queued = %d, want %d", got, limit)
-	}
-
-	// At the limit: queued and diverted submits both fail without blocking.
-	rejected := []Cmder{ap.Set(ctx, "mq:k", "x", 0), ap.Do(ctx, "PING")}
-	for _, cmd := range rejected {
-		if err := cmd.Err(); !errors.Is(err, ErrAutoPipelineQueueFull) {
-			t.Fatalf("%s at the limit: err = %v, want ErrAutoPipelineQueueFull", cmd.Name(), err)
-		}
-	}
-	if err := ap.Process(ctx, NewStatusCmd(ctx, "set", "mq:k", "y")); !errors.Is(err, ErrAutoPipelineQueueFull) {
-		t.Fatalf("Process at the limit returned %v, want ErrAutoPipelineQueueFull", err)
-	}
-
-	armed.Store(false)
-	close(gate)
-	for _, cmd := range accepted {
-		if err := cmd.Err(); err != nil {
-			t.Fatalf("accepted %s failed: %v", cmd.Name(), err)
-		}
-	}
-	waitQueuedZero(t, ap)
-
-	if err := ap.Set(ctx, "mq:k", "z", 0).Err(); err != nil {
-		t.Fatalf("submit after slots freed: %v", err)
-	}
-	waitQueuedZero(t, ap)
-}
-
-// TestAutoPipelineMaxQueuedCommandsRejectKeepsArrivalsNonNegative checks that
-// rejected submits consume announced arrivals but never drive the counter
-// negative, so a caller retrying in a loop cannot hide the next wave
-// (Cursor Bugbot on #4070).
-func TestAutoPipelineMaxQueuedCommandsRejectKeepsArrivalsNonNegative(t *testing.T) {
+// TestAutoPipelineMaxQueuedCommandsDiverted checks that the limit caps
+// commands run outside the pipeline, while the pipe itself is not counted (it is
+// bounded by FullDuplexWindow).
+func TestAutoPipelineMaxQueuedCommandsDiverted(t *testing.T) {
 	ctx := context.Background()
 	client, gate, armed := maxQueuedTestClient(t)
 
@@ -2940,172 +2214,6 @@ func TestAutoPipelineMaxQueuedCommandsRejectKeepsArrivalsNonNegative(t *testing.
 		t.Fatal(err)
 	}
 	defer ap.Close()
-	armed.Store(true)
-	held := ap.Set(ctx, "mq:e", "1", 0)
-	// Wait until the held command is dispatched: the flusher is then idle and
-	// cannot touch expectedArrivals (rejected submits do not wake it).
-	deadline := time.Now().Add(5 * time.Second)
-	for ap.shards[0].inFlight.Load() == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("held command was never dispatched")
-		}
-		time.Sleep(time.Millisecond)
-	}
-
-	ap.expectedArrivals.Store(3)
-	for i := 0; i < 2; i++ {
-		_ = ap.Set(ctx, "mq:e", "x", 0)
-	}
-	if got := ap.expectedArrivals.Load(); got != 1 {
-		t.Fatalf("expectedArrivals = %d after 2 rejects from 3, want 1", got)
-	}
-	for i := 0; i < 1000; i++ {
-		_ = ap.Set(ctx, "mq:e", "x", 0)
-	}
-	if got := ap.expectedArrivals.Load(); got != 0 {
-		t.Fatalf("expectedArrivals = %d after a retry storm, want 0 (never negative)", got)
-	}
-
-	armed.Store(false)
-	close(gate)
-	if err := held.Err(); err != nil {
-		t.Fatalf("held command: %v", err)
-	}
-	waitQueuedZero(t, ap)
-}
-
-// TestAutoPipelineMaxQueuedCommandsRejectWakesOnLastArrival checks that a
-// rejection that consumes the last expected arrival wakes the shards, so a
-// flusher waiting for that wave flushes at once (Copilot on #4070). Built
-// without flusher goroutines so the notify channel is observed directly.
-func TestAutoPipelineMaxQueuedCommandsRejectWakesOnLastArrival(t *testing.T) {
-	ctx := context.Background()
-	s := &apShard{notify: make(chan struct{}, 1)}
-	ap := &AutoPipeliner{maxQueued: 1, shards: []*apShard{s}}
-	s.ap = ap
-	woke := func() bool {
-		select {
-		case <-s.notify:
-			return true
-		default:
-			return false
-		}
-	}
-
-	ap.expectedArrivals.Store(2)
-	ap.rejectQueueFull(NewStatusCmd(ctx, "set", "k", "v")) // 2 -> 1
-	if woke() {
-		t.Fatal("woke with an arrival still expected")
-	}
-	cmd := NewStatusCmd(ctx, "set", "k", "v")
-	ap.rejectQueueFull(cmd) // 1 -> 0
-	if !woke() {
-		t.Fatal("rejecting the last expected arrival must wake the shards")
-	}
-	if !errors.Is(cmd.Err(), ErrAutoPipelineQueueFull) {
-		t.Fatalf("err = %v, want ErrAutoPipelineQueueFull", cmd.Err())
-	}
-	ap.rejectQueueFull(NewStatusCmd(ctx, "set", "k", "v")) // stays 0
-	if woke() {
-		t.Fatal("woke with no arrival expected")
-	}
-}
-
-type countingMarshaler struct{ calls *atomic.Int32 }
-
-func (m countingMarshaler) MarshalBinary() ([]byte, error) {
-	m.calls.Add(1)
-	return []byte("v"), nil
-}
-
-// TestAutoPipelineMaxQueuedCommandsRejectSkipsSizing checks a submit to a full
-// queue is rejected before MaxBatchBytes sizing runs user code (Copilot on
-// #4070).
-func TestAutoPipelineMaxQueuedCommandsRejectSkipsSizing(t *testing.T) {
-	ctx := context.Background()
-	client, gate, armed := maxQueuedTestClient(t)
-
-	ap, err := newAutoPipeliner(client, &AutoPipelineOptions{
-		MaxQueuedCommands: 1,
-		MaxBatchBytes:     128 * 1024,
-	}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ap.Close()
-	armed.Store(true)
-	held := ap.Set(ctx, "mq:s", "1", 0)
-
-	var calls atomic.Int32
-	cmd := ap.Set(ctx, "mq:s", countingMarshaler{calls: &calls}, 0)
-	if !errors.Is(cmd.Err(), ErrAutoPipelineQueueFull) {
-		t.Fatalf("err = %v, want ErrAutoPipelineQueueFull", cmd.Err())
-	}
-	if n := calls.Load(); n != 0 {
-		t.Fatalf("MarshalBinary called %d times on a rejected submit, want 0", n)
-	}
-
-	armed.Store(false)
-	close(gate)
-	if err := held.Err(); err != nil {
-		t.Fatalf("held command: %v", err)
-	}
-	waitQueuedZero(t, ap)
-}
-
-// TestAutoPipelineMaxQueuedCommandsRejectSkipsRouting checks a submit to a full
-// queue is rejected before cluster slot routing (shardFn) runs user code
-// (Codex on #4070).
-func TestAutoPipelineMaxQueuedCommandsRejectSkipsRouting(t *testing.T) {
-	ctx := context.Background()
-	client, gate, armed := maxQueuedTestClient(t)
-
-	ap, err := newAutoPipeliner(client, &AutoPipelineOptions{MaxQueuedCommands: 1}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ap.Close()
-	var routed atomic.Int32
-	ap.setShardFn(func(Cmder) int { routed.Add(1); return 0 })
-	armed.Store(true)
-	held := ap.Set(ctx, "mq:r", "1", 0)
-	before := routed.Load()
-
-	cmd := ap.Set(ctx, "mq:r", "2", 0)
-	if !errors.Is(cmd.Err(), ErrAutoPipelineQueueFull) {
-		t.Fatalf("err = %v, want ErrAutoPipelineQueueFull", cmd.Err())
-	}
-	if n := routed.Load() - before; n != 0 {
-		t.Fatalf("shardFn called %d times on a rejected submit, want 0", n)
-	}
-
-	armed.Store(false)
-	close(gate)
-	if err := held.Err(); err != nil {
-		t.Fatalf("held command: %v", err)
-	}
-	waitQueuedZero(t, ap)
-}
-
-// TestAutoPipelineMaxQueuedCommandsFullDuplexDiverted checks that with
-// FullDuplex the limit caps commands run outside the pipeline, while the FD
-// stream itself is not counted (it is bounded by FullDuplexWindow). Codex on
-// #4070.
-func TestAutoPipelineMaxQueuedCommandsFullDuplexDiverted(t *testing.T) {
-	ctx := context.Background()
-	client, gate, armed := maxQueuedTestClient(t)
-
-	ap, err := newAutoPipeliner(client, &AutoPipelineOptions{
-		FullDuplex:        true,
-		MaxQueuedCommands: 1,
-	}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ap.Close()
-	if ap.fd == nil {
-		t.Skip("full-duplex engine not enabled for this client")
-	}
 	armed.Store(true)
 
 	held := ap.Do(ctx, "PING")
@@ -3128,45 +2236,6 @@ func TestAutoPipelineMaxQueuedCommandsFullDuplexDiverted(t *testing.T) {
 	waitQueuedZero(t, ap)
 }
 
-// TestAutoPipelineMaxQueuedCommandsBlockingFace checks the limit on the
-// blocking face: a caller over the limit fails at once instead of waiting.
-func TestAutoPipelineMaxQueuedCommandsBlockingFace(t *testing.T) {
-	ctx := context.Background()
-	client, gate, armed := maxQueuedTestClient(t)
-
-	ap, err := newAutoPipeliner(client, &AutoPipelineOptions{MaxQueuedCommands: 1}, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ap.Close()
-	armed.Store(true)
-
-	held := make(chan error, 1)
-	go func() { held <- ap.Set(ctx, "mq:b", "1", 0).Err() }()
-	deadline := time.Now().Add(5 * time.Second)
-	for ap.queued.Load() != 1 {
-		if time.Now().After(deadline) {
-			t.Fatal("first command was never admitted")
-		}
-		time.Sleep(time.Millisecond)
-	}
-
-	if err := ap.Set(ctx, "mq:b", "2", 0).Err(); !errors.Is(err, ErrAutoPipelineQueueFull) {
-		t.Fatalf("blocking face over the limit: err = %v, want ErrAutoPipelineQueueFull", err)
-	}
-	// Commands run outside the pipeline count too (Codex on #4070).
-	if err := ap.Do(ctx, "PING").Err(); !errors.Is(err, ErrAutoPipelineQueueFull) {
-		t.Fatalf("blocking-face Do over the limit: err = %v, want ErrAutoPipelineQueueFull", err)
-	}
-
-	armed.Store(false)
-	close(gate)
-	if err := <-held; err != nil {
-		t.Fatalf("held command: %v", err)
-	}
-	waitQueuedZero(t, ap)
-}
-
 // TestAutoPipelineMaxQueuedCommandsReleasedOnClose closes the pipeliner while
 // accepted commands are still held, so they complete through the shutdown
 // drain, and checks no slot leaks.
@@ -3179,9 +2248,9 @@ func TestAutoPipelineMaxQueuedCommandsReleasedOnClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	armed.Store(true)
-	cmds := make([]*StatusCmd, 0, 50)
+	cmds := make([]*Cmd, 0, 50)
 	for i := 0; i < 50; i++ {
-		cmds = append(cmds, ap.Set(ctx, "mq:c", i, 0))
+		cmds = append(cmds, ap.Do(ctx, "set", "mq:c", i))
 	}
 
 	closed := make(chan error, 1)
@@ -3218,9 +2287,9 @@ func TestAutoPipelineMaxQueuedCommandsReleasedOnPanic(t *testing.T) {
 	}
 	defer ap.Close()
 
-	cmds := make([]*StatusCmd, 0, 20)
+	cmds := make([]*Cmd, 0, 20)
 	for i := 0; i < 20; i++ {
-		cmds = append(cmds, ap.Set(ctx, "mq:p", i, 0))
+		cmds = append(cmds, ap.Do(ctx, "set", "mq:p", i))
 	}
 	for _, cmd := range cmds {
 		if cmd.Err() == nil {
@@ -3242,38 +2311,36 @@ func (panicHook) ProcessPipelineHook(next ProcessPipelineHook) ProcessPipelineHo
 }
 
 // A cluster command can acquire a pinned routing decision before the queue
-// limit is checked. Rejection must release that decision on both execution paths.
+// limit is checked. Rejection must release that decision.
 func TestAutoPipelineQueueFullReleasesCommandState(t *testing.T) {
 	for _, blocking := range []bool{false, true} {
-		for _, diverted := range []bool{false, true} {
-			t.Run(fmt.Sprintf("blocking=%v/diverted=%v", blocking, diverted), func(t *testing.T) {
-				ctx := context.Background()
-				cmd := NewStringCmd(ctx, "get", "key")
-				// A sequentially reused command cannot retain its old decision.
-				cmd.setClusterRoutingDecision(&clusterRoutingDecision{})
-				ap := &AutoPipeliner{
-					blocking:  blocking,
-					maxQueued: 1,
-					routeCommand: func(_ context.Context, c Cmder) (bool, error) {
-						if c.clusterRoutingDecision() != nil {
-							t.Fatal("reused command retained its previous routing decision")
-						}
-						c.setClusterRoutingDecision(&clusterRoutingDecision{})
-						return diverted, nil
-					},
-				}
-				ap.queued.Store(1)
-				if err := ap.submit(ctx, cmd).Wait(); !errors.Is(err, ErrAutoPipelineQueueFull) {
-					t.Fatalf("submit error = %v, want ErrAutoPipelineQueueFull", err)
-				}
-				if cmd.clusterRoutingDecision() != nil {
-					t.Fatal("rejected command retained its routing decision")
-				}
-				if got := ap.queued.Load(); got != 1 {
-					t.Fatalf("rejected command changed queued count to %d, want 1", got)
-				}
-			})
-		}
+		t.Run(fmt.Sprintf("blocking=%v", blocking), func(t *testing.T) {
+			ctx := context.Background()
+			cmd := NewStringCmd(ctx, "get", "key")
+			// A sequentially reused command cannot retain its old decision.
+			cmd.setClusterRoutingDecision(&clusterRoutingDecision{})
+			ap := &AutoPipeliner{
+				blocking:  blocking,
+				maxQueued: 1,
+				routeCommand: func(_ context.Context, c Cmder) (bool, error) {
+					if c.clusterRoutingDecision() != nil {
+						t.Fatal("reused command retained its previous routing decision")
+					}
+					c.setClusterRoutingDecision(&clusterRoutingDecision{})
+					return true, nil
+				},
+			}
+			ap.queued.Store(1)
+			if err := ap.submit(ctx, cmd).Wait(); !errors.Is(err, ErrAutoPipelineQueueFull) {
+				t.Fatalf("submit error = %v, want ErrAutoPipelineQueueFull", err)
+			}
+			if cmd.clusterRoutingDecision() != nil {
+				t.Fatal("rejected command retained its routing decision")
+			}
+			if got := ap.queued.Load(); got != 1 {
+				t.Fatalf("rejected command changed queued count to %d, want 1", got)
+			}
+		})
 	}
 }
 
@@ -3348,115 +2415,112 @@ func (c *cscOrderedConn) Write(p []byte) (int, error) {
 
 func TestCSCPolicyOrderedAutoPipeline(t *testing.T) {
 	for _, cacheEnabled := range []bool{false, true} {
-		for _, fd := range []bool{false, true} {
-			for _, mark := range []bool{false, true} {
-				t.Run(fmt.Sprintf("csc=%t/fd=%t/cache=%t", cacheEnabled, fd, mark), func(t *testing.T) {
-					var value atomic.Value
-					value.Store("old")
-					s := newCSCPolicyServer(t, func(args []string) string {
-						switch strings.ToLower(args[0]) {
-						case "set":
-							value.Store(args[2])
-							return "+OK\r\n"
-						case "get":
-							return "$3\r\n" + value.Load().(string) + "\r\n"
-						}
-						return ""
-					})
-					gate := &cscOrderedWriteGate{entered: make(chan struct{}), release: make(chan struct{})}
-					opt := cscPolicyOptions(s.addr, TrackingModePlain)
-					opt.PipelinePoolSize = 2
-					if !cacheEnabled {
-						opt.ClientSideCacheConfig = nil
+		for _, mark := range []bool{false, true} {
+			t.Run(fmt.Sprintf("csc=%t/cache=%t", cacheEnabled, mark), func(t *testing.T) {
+				var value atomic.Value
+				value.Store("old")
+				s := newCSCPolicyServer(t, func(args []string) string {
+					switch strings.ToLower(args[0]) {
+					case "set":
+						value.Store(args[2])
+						return "+OK\r\n"
+					case "get":
+						return "$3\r\n" + value.Load().(string) + "\r\n"
 					}
-					opt.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
-						cn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
-						if err != nil {
-							return nil, err
-						}
-						return &cscOrderedConn{cn, gate}, nil
-					}
-					c := policyClient(t, opt)
-					ctx := context.Background()
-					if err := c.Get(ctx, "k").Err(); err != nil {
-						t.Fatal(err)
-					}
-					ap, err := c.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{FullDuplex: fd})
+					return ""
+				})
+				gate := &cscOrderedWriteGate{entered: make(chan struct{}), release: make(chan struct{})}
+				opt := cscPolicyOptions(s.addr, TrackingModePlain)
+				opt.PipelinePoolSize = 2
+				if !cacheEnabled {
+					opt.ClientSideCacheConfig = nil
+				}
+				opt.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+					cn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
 					if err != nil {
-						t.Fatal(err)
+						return nil, err
 					}
-					defer ap.Close()
-					defer gate.unblock()
-					first := ap.Set(ctx, "k", "new", 0)
-					select {
-					case <-gate.entered:
-					case <-time.After(3 * time.Second):
-						t.Fatal("SET was not submitted")
-					}
-					type result struct {
-						value string
-						err   error
-					}
-					done := make(chan result, 1)
-					submitted := make(chan struct{})
-					go func() {
-						cmd := ap.Get(cscTestContext(ctx, mark), "k")
-						close(submitted)
-						v, err := cmd.Result()
-						done <- result{v, err}
-					}()
-					select {
-					case <-submitted:
-					case <-time.After(3 * time.Second):
-						t.Fatal("context mark made async submission block")
-					}
-					var got result
-					early := false
+					return &cscOrderedConn{cn, gate}, nil
+				}
+				c := policyClient(t, opt)
+				ctx := context.Background()
+				if err := c.Get(ctx, "k").Err(); err != nil {
+					t.Fatal(err)
+				}
+				ap, err := c.AsyncAutoPipelineWithOptions(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer ap.Close()
+				defer gate.unblock()
+				first := ap.Set(ctx, "k", "new", 0)
+				select {
+				case <-gate.entered:
+				case <-time.After(3 * time.Second):
+					t.Fatal("SET was not submitted")
+				}
+				type result struct {
+					value string
+					err   error
+				}
+				done := make(chan result, 1)
+				submitted := make(chan struct{})
+				go func() {
+					cmd := ap.Get(cscTestContext(ctx, mark), "k")
+					close(submitted)
+					v, err := cmd.Result()
+					done <- result{v, err}
+				}()
+				select {
+				case <-submitted:
+				case <-time.After(3 * time.Second):
+					t.Fatal("context mark made async submission block")
+				}
+				var got result
+				early := false
+				select {
+				case got = <-done:
+					early = true
+				case <-time.After(50 * time.Millisecond): // SET remains blocked throughout this window.
+				}
+				gate.unblock()
+				if err := first.Err(); err != nil {
+					t.Fatal(err)
+				}
+				if !early {
 					select {
 					case got = <-done:
-						early = true
-					case <-time.After(50 * time.Millisecond): // SET remains blocked throughout this window.
+					case <-time.After(3 * time.Second):
+						t.Fatal("marked future did not complete")
 					}
-					gate.unblock()
-					if err := first.Err(); err != nil {
-						t.Fatal(err)
+				}
+				if early || got.err != nil || got.value != "new" {
+					t.Fatalf("marked GET overtook SET or used cache: early=%t result=%+v", early, got)
+				}
+				if err := ap.Get(cscTestContext(ctx, mark), "k").Err(); err != nil {
+					t.Fatal(err)
+				}
+				if s.count("get") != 3 {
+					t.Fatal("ordered marked calls cached", s.snapshot())
+				}
+				// The AP SET deletes the cached "old" entry at registration
+				// (write barrier); before the barrier the stale entry stayed
+				// until the push was read. The marked read after
+				// the SET is a cached miss: it stores the new value.
+				st := c.CSCStats()
+				wantEntries := 0
+				if mark {
+					wantEntries = 1
+				}
+				if cacheEnabled && (st.Entries != wantEntries || st.Hits != 0) {
+					t.Fatal("marked calls changed the cache, or the own write kept the stale entry", st)
+				}
+				if cacheEnabled && mark {
+					if v := c.Get(WithCache(ctx), "k").Val(); v != "new" || c.CSCStats().Hits != 1 {
+						t.Fatal("a stale value was stored", v, c.CSCStats())
 					}
-					if !early {
-						select {
-						case got = <-done:
-						case <-time.After(3 * time.Second):
-							t.Fatal("marked future did not complete")
-						}
-					}
-					if early || got.err != nil || got.value != "new" {
-						t.Fatalf("marked GET overtook SET or used cache: early=%t result=%+v", early, got)
-					}
-					if err := ap.Get(cscTestContext(ctx, mark), "k").Err(); err != nil {
-						t.Fatal(err)
-					}
-					if s.count("get") != 3 {
-						t.Fatal("ordered marked calls cached", s.snapshot())
-					}
-					// The AP SET deletes the cached "old" entry at registration
-					// (write barrier); before the barrier the stale entry stayed
-					// until the push was read. On HD marked pipe calls add
-					// nothing. On FD the read after the SET is a
-					// cached miss: it stores the new value.
-					st := c.CSCStats()
-					wantEntries := 0
-					if fd && mark {
-						wantEntries = 1
-					}
-					if cacheEnabled && (st.Entries != wantEntries || st.Hits != 0) {
-						t.Fatal("marked calls changed the cache, or the own write kept the stale entry", st)
-					}
-					if cacheEnabled && fd && mark {
-						if v := c.Get(WithCache(ctx), "k").Val(); v != "new" || c.CSCStats().Hits != 1 {
-							t.Fatal("FD stored a stale value", v, c.CSCStats())
-						}
-					}
-				})
-			}
+				}
+			})
 		}
 	}
 }
@@ -3464,58 +2528,55 @@ func TestCSCPolicyOrderedAutoPipeline(t *testing.T) {
 func TestCSCPolicyOrderedAutoPipelineUncached(t *testing.T) {
 	logs := captureCSCPolicyLogs(t)
 	for _, cluster := range []bool{false, true} {
-		for _, fd := range []bool{false, true} {
-			t.Run(fmt.Sprintf("cluster=%t/fd=%t", cluster, fd), func(t *testing.T) {
-				s := newCSCPolicyServer(t, nil)
-				var c interface {
-					UniversalClient
-					CSCStats() CSCStats
-				}
-				if cluster {
-					opt := clusterCSCTestOptions(func() []ClusterSlot {
-						return []ClusterSlot{{Start: 0, End: 16383, Nodes: []ClusterNode{{Addr: s.addr}}}}
-					})
+		t.Run(fmt.Sprintf("cluster=%t", cluster), func(t *testing.T) {
+			s := newCSCPolicyServer(t, nil)
+			var c interface {
+				UniversalClient
+				CSCStats() CSCStats
+			}
+			if cluster {
+				opt := clusterCSCTestOptions(func() []ClusterSlot {
+					return []ClusterSlot{{Start: 0, End: 16383, Nodes: []ClusterNode{{Addr: s.addr}}}}
+				})
 
-					opt.PipelinePoolSize = 2
-					cc := NewClusterClient(opt)
-					t.Cleanup(func() { _ = cc.Close() })
-					c = cc
-				} else {
-					opt := cscPolicyOptions(s.addr, TrackingModeOptIn)
+				opt.PipelinePoolSize = 2
+				cc := NewClusterClient(opt)
+				t.Cleanup(func() { _ = cc.Close() })
+				c = cc
+			} else {
+				opt := cscPolicyOptions(s.addr, TrackingModeOptIn)
 
-					opt.PipelinePoolSize = 2
-					c = policyClient(t, opt)
-				}
-				ap, err := c.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{FullDuplex: fd})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer ap.Close()
-				ctx := context.Background()
-				cmd := NewStringCmd(ctx, "get", "k")
-				if err := ap.Process(WithCache(ctx), cmd); err != nil {
-					t.Fatal(err)
-				}
-				if got, err := cmd.Result(); err != nil || got != "v" || s.count("get") != 1 {
-					t.Fatal("marked read did not execute normally", got, err, s.snapshot())
-				}
-				if err := ap.Process(WithoutCache(ctx), cmd); err != nil {
-					t.Fatal(err)
-				}
-				// A standalone FD read stores its WithCache miss;
-				// cluster and HD do not.
-				wantEntries := 0
-				if fd && !cluster {
-					wantEntries = 1
-				}
-				if err := cmd.Err(); err != nil || s.count("get") != 2 || c.CSCStats().Entries != wantEntries {
-					t.Fatal("uncached command could not be reused", err, c.CSCStats())
-				}
-				if (*cmd.cacheState() != (cscCommandState{}) || cmd.cacheView() != nil) || cmd.clusterRoutingDecision() != nil {
-					t.Fatal("completed command retained invocation state")
-				}
-			})
-		}
+				opt.PipelinePoolSize = 2
+				c = policyClient(t, opt)
+			}
+			ap, err := c.AsyncAutoPipelineWithOptions(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ap.Close()
+			ctx := context.Background()
+			cmd := NewStringCmd(ctx, "get", "k")
+			if err := ap.Process(WithCache(ctx), cmd); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := cmd.Result(); err != nil || got != "v" || s.count("get") != 1 {
+				t.Fatal("marked read did not execute normally", got, err, s.snapshot())
+			}
+			if err := ap.Process(WithoutCache(ctx), cmd); err != nil {
+				t.Fatal(err)
+			}
+			// A standalone read stores its WithCache miss; cluster does not.
+			wantEntries := 0
+			if !cluster {
+				wantEntries = 1
+			}
+			if err := cmd.Err(); err != nil || s.count("get") != 2 || c.CSCStats().Entries != wantEntries {
+				t.Fatal("uncached command could not be reused", err, c.CSCStats())
+			}
+			if (*cmd.cacheState() != (cscCommandState{}) || cmd.cacheView() != nil) || cmd.clusterRoutingDecision() != nil {
+				t.Fatal("completed command retained invocation state")
+			}
+		})
 	}
 	if logs.contains("cannot cache") {
 		t.Fatal("unsupported mark produced a misuse warning")
@@ -3803,7 +2864,7 @@ func TestCSCPolicyAutoPipelineQueueFull(t *testing.T) {
 		return ""
 	})
 	c := cscPolicyCluster(t, a.addr, a.addr, TrackingModeOptIn, false)
-	ap, err := c.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{MaxQueuedCommands: 1})
+	ap, err := c.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{Unordered: true, MaxQueuedCommands: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

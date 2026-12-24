@@ -354,12 +354,11 @@ type Options struct {
 	// against PipelinePoolSize and are dialed but not initialized (init runs on
 	// first use).
 	//
-	// Creating a full-duplex autopipeliner (AutoPipelineOptions.FullDuplex)
-	// raises it to at least 1 for the rest of the client's life: the engine
+	// Creating an autopipeliner raises it to at least 1 for the rest of the client's life: the engine
 	// holds one pipeline connection for its whole session, so without an idle
 	// spare a replacement after a connection error must dial first. The spare is
 	// added only when it fits: PipelinePoolSize and MaxIdleConns (if set) must
-	// both exceed the number of full-duplex engines (NumShards).
+	// both exceed the number of pipes (AutoPipelineOptions.FullDuplexPipes).
 	//
 	// The spare is replaced when the session connection is returned and leased
 	// again (at least every FullDuplexMaxHold) once it is half-way to
@@ -369,7 +368,7 @@ type Options struct {
 	// defaults (5s against 30m) do.
 	//
 	// Set a negative value to keep the pool at zero idle connections even with
-	// full-duplex.
+	// autopipelining.
 	//
 	// default: 0
 	PipelineMinIdleConns int

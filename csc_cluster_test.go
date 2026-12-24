@@ -2317,7 +2317,7 @@ func TestClusterCSCLive(t *testing.T) {
 			t.Fatalf("want three node-local subcommand hits/entries, got %+v", stats)
 		}
 	})
-	t.Run("ordered AutoPipeline solo uses CSC without overtaking writes", func(t *testing.T) {
+	t.Run("AutoPipeline order and marked cache reads", func(t *testing.T) {
 		ap, err := c.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{MaxBatchSize: 1})
 		if err != nil {
 			t.Fatal(err)
@@ -2331,9 +2331,15 @@ func TestClusterCSCLive(t *testing.T) {
 		if value, err := get.Result(); err != nil || value != "ordered" {
 			t.Fatalf("queued GET overtook SET: %q %v", value, err)
 		}
+		// Cluster pipes do not serve cache hits. A WithCache read on the blocking
+		// face runs on a normal connection and does.
+		blocking, err := c.AutoPipeline()
+		if err != nil {
+			t.Fatal(err)
+		}
 		before := c.CSCStats().Hits
 		clusterCSCLiveEventually(t, func() bool {
-			return ap.Get(ctx, key).Val() == "ordered" && c.CSCStats().Hits > before
+			return blocking.Get(WithCache(ctx), key).Val() == "ordered" && c.CSCStats().Hits > before
 		})
 	})
 	t.Run("another client creates missing key via ASK without reader entry age", func(t *testing.T) {
@@ -3729,62 +3735,60 @@ func TestCSCPolicyLiveConnectionModesAndOrdering(t *testing.T) {
 		})
 	}
 
-	for _, fd := range []bool{false, true} {
-		for _, mark := range []bool{false, true} {
-			t.Run(fmt.Sprintf("ordered/fd=%t/mark=%t", fd, mark), func(t *testing.T) {
-				if err := writer.Set(ctx, key, "old", 0).Err(); err != nil {
-					t.Fatal(err)
-				}
-				gate := &cscOrderedWriteGate{entered: make(chan struct{}), release: make(chan struct{})}
-				opt := cscPolicyOptions(owner.Options().Addr, TrackingModePlain)
-				opt.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
-					cn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
-					if err != nil {
-						return nil, err
-					}
-					return &cscOrderedConn{cn, gate}, nil
-				}
-				c := policyClient(t, opt)
-				if err := c.Get(ctx, key).Err(); err != nil {
-					t.Fatal(err)
-				}
-				ap, err := c.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{FullDuplex: fd})
+	for _, mark := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ordered/mark=%t", mark), func(t *testing.T) {
+			if err := writer.Set(ctx, key, "old", 0).Err(); err != nil {
+				t.Fatal(err)
+			}
+			gate := &cscOrderedWriteGate{entered: make(chan struct{}), release: make(chan struct{})}
+			opt := cscPolicyOptions(owner.Options().Addr, TrackingModePlain)
+			opt.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				cn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
 				if err != nil {
-					t.Fatal(err)
+					return nil, err
 				}
-				defer ap.Close()
-				defer gate.unblock()
-				first := ap.Set(ctx, key, "new", 0)
-				select {
-				case <-gate.entered:
-				case <-time.After(3 * time.Second):
-					t.Fatal("SET was not submitted")
+				return &cscOrderedConn{cn, gate}, nil
+			}
+			c := policyClient(t, opt)
+			if err := c.Get(ctx, key).Err(); err != nil {
+				t.Fatal(err)
+			}
+			ap, err := c.AsyncAutoPipeline()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ap.Close()
+			defer gate.unblock()
+			first := ap.Set(ctx, key, "new", 0)
+			select {
+			case <-gate.entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("SET was not submitted")
+			}
+			done := make(chan *StringCmd, 1)
+			go func() {
+				cmd := ap.Get(cscTestContext(ctx, mark), key)
+				_ = cmd.Err()
+				done <- cmd
+			}()
+			select {
+			case cmd := <-done:
+				t.Fatalf("marked read overtook blocked SET: %v", cmd)
+			case <-time.After(50 * time.Millisecond):
+			}
+			gate.unblock()
+			if err := first.Err(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case cmd := <-done:
+				if got, err := cmd.Result(); got != "new" || err != nil {
+					t.Fatal(got, err)
 				}
-				done := make(chan *StringCmd, 1)
-				go func() {
-					cmd := ap.Get(cscTestContext(ctx, mark), key)
-					_ = cmd.Err()
-					done <- cmd
-				}()
-				select {
-				case cmd := <-done:
-					t.Fatalf("marked read overtook blocked SET: %v", cmd)
-				case <-time.After(50 * time.Millisecond):
-				}
-				gate.unblock()
-				if err := first.Err(); err != nil {
-					t.Fatal(err)
-				}
-				select {
-				case cmd := <-done:
-					if got, err := cmd.Result(); got != "new" || err != nil {
-						t.Fatal(got, err)
-					}
-				case <-time.After(3 * time.Second):
-					t.Fatal("marked read did not complete")
-				}
-			})
-		}
+			case <-time.After(3 * time.Second):
+				t.Fatal("marked read did not complete")
+			}
+		})
 	}
 }
 

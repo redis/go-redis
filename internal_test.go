@@ -1028,6 +1028,16 @@ var _ = Describe("withConn", Label("NonRedisEnterprise"), func() {
 	})
 })
 
+// cmdSlot resolves cmd's slot from the current metadata view.
+func (c *ClusterClient) cmdSlot(cmd Cmder, prefferedSlot int) int {
+	if c.opt != nil && c.opt.DisableRoutingPolicies {
+		return c.legacyCmdSlotWithPos(cmd, cmdFirstKeyPosWithInfo(cmd, nil), prefferedSlot)
+	}
+	view := c.metadataView()
+	d := c.routingDecisionInView(context.Background(), cmd, view, nil)
+	return c.cmdSlotWithDecision(cmd, &d, prefferedSlot)
+}
+
 var _ = Describe("ClusterClient", func() {
 	var client *ClusterClient
 
@@ -1592,7 +1602,7 @@ func BenchmarkClusterRoutingPipeline100(b *testing.B) {
 func BenchmarkClusterRoutingAutoPipelineAdmission(b *testing.B) {
 	c, keys := newClusterRoutingBenchmarkClient(b)
 	ap, err := c.AutoPipelineWithOptions(&AutoPipelineOptions{
-		MaxBatchSize: 512, MaxConcurrentBatches: 200, Unordered: true,
+		MaxBatchSize: 512,
 	})
 	if err != nil {
 		b.Fatal(err)
@@ -1606,7 +1616,6 @@ func BenchmarkClusterRoutingAutoPipelineAdmission(b *testing.B) {
 		if divert, err := ap.routeCommand(ctx, cmd); divert || err != nil {
 			b.Fatalf("GET routing: divert=%v, err=%v", divert, err)
 		}
-		_ = ap.shardFn(cmd)
 		cmd.setClusterRoutingDecision(nil)
 	}
 }
@@ -1646,32 +1655,6 @@ func BenchmarkRoutingKeyPlan(b *testing.B) {
 			}
 		}
 	})
-}
-
-func BenchmarkClusterRoutingAutoPipelineMap100(b *testing.B) {
-	c, keys := newClusterRoutingBenchmarkClient(b)
-	ap, err := c.AutoPipelineWithOptions(&AutoPipelineOptions{MaxBatchSize: 512, MaxConcurrentBatches: 200, Unordered: true})
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(func() { _ = ap.Close() })
-	ctx := context.Background()
-	cmds := make([]Cmder, 100)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		for j := range cmds {
-			cmd := NewStringCmd(ctx, "get", keys[(i*len(cmds)+j)%len(keys)])
-			if divert, err := ap.routeCommand(ctx, cmd); divert || err != nil {
-				b.Fatalf("GET routing: divert=%v, err=%v", divert, err)
-			}
-			_ = ap.shardFn(cmd)
-			cmds[j] = cmd
-		}
-		if err := c.mapCmdsByNode(ctx, newCmdsMap(), cmds); err != nil {
-			b.Fatal(err)
-		}
-	}
 }
 
 func BenchmarkRoutingFirstKey(b *testing.B) {
