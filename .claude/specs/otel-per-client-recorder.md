@@ -350,8 +350,8 @@ time, so a discarded pipeline still counted). They move to after the reply is
 read (`recordCommandSamples`): `recordCommand` calls it on the single-command
 path and the full-duplex reader, and the two pipeline read loops
 (`pipelineReadCmdsWithFlags`, `pipelineReadCmdsInView`) call it for each
-command whose reply was read without error, which covers Pipeline, TxPipeline,
-cluster pipelines and the half-duplex autopipeliner. The client and the
+command whose reply was read without error, which covers Pipeline, TxPipeline
+and cluster pipelines. The client and the
 serving connection are known there, so the samples also carry `server.address`.
 
 ## Testing

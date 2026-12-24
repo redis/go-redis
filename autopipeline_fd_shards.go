@@ -15,9 +15,7 @@ package redis
 //
 // ROUTING IS BY KEY, NOT ROUND-ROBIN, and that choice is load-bearing. Commands
 // for the same key always take the same engine, so per-key order holds and no
-// Unordered opt-in is needed — the same exemption the half-duplex path already
-// grants cluster slot sharding (see the contentSharded note in
-// newAutoPipeliner). Round-robin would put `SET k` and `GET k`, issued
+// Unordered opt-in is needed. Round-robin would put `SET k` and `GET k`, issued
 // back-to-back as futures on the deferred face, on two engines with no ordering
 // between them, which is a silent behaviour change on a released face.
 //
@@ -48,10 +46,8 @@ package redis
 // across them; its Do is synchronous, so there are no in-flight futures to
 // reorder. Only a DoMulti batch shares one wire.
 //
-// This is an opt-in: before this change, NumShards>1 never ran more than one
-// full-duplex engine, so every existing caller keeps the single ordered stream
-// and only a caller that raises the pipe count (FullDuplexPipes, or NumShards as
-// spelled in 9.23.0) on a full-duplex autopipeliner accepts per-first-key order.
+// This is an opt-in: only a caller that raises the pipe count accepts
+// per-first-key order; the default keeps a single ordered stream.
 //
 // The cost of that choice is measurable and worth stating: pinning a caller to
 // one engine means an unlucky key waits behind that engine's queue while
@@ -68,8 +64,10 @@ import (
 
 // fdPipeCount reports how many full-duplex engines (pipes) to run.
 //
-// FullDuplexPipes is the option; NumShards>1 is honored as its 9.23.0 spelling
-// when FullDuplexPipes is 0 (Validate rejects the two disagreeing). 0 and 1 both
+// FullDuplexPipes is the option. NumShards>1 is honored as its 9.23.0 spelling
+// when FullDuplexPipes is 0 and the caller set FullDuplex; without FullDuplex it
+// was the shard count of the removed half-duplex engine, a number that says
+// nothing about connections, so it is ignored. 0 and 1 both
 // mean a single engine, which is the default and leaves the single-engine path
 // untouched. Sizing is deliberately NOT automatic yet: the
 // optimum tracks caller count (roughly one wire per 256-512 callers), and a
@@ -79,11 +77,9 @@ import (
 // derived from observed load, it stays the caller's explicit decision.
 func fdPipeCount(cfg *AutoPipelineOptions) int {
 	switch {
-	case !cfg.FullDuplex:
-		return 1
 	case cfg.FullDuplexPipes > 0:
 		return cfg.FullDuplexPipes
-	case cfg.NumShards > 1:
+	case cfg.FullDuplex && cfg.NumShards > 1:
 		return cfg.NumShards
 	}
 	return 1

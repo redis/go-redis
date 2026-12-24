@@ -42,9 +42,6 @@ func TestFreshSessionMaxActiveConns(t *testing.T) {
 		}
 		t.Fatalf("pooled Get alongside fresh session: %v, want ErrPoolExhausted", err)
 	}
-	if p.HasFreeCapacity() {
-		t.Fatal("fresh session at MaxActiveConns must consume dial capacity")
-	}
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
 	}

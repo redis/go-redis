@@ -17,9 +17,10 @@ import (
 // provide — a *ClusterClient has none of its own. But every master node's
 // node.Client IS a standalone *Client that gets a pipeline pool by default
 // (redis.go creates it whenever PipelinePoolSize >= 0, and osscluster.go passes
-// that option through to each node). So instead of the half-duplex shard
-// flushers, the router keeps one FD child autopipeliner per master node and
-// routes each command to the child that owns its slot. The parent AutoPipeliner
+// that option through to each node). So the router keeps one FD child
+// autopipeliner per node and routes each command to the child that owns its
+// slot: the master, or with ReadOnly / RouteByLatency / RouteRandomly the
+// replica the cluster client picks for a read. The parent AutoPipeliner
 // keeps diversion (blocking / fan-out / ReqSpecial) on the *ClusterClient, so
 // cluster-wide commands still fan out and aggregate correctly.
 //
@@ -72,18 +73,10 @@ func clusterFDRouterEvictID(r *clusterFDRouter, nc *Client) string {
 }
 
 func newClusterFDRouter(parent *AutoPipeliner, cc *ClusterClient, cfg *AutoPipelineOptions, blocking bool) *clusterFDRouter {
-	// Derive the per-node child config from the parent's: force the ordered
-	// single-shard full-duplex combo the fdOn gate requires, carry the caller's
-	// sizing knobs (MaxBatchSize, FullDuplexWindow, MaxFlushDelay, ...) as-is, and
-	// strip contentSharded — a cluster-only bit that must not leak onto a
-	// standalone node child.
+	// Derive the per-node child config from the parent's effective config, which
+	// already says one pipe (newAutoPipeliner): a parent's FullDuplexPipes must
+	// not multiply per node.
 	child := *cfg
-	child.FullDuplex = true
-	child.Unordered = false
-	child.MaxConcurrentBatches = 1
-	child.NumShards = 1
-	child.FullDuplexPipes = 1 // one pipe per master; a parent's count must not multiply per node
-	child.contentSharded = false
 	// Redirect handling: each child's FD engine re-runs a MOVED/ASK (or retryable)
 	// reply through the redirect-aware ClusterClient instead of its own node-local
 	// standalone path. cc.process is the cluster redirect loop (MOVED -> target node
@@ -368,7 +361,7 @@ func (r *clusterFDRouter) getOrCreateChild(nc *Client) (*AutoPipeliner, bool) {
 	}
 	// Honesty check: only treat this node as an FD node if the engine actually
 	// engaged, is live, AND is redirect-aware. A node client without a pipeline pool
-	// (PipelinePoolSize < 0) falls back to half-duplex (child.fd == nil); a
+	// (PipelinePoolSize < 0, e.g. set by NewClient) returns an error; a
 	// just-closed instance must not be cached (fd is not nilled on close). The
 	// redirectAware requirement guards the first-call-wins node getter: application
 	// code may have already created a plain standalone autopipeliner on this
@@ -470,7 +463,7 @@ func (r *clusterFDRouter) len() int {
 }
 
 // close closes every node child and waits for each drain to finish. Called from
-// the parent's drain before the parent's own (empty) shard sweep, and before
+// the parent's drain before the parent's own drain, and before
 // clusterNodes closes the node clients — so each child flushes its accepted
 // commands on the still-open node connection. A child may already have been
 // closed by its node client's shared-pool close hook; AutoPipeliner.Close is

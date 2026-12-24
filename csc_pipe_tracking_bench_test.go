@@ -11,14 +11,14 @@ import (
 
 // BenchmarkCSCPipeTracking measures traffic on the pipeline pool with CSC off
 // and on (pipeline-pool conns tracked OPTIN when on): plain Pipeline() of 10
-// GETs, and single GETs through HD and FD autopipeliners. RunParallel with a
+// GETs, and single GETs through an autopipeliner. RunParallel with a
 // pipeline pool of 4, so plain pipelines contend and may spill to the main
 // pool; spill/op counts main-pool Gets per pipeline. Lower ns/op is better.
 // Needs redis-server in PATH (a private server is started).
 func BenchmarkCSCPipeTracking(b *testing.B) {
 	addr := benchRedisServer(b)
 	for _, csc := range []bool{false, true} {
-		for _, load := range []string{"pipeline10", "hd", "fd"} {
+		for _, load := range []string{"pipeline10", "autopipeline"} {
 			name := "csc=off/" + load
 			if csc {
 				name = "csc=on/" + load
@@ -44,7 +44,7 @@ func BenchmarkCSCPipeTracking(b *testing.B) {
 				var ap *AutoPipeliner
 				if load != "pipeline10" {
 					var err error
-					ap, err = c.AutoPipelineWithOptions(&AutoPipelineOptions{FullDuplex: load == "fd"})
+					ap, err = c.AutoPipeline()
 					if err != nil {
 						b.Fatal(err)
 					}

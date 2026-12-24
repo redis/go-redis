@@ -498,20 +498,17 @@ func TestFullDuplexConfigDefaults(t *testing.T) {
 }
 
 // TestFullDuplexValidateRejects covers the config surface: Validate must reject
-// the contradictory standalone combos and negative tunings. Pure — no server.
+// negative tunings and accept the options of the removed half-duplex engine. Pure — no server.
 func TestFullDuplexValidateRejects(t *testing.T) {
 	bad := []struct {
 		name string
 		cfg  AutoPipelineOptions
-		// wantMsg, when set, must appear in the error — proves the FD-specific
-		// branch fired rather than a generic check (the FD checks run first).
+		// wantMsg, when set, must appear in the error.
 		wantMsg string
 	}{
-		{"unordered", AutoPipelineOptions{FullDuplex: true, Unordered: true}, "Unordered must not be set with FullDuplex"},
-		{"concurrent-batches", AutoPipelineOptions{FullDuplex: true, MaxConcurrentBatches: 2}, "MaxConcurrentBatches=2 must not be set above 1"},
-		{"neg-window", AutoPipelineOptions{FullDuplex: true, FullDuplexWindow: -1}, "FullDuplexWindow"},
-		{"neg-idle", AutoPipelineOptions{FullDuplex: true, FullDuplexIdleTimeout: -1}, "FullDuplexIdleTimeout"},
-		{"neg-maxhold", AutoPipelineOptions{FullDuplex: true, FullDuplexMaxHold: -1}, "FullDuplexMaxHold"},
+		{"neg-window", AutoPipelineOptions{FullDuplexWindow: -1}, "FullDuplexWindow"},
+		{"neg-idle", AutoPipelineOptions{FullDuplexIdleTimeout: -1}, "FullDuplexIdleTimeout"},
+		{"neg-maxhold", AutoPipelineOptions{FullDuplexMaxHold: -1}, "FullDuplexMaxHold"},
 	}
 	for _, tc := range bad {
 		err := tc.cfg.Validate()
@@ -529,6 +526,11 @@ func TestFullDuplexValidateRejects(t *testing.T) {
 	}{
 		{"default", AutoPipelineOptions{FullDuplex: true}},
 		{"ordered-1batch", AutoPipelineOptions{FullDuplex: true, MaxConcurrentBatches: 1}},
+		{"parallel batches", AutoPipelineOptions{MaxConcurrentBatches: 8}},
+		{"unordered", AutoPipelineOptions{FullDuplex: true, Unordered: true, MaxConcurrentBatches: 8}},
+		{"shards", AutoPipelineOptions{NumShards: 16}},
+		{"shards next to pipes", AutoPipelineOptions{NumShards: 16, FullDuplexPipes: 2}},
+		{"adaptive delay", AutoPipelineOptions{AdaptiveDelay: true}},
 		{"tuned", AutoPipelineOptions{FullDuplex: true, FullDuplexWindow: 1024, FullDuplexIdleTimeout: time.Second, FullDuplexMaxHold: time.Second}},
 	}
 	for _, tc := range good {
@@ -1719,38 +1721,6 @@ func TestFullDuplexEngineReapedForClientAndClone(t *testing.T) {
 	}
 }
 
-// TestFullDuplexSkipsShardQueuePrealloc pins that full-duplex mode does not
-// preallocate the (unused) per-stripe shard queues to MaxBatchSize: submissions go
-// to the FD engine, no shard flusher runs, so a large MaxBatchSize with a small
-// window must not allocate MaxBatchSize slots per stripe up front (OOM risk).
-func TestFullDuplexSkipsShardQueuePrealloc(t *testing.T) {
-	ctx := context.Background()
-	c := fdTestClient(":6379")
-	defer c.Close()
-	if err := c.Ping(ctx).Err(); err != nil {
-		t.Skipf("no redis: %v", err)
-	}
-	ap, err := c.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{
-		FullDuplex:       true,
-		MaxBatchSize:     1_000_000,
-		FullDuplexWindow: 8,
-	})
-	if err != nil {
-		t.Fatalf("AsyncAutoPipeline: %v", err)
-	}
-	defer ap.Close()
-	if ap.fd == nil {
-		t.Fatal("full-duplex engine not active")
-	}
-	for i, s := range ap.shards {
-		for j := range s.stripes {
-			if got := cap(s.stripes[j].queue); got != 0 {
-				t.Fatalf("shard %d stripe %d queue cap = %d, want 0 (FD must not preallocate unused shard buffers)", i, j, got)
-			}
-		}
-	}
-}
-
 // TestFDFailReqsNoDeadlock covers the failReqs self-deadlock: failReqs runs on
 // the engine goroutine and must finalize each command WITHOUT awaiting its batch
 // (cmd.Err() blocks on the very done channel failReqs is about to close). Pure,
@@ -2877,7 +2847,6 @@ func TestFullDuplexHandoffRecyclesPromptly(t *testing.T) {
 	ap, err := c.AutoPipelineWithOptions(&AutoPipelineOptions{
 		FullDuplex:            true,
 		Unordered:             false,
-		MaxConcurrentBatches:  1,
 		FullDuplexMaxHold:     30 * time.Second,
 		FullDuplexIdleTimeout: 30 * time.Second,
 	})
@@ -3214,14 +3183,8 @@ func TestFDWriteBatchRecoversPanickingLimiterAllow(t *testing.T) {
 // points for one engine — the explicit AutoPipeliner.Close and the shared-pool close
 // hook (which calls cancelAndDrain WITHOUT setting ap.closed) — can run concurrently
 // when a pool-sharing clone closes the shared pools while the owner calls Close. The
-// drain body must run exactly ONCE (two concurrent drains would interleave drainAll's
-// flushers->sweep->batchWg.Wait ordering and panic "WaitGroup misuse: Add called
-// concurrently with Wait"), and both callers must get the SAME close error.
-//
-// No -race red-check is available: there is no shared-memory data race here (the
-// hazard is a WaitGroup-misuse runtime panic, and each caller returns its own value).
-// The red-check is the drainRuns counter: reverting cancelAndDrain to call drainBody
-// directly (no drainOnce) makes both callers run the body, so drainRuns == 2.
+// drain body must run exactly once, and both callers must get the same close error.
+// Calling drainBody without drainOnce makes both callers run it (drainRuns == 2).
 func TestAutoPipelineConcurrentSharedDrainRunsOnce(t *testing.T) {
 	c := NewClient(&Options{Addr: ":6379"}) // no dial: nothing is dispatched
 	defer c.Close()
@@ -4552,7 +4515,6 @@ func TestFullDuplexSparseTrafficPooledBatch(t *testing.T) {
 	ap, err := c.AutoPipelineWithOptions(&AutoPipelineOptions{
 		FullDuplex:            true,
 		Unordered:             false,
-		MaxConcurrentBatches:  1,
 		FullDuplexIdleTimeout: 40 * time.Millisecond,
 		FullDuplexMaxHold:     10 * time.Second,
 	})
@@ -4974,7 +4936,7 @@ func TestClusterFullDuplexEngagesPerNode(t *testing.T) {
 		t.Fatalf("ap.clusterFD is nil, want a router")
 	}
 	if got := ap.Config().NumShards; got != 1 {
-		t.Fatalf("Config().NumShards = %d, want 1 (cluster FD forces a single flusherless shard)", got)
+		t.Fatalf("Config().NumShards = %d, want 1 (cluster FD always reports one)", got)
 	}
 
 	// (c) Mixed GET/SET across many keys → keys spread over all three masters'
@@ -5351,15 +5313,6 @@ func TestClusterFullDuplexEvictsChildOnNodeClose(t *testing.T) {
 	}
 }
 
-// TestClusterFullDuplexGatedOffForReplicaRouting asserts the construction gate:
-// a ClusterClient configured for replica routing (ReadOnly / RouteByLatency /
-// RouteRandomly) must NOT engage cluster FD, because the router only routes to
-// the slot master (slotMasterNode) and would silently ignore those options,
-// pinning reads to masters. It must fall back to the half-duplex flushers (which
-// honor the ShardPicker) and report Config().FullDuplex == false — the honest
-// effective state. Pure construction check: no live cluster required (the gate
-// reads cc.opt synchronously, and the half-duplex AP dials nothing until a
-// command is submitted).
 // TestClusterFDRouterCloseUnregistersEvictHooks pins that closing a cluster FD
 // router detaches the per-node evict hooks getOrCreateChild registered on each
 // node client's onClose registry — for every node it ever registered on, not
@@ -5418,32 +5371,114 @@ func TestClusterFDRouterCloseUnregistersEvictHooks(t *testing.T) {
 	}
 }
 
-func TestClusterFullDuplexGatedOffForReplicaRouting(t *testing.T) {
-	addrs := []string{"127.0.0.1:16600"}
+// Cluster full duplex honors replica routing: a read goes to a child on the node
+// the cluster client picks for it (a replica here), a write to the master.
+func TestClusterFullDuplexReplicaRouting(t *testing.T) {
+	addrs := []string{"127.0.0.1:16600", "127.0.0.1:16601", "127.0.0.1:16602"}
 	cases := []struct {
 		name string
 		opt  *ClusterOptions
+		// replicaOnly: every read must be served by a replica.
+		replicaOnly bool
 	}{
-		{"ReadOnly", &ClusterOptions{Addrs: addrs, ReadOnly: true}},
-		{"RouteByLatency", &ClusterOptions{Addrs: addrs, RouteByLatency: true}},
-		{"RouteRandomly", &ClusterOptions{Addrs: addrs, RouteRandomly: true}},
+		{"ReadOnly", &ClusterOptions{Addrs: addrs, ReadOnly: true}, true},
+		{"RouteByLatency", &ClusterOptions{Addrs: addrs, RouteByLatency: true}, false},
+		{"RouteRandomly", &ClusterOptions{Addrs: addrs, RouteRandomly: true}, false},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cc := NewClusterClient(tc.opt)
-			defer cc.Close()
-			ap, err := cc.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{FullDuplex: true})
-			if err != nil {
-				t.Fatalf("AsyncAutoPipelineWithOptions: %v", err)
-			}
-			defer ap.Close()
-			if ap.Config().FullDuplex {
-				t.Errorf("Config().FullDuplex = true, want false (replica routing must disable cluster FD)")
-			}
-			if ap.clusterFD != nil {
-				t.Errorf("ap.clusterFD is non-nil, want nil (cluster FD must not engage under replica routing)")
-			}
-		})
+		for _, async := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/async=%t", tc.name, async), func(t *testing.T) {
+				ctx := context.Background()
+				var mu sync.Mutex
+				reads, writes := map[string]int{}, map[string]int{}
+				cc := NewClusterClient(tc.opt)
+				defer cc.Close()
+				cc.OnNewNode(func(c *Client) {
+					addr := c.Options().Addr
+					c.AddHook(fdProcessFuncHook{process: func(next ProcessHook) ProcessHook {
+						return func(ctx context.Context, cmd Cmder) error {
+							mu.Lock()
+							switch cmd.Name() {
+							case "get":
+								reads[addr]++
+							case "set":
+								writes[addr]++
+							}
+							mu.Unlock()
+							return next(ctx, cmd)
+						}
+					}})
+				})
+				if err := cc.Ping(ctx).Err(); err != nil {
+					t.Skipf("local cluster not reachable: %v", err)
+				}
+				state, err := cc.state.Get(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(state.Slaves) < len(state.Masters) {
+					t.Skip("local cluster does not list a replica for every master")
+				}
+				get := cc.AutoPipeline
+				if async {
+					get = cc.AsyncAutoPipeline
+				}
+				ap, err := get()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer ap.Close()
+
+				const n = 60
+				for i := 0; i < n; i++ {
+					if err := ap.Set(ctx, fmt.Sprintf("fdreplica:%d", i), i, 0).Err(); err != nil {
+						t.Fatalf("SET: %v", err)
+					}
+				}
+				if err := cc.ForEachMaster(ctx, func(ctx context.Context, c *Client) error {
+					return c.Wait(ctx, 1, time.Second).Err()
+				}); err != nil {
+					t.Fatal(err)
+				}
+				gets := make([]*StringCmd, n)
+				for i := range gets {
+					gets[i] = ap.Get(ctx, fmt.Sprintf("fdreplica:%d", i))
+				}
+				for i, g := range gets {
+					// The value proves READONLY was sent: a replica answers MOVED
+					// without it, and the redirect would land on the master.
+					if v, err := g.Result(); err != nil || v != strconv.Itoa(i) {
+						t.Fatalf("GET %d = %q, %v", i, v, err)
+					}
+				}
+
+				masters := map[string]bool{}
+				for _, m := range state.Masters {
+					masters[m.Client.Options().Addr] = true
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				for addr := range writes {
+					if !masters[addr] {
+						t.Errorf("a write went to replica %s", addr)
+					}
+				}
+				onReplicas, onMasters := 0, 0
+				for addr, c := range reads {
+					if masters[addr] {
+						onMasters += c
+					} else {
+						onReplicas += c
+					}
+				}
+				if tc.replicaOnly && (onReplicas == 0 || onMasters != 0) {
+					t.Errorf("reads: %d on replicas, %d on masters; want all on replicas", onReplicas, onMasters)
+				}
+				if tc.name == "RouteRandomly" && (onReplicas == 0 || onMasters == 0) {
+					t.Errorf("reads: %d on replicas, %d on masters; want both", onReplicas, onMasters)
+				}
+			})
+		}
 	}
 }
 
@@ -6776,9 +6811,8 @@ func TestFDForRoutesKeyFormsTogether(t *testing.T) {
 		t.Skipf("no local redis: %v", err)
 	}
 	ap, err := cl.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{
-		FullDuplex:           true,
-		NumShards:            8,
-		MaxConcurrentBatches: 1,
+		FullDuplex: true,
+		NumShards:  8,
 	})
 	if err != nil {
 		t.Fatalf("construct: %v", err)
@@ -7376,8 +7410,8 @@ func TestFullDuplexPipesValidation(t *testing.T) {
 	}{
 		{"negative", AutoPipelineOptions{FullDuplex: true, FullDuplexPipes: -1}, "FullDuplexPipes=-1"},
 		{"disagrees with numshards", AutoPipelineOptions{FullDuplex: true, FullDuplexPipes: 4, NumShards: 2}, "disagree"},
-		// Like the other full-duplex fields, it is ignored without FullDuplex.
-		{"ignored without full duplex", AutoPipelineOptions{FullDuplexPipes: -1}, ""},
+		{"negative without FullDuplex", AutoPipelineOptions{FullDuplexPipes: -1}, "FullDuplexPipes=-1"},
+		{"NumShards without FullDuplex", AutoPipelineOptions{FullDuplexPipes: 4, NumShards: 2}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -7409,22 +7443,50 @@ func TestFullDuplexPipesNeedsPipelinePool(t *testing.T) {
 	}
 }
 
-// When full duplex cannot engage (no pipeline pool), FullDuplexPipes has no
-// effect. Unlike NumShards>1, it must not turn into round-robin half-duplex
-// shards that then demand Unordered on the ordered async face.
-func TestFullDuplexPipesNoEffectWithoutPipelinePool(t *testing.T) {
-	c := NewClient(&Options{Addr: internalTestRedisAddr(), PipelinePoolSize: -1})
+// Every pipe holds a pipeline-pool connection, so a client without that pool
+// cannot build an autopipeliner. The getters say so instead of running commands
+// some other way.
+func TestAutoPipelineNeedsPipelinePool(t *testing.T) {
+	c := NewClient(&Options{Addr: "127.0.0.1:1", PipelinePoolSize: -1})
 	defer c.Close()
-	ap, err := c.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{FullDuplex: true, FullDuplexPipes: 4})
+	cc := NewClusterClient(&ClusterOptions{Addrs: []string{"127.0.0.1:1"}, PipelinePoolSize: -1})
+	defer cc.Close()
+	for name, get := range map[string]func() (*AutoPipeliner, error){
+		"client blocking":  c.AutoPipeline,
+		"client async":     c.AsyncAutoPipeline,
+		"cluster blocking": cc.AutoPipeline,
+		"cluster async":    cc.AsyncAutoPipeline,
+	} {
+		if _, err := get(); err == nil || !strings.Contains(err.Error(), "PipelinePoolSize") {
+			t.Errorf("%s: err = %v, want an error that names PipelinePoolSize", name, err)
+		}
+	}
+}
+
+// Options that only the removed half-duplex engine read are accepted and
+// ignored: a configuration that worked before still builds, on one pipe.
+func TestAutoPipelineIgnoresHalfDuplexOptions(t *testing.T) {
+	c := NewClient(&Options{Addr: "127.0.0.1:1", PipelinePoolSize: 2})
+	defer c.Close()
+	ap, err := c.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{
+		NumShards: 16, MaxConcurrentBatches: 8, Unordered: true, AdaptiveDelay: true,
+	})
 	if err != nil {
-		t.Fatalf("construct: %v (FullDuplexPipes must not require Unordered when full duplex is off)", err)
+		t.Fatal(err)
 	}
 	defer ap.Close()
-	if ap.Config().FullDuplex {
-		t.Fatal("Config().FullDuplex = true without a pipeline pool")
+	cfg := ap.Config()
+	if !cfg.FullDuplex || cfg.FullDuplexPipes != 1 || cfg.NumShards != 1 || cfg.MaxConcurrentBatches != 1 || cfg.AdaptiveDelay {
+		t.Fatalf("Config() = %+v, want one full-duplex pipe", cfg)
 	}
-	if got := len(ap.shards); got != 1 {
-		t.Fatalf("half-duplex shards = %d, want 1 (FullDuplexPipes must not shard the half-duplex queue)", got)
+	// Feeding Config() back must describe the same autopipeliner.
+	ap2, err := newAutoPipeliner(c, &cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ap2.Close()
+	if got := len(ap2.fds); got != 1 {
+		t.Fatalf("round-tripped config runs %d pipes, want 1", got)
 	}
 }
 

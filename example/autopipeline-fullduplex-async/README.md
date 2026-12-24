@@ -2,7 +2,7 @@
 
 > **EXPERIMENTAL:** the autopipelining API is subject to change in a future release.
 
-The deferred face (`AsyncAutoPipeline`) with `FullDuplex: true`. Calls return
+The deferred face (`AsyncAutoPipeline`). Calls return
 at once; the result accessors (`Val`, `Result`, `Err`) block until the reply
 lands. Submit a window of commands, then read the results: the connection
 stays full, and that is where full duplex is fastest.
@@ -70,13 +70,13 @@ Sample output (loopback; indicative only):
 
 ```
 A. one engine
-   full duplex engaged: true, window 65536
+   window 65536
 1. submitted 1000 SETs, then read every result
 2. unawaited SET then GET -> "first"; INCRs -> 1..5 in order
 3. Submit INCRBY 10 -> 15; WaitContext GET -> "first"
 B. several engines
 4. FullDuplexPipes=4, PipelinePoolSize=2 -> redis: AutoPipelineOptions.FullDuplexPipes=4 needs a pipeline pool of at least 4 connections (each full-duplex pipe holds one), but PipelinePoolSize gives 2; raise Options.PipelinePoolSize or lower FullDuplexPipes
-   FullDuplexPipes=4, PipelinePoolSize=4 -> 4 engines, full duplex true
+   FullDuplexPipes=4, PipelinePoolSize=4 -> 4 engines
 5. 100 unawaited SET+GET pairs, each pair on its key's engine: all read their write
    connections: 4 (one per engine)
 6. COPY awaited before GET dst -> "copied"
@@ -97,9 +97,6 @@ done
   connection. It must exceed round-trip time x target rate, or it throttles
   throughput. It costs memory only while commands are really in flight. With
   `FullDuplexPipes > 1` every engine has its own window.
-- `Unordered` and `MaxConcurrentBatches > 1` are rejected with `FullDuplex`:
-  replies are matched by position on a connection, which needs one ordered
-  stream per connection. Use `FullDuplexPipes` for more connections.
 - **Choosing `FullDuplexPipes`.** More engines help only when one connection is
   saturated. With few commands in flight, each batch fragments across the
   engines and throughput drops. In the measurements behind the `FullDuplexPipes`
@@ -109,8 +106,8 @@ done
   tail: a key waits behind its own engine's queue while another engine may
   be idle.
 - A full window blocks the submitter, and its ctx bounds the wait; nothing
-  is rejected. `MaxQueuedCommands`, the half-duplex cap that rejects with
+  is rejected. `MaxQueuedCommands`, which rejects with
   `ErrAutoPipelineQueueFull`, limits only the commands run outside the
-  pipeline under full duplex.
+  pipeline.
 - The autopipeliner is cached per client and face; the first call's options
   win. Close it, or the client, to release its goroutines.

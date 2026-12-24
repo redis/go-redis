@@ -191,7 +191,7 @@ func TestAutoPipelineWindowedNoDeadlock(t *testing.T) {
 		t.Skipf("no redis: %v", err)
 	}
 	ap, err := client.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		MaxBatchSize: 300, MaxConcurrentBatches: 8, Unordered: true,
+		MaxBatchSize: 300, Unordered: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -252,7 +252,7 @@ func TestAutoPipelineSoak(t *testing.T) {
 		t.Skipf("no redis: %v", err)
 	}
 	ap, err := client.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		MaxBatchSize: 200, MaxConcurrentBatches: 16, Unordered: true,
+		MaxBatchSize: 200, Unordered: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -368,7 +368,7 @@ var _ = Describe("AutoPipeline Blocking Commands", func() {
 func TestAPZeroCopyBuffer(t *testing.T) {
 	ctx := context.Background()
 	opt := apTestOptions()
-	opt.AutoPipelineOptions = &redis.AutoPipelineOptions{MaxBatchSize: 100, MaxConcurrentBatches: 30, Unordered: true}
+	opt.AutoPipelineOptions = &redis.AutoPipelineOptions{MaxBatchSize: 100, Unordered: true}
 	c := redis.NewClient(opt)
 	defer c.Close()
 	c.FlushDB(ctx)
@@ -435,7 +435,7 @@ func TestAPZeroCopyBuffer(t *testing.T) {
 // ===== from autopipeline_close_race_test.go =====
 // TestAutoPipelineCloseRace stresses concurrent command submission racing with
 // Close(). The hazard: a submit that reads closed==false, then stalls, then
-// enqueues onto a shard whose flusher has already drained and exited during
+// enqueues onto a pipe whose writer has already drained and exited during
 // shutdown — leaving the command's completion signal never fired, so the
 // caller's blocking accessor hangs forever. Every submitted command must
 // resolve (success or ErrClosed), never block past the deadline.
@@ -492,7 +492,7 @@ func TestAutoPipelineCloseRace(t *testing.T) {
 
 // ===== from autopipeline_close_wiring_test.go =====
 // TestClientCloseClosesAutoPipeliner verifies that closing the client also
-// closes the shared AutoPipeliner, so its background flusher goroutines don't
+// closes the shared AutoPipeliner, so its background goroutines don't
 // outlive the client. IsClosed() is the direct signal — checking it (rather than
 // a downstream command error, which could just reflect the closed pool) proves
 // Client.Close stopped the pipeliner itself. Without the wiring in Client.Close
@@ -854,17 +854,27 @@ func TestAPContextCancelDoesNotCancelExecution(t *testing.T) {
 	client.Del(ctx, "apctx:k")
 }
 
-// AP-C2: WaitContext returns ctx.Err while the batch is in flight, and a later
+// AP-C2: WaitContext returns ctx.Err while the command is in flight, and a later
 // Wait returns the real result.
 func TestAPWaitContextAbandonsWaitOnly(t *testing.T) {
 	ctx := context.Background()
-	client := redis.NewClient(apTestOptions())
+	opt := apTestOptions()
+	// Hold the pipe's dial so the WaitContext deadline fires first.
+	gate := make(chan struct{})
+	var held atomic.Bool
+	opt.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if held.Load() {
+			<-gate
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	client := redis.NewClient(opt)
 	defer client.Close()
 	if err := client.Ping(ctx).Err(); err != nil {
 		t.Skipf("no redis: %v", err)
 	}
-	// Hold the batch open long enough that the WaitContext deadline fires first.
-	ap, err := client.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{MaxBatchSize: 300, MaxFlushDelay: 500 * time.Millisecond})
+	held.Store(true)
+	ap, err := client.AsyncAutoPipeline()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -875,8 +885,9 @@ func TestAPWaitContextAbandonsWaitOnly(t *testing.T) {
 	wctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancel()
 	if err := f.WaitContext(wctx); err != context.DeadlineExceeded {
-		t.Fatalf("WaitContext err = %v, want DeadlineExceeded (batch held open)", err)
+		t.Fatalf("WaitContext err = %v, want DeadlineExceeded (dial held)", err)
 	}
+	close(gate)
 	// The command still completes; a plain Wait returns the real result.
 	if err := f.Wait(); err != nil {
 		t.Fatalf("Wait after WaitContext timeout: %v", err)
@@ -975,7 +986,7 @@ func TestAPZeroFutureWaitContext(t *testing.T) {
 func TestAPNoCrossTalk(t *testing.T) {
 	ctx := context.Background()
 	opt := apTestOptions()
-	opt.AutoPipelineOptions = &redis.AutoPipelineOptions{MaxBatchSize: 200, MaxConcurrentBatches: 50, Unordered: true}
+	opt.AutoPipelineOptions = &redis.AutoPipelineOptions{MaxBatchSize: 200, Unordered: true}
 	c := redis.NewClient(opt)
 	defer c.Close()
 	c.FlushDB(ctx)
@@ -1037,7 +1048,7 @@ func TestAPNoCrossTalk(t *testing.T) {
 func TestAPPerGoroutineOrder(t *testing.T) {
 	ctx := context.Background()
 	opt := apTestOptions()
-	opt.AutoPipelineOptions = &redis.AutoPipelineOptions{MaxBatchSize: 100, MaxConcurrentBatches: 30, Unordered: true}
+	opt.AutoPipelineOptions = &redis.AutoPipelineOptions{MaxBatchSize: 100, Unordered: true}
 	c := redis.NewClient(opt)
 	defer c.Close()
 	c.FlushDB(ctx)
@@ -1075,7 +1086,7 @@ func TestAPPerGoroutineOrder(t *testing.T) {
 func TestAPNoLostCommands(t *testing.T) {
 	ctx := context.Background()
 	opt := apTestOptions()
-	opt.AutoPipelineOptions = &redis.AutoPipelineOptions{MaxBatchSize: 256, MaxConcurrentBatches: 64, Unordered: true}
+	opt.AutoPipelineOptions = &redis.AutoPipelineOptions{MaxBatchSize: 256, Unordered: true}
 	c := redis.NewClient(opt)
 	defer c.Close()
 	c.FlushDB(ctx)
@@ -1114,7 +1125,7 @@ func TestAPNoLostCommands(t *testing.T) {
 func TestAPErrorIsolation(t *testing.T) {
 	ctx := context.Background()
 	opt := apTestOptions()
-	opt.AutoPipelineOptions = &redis.AutoPipelineOptions{MaxBatchSize: 64, MaxConcurrentBatches: 16, Unordered: true}
+	opt.AutoPipelineOptions = &redis.AutoPipelineOptions{MaxBatchSize: 64, Unordered: true}
 	c := redis.NewClient(opt)
 	defer c.Close()
 	c.FlushDB(ctx)
@@ -1282,7 +1293,7 @@ func TestOrderedModeWindowed(t *testing.T) {
 	c.FlushDB(ctx)
 	// Deferred face: submits genuinely don't block, so the windowed claim is
 	// real (on the blocking face every Incr would wait, proving nothing).
-	fap, err := c.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{MaxBatchSize: 500, MaxConcurrentBatches: 1})
+	fap, err := c.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{MaxBatchSize: 500})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1313,19 +1324,10 @@ func TestOrderedModeWindowed(t *testing.T) {
 	}
 }
 
-// TestAutoPipelineOptionsValidate verifies the ordering-safety rule: parallel
-// batches (MaxConcurrentBatches>1) require an explicit Unordered:true opt-out.
+// Negative values are rejected; zero values and the deprecated options are not.
 func TestAutoPipelineOptionsValidate(t *testing.T) {
-	// conc>1 without Unordered -> error.
-	if err := (&redis.AutoPipelineOptions{MaxConcurrentBatches: 8}).Validate(); err == nil {
-		t.Fatal("expected error for MaxConcurrentBatches>1 without Unordered")
-	}
-	// conc>1 with Unordered -> ok.
-	if err := (&redis.AutoPipelineOptions{MaxConcurrentBatches: 8, Unordered: true}).Validate(); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	// ordered single stream -> ok.
-	if err := (&redis.AutoPipelineOptions{MaxConcurrentBatches: 1}).Validate(); err != nil {
+	// Deprecated and ignored.
+	if err := (&redis.AutoPipelineOptions{MaxConcurrentBatches: 8}).Validate(); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	// default is ordered and valid.
@@ -1345,21 +1347,6 @@ func TestAutoPipelineOptionsValidate(t *testing.T) {
 	// zero values are allowed (mean "use default" / "no delay").
 	if err := (&redis.AutoPipelineOptions{}).Validate(); err != nil {
 		t.Fatalf("zero-value config should be valid: %v", err)
-	}
-}
-
-// TestAutoPipelineErrorsOnUnsafeConfig verifies the unsafe config is rejected
-// with an error (not a panic): AsyncAutoPipeline runs from a post-init call, so a
-// bad config surfaces as a returned error the caller can handle.
-func TestAutoPipelineErrorsOnUnsafeConfig(t *testing.T) {
-	c := redis.NewClient(apTestOptions())
-	defer c.Close()
-	ap, err := c.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{MaxConcurrentBatches: 8})
-	if err == nil {
-		t.Fatal("expected error for MaxConcurrentBatches>1 without Unordered")
-	}
-	if ap != nil {
-		t.Fatal("expected nil AutoPipeliner on config error")
 	}
 }
 
@@ -1643,45 +1630,29 @@ func runOpsWindowed(ctx context.Context, c redis.Cmdable, ops []fuzzOp) []string
 }
 
 // ===== from autopipeline_hook_deadlock_test.go =====
-// resultPeekHook reads every command's result inside the hook chain — the
-// redisotel span-status pattern (after next) and the stricter before-next
-// variant from the #3867 deadlock report. Reading a deferred command's result
-// on the dispatch goroutine used to block on the batch's done channel, which
-// that same goroutine closes only after the hook chain returns: a
-// deterministic deadlock on the async face.
-type resultPeekHook struct{ before bool }
+// resultPeekHook reads every command's result after next — the redisotel
+// span-status pattern. The hook runs on a goroutine that is part of completing
+// the command, so a read that waited for completion would deadlock (#3867).
+// Reading BEFORE next is not allowed: see AutoPipelineOptions.FullDuplex.
+type resultPeekHook struct{}
 
 func (h resultPeekHook) DialHook(next redis.DialHook) redis.DialHook { return next }
 
 func (h resultPeekHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		if h.before {
-			_ = cmd.Err()
-			_ = cmd.String()
-		}
 		err := next(ctx, cmd)
-		if !h.before {
-			_ = cmd.Err()
-			_ = cmd.String()
-		}
+		_ = cmd.Err()
+		_ = cmd.String()
 		return err
 	}
 }
 
 func (h resultPeekHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
 	return func(ctx context.Context, cmds []redis.Cmder) error {
-		if h.before {
-			for _, c := range cmds {
-				_ = c.Err()
-				_ = c.String()
-			}
-		}
 		err := next(ctx, cmds)
-		if !h.before {
-			for _, c := range cmds {
-				_ = c.Err()
-				_ = c.String()
-			}
+		for _, c := range cmds {
+			_ = c.Err()
+			_ = c.String()
 		}
 		return err
 	}
@@ -1699,11 +1670,13 @@ func runWithWatchdog(t *testing.T, timeout time.Duration, fn func()) {
 	}
 }
 
-func testAsyncHookPeek(t *testing.T, before bool) {
+// TestAsyncAutoPipelineHookReadsAfterNext: redisotel-style hook (reads results
+// after next()).
+func TestAsyncAutoPipelineHookReadsAfterNext(t *testing.T) {
 	ctx := context.Background()
 	c := redis.NewClient(apTestOptions())
 	defer c.Close()
-	c.AddHook(resultPeekHook{before: before})
+	c.AddHook(resultPeekHook{})
 	c.FlushDB(ctx)
 
 	ap, err := c.AsyncAutoPipeline()
@@ -1732,104 +1705,84 @@ func testAsyncHookPeek(t *testing.T, before bool) {
 	})
 }
 
-// TestAsyncAutoPipelineHookReadsAfterNext: redisotel-style hook (reads results
-// after next()). Deadlocked before the innermost-close fix.
-func TestAsyncAutoPipelineHookReadsAfterNext(t *testing.T) { testAsyncHookPeek(t, false) }
-
-// TestAsyncAutoPipelineHookReadsBeforeNext: hook reads results before next().
-// Deadlocked before the dispatcher-goroutine guard in await().
-func TestAsyncAutoPipelineHookReadsBeforeNext(t *testing.T) { testAsyncHookPeek(t, true) }
-
-// TestAsyncAutoPipelineHookSoloCommand drives the lone-command fast path
-// (Process chain, not the pipeline chain) with both hook variants.
+// TestAsyncAutoPipelineHookSoloCommand drives a lone command with a hook that
+// reads its result.
 func TestAsyncAutoPipelineHookSoloCommand(t *testing.T) {
-	for _, before := range []bool{false, true} {
-		t.Run(fmt.Sprintf("before=%v", before), func(t *testing.T) {
-			ctx := context.Background()
-			c := redis.NewClient(apTestOptions())
-			defer c.Close()
-			c.AddHook(resultPeekHook{before: before})
-			c.FlushDB(ctx)
+	ctx := context.Background()
+	c := redis.NewClient(apTestOptions())
+	defer c.Close()
+	c.AddHook(resultPeekHook{})
+	c.FlushDB(ctx)
 
-			ap, err := c.AsyncAutoPipeline()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer ap.Close()
-
-			runWithWatchdog(t, 30*time.Second, func() {
-				// One command, then an immediate read: the lone-caller flush
-				// dispatches it through the solo Process path.
-				cmd := ap.Set(ctx, "hookpeek:solo", "v", 0)
-				if err := cmd.Err(); err != nil {
-					t.Errorf("solo set: %v", err)
-				}
-				if v, err := ap.Get(ctx, "hookpeek:solo").Result(); err != nil || v != "v" {
-					t.Errorf("solo get: v=%q err=%v", v, err)
-				}
-			})
-		})
+	ap, err := c.AsyncAutoPipeline()
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer ap.Close()
+
+	runWithWatchdog(t, 30*time.Second, func() {
+		// One command, then an immediate read: the lone-caller flush
+		// dispatches it through the solo Process path.
+		cmd := ap.Set(ctx, "hookpeek:solo", "v", 0)
+		if err := cmd.Err(); err != nil {
+			t.Errorf("solo set: %v", err)
+		}
+		if v, err := ap.Get(ctx, "hookpeek:solo").Result(); err != nil || v != "v" {
+			t.Errorf("solo get: v=%q err=%v", v, err)
+		}
+	})
 }
 
 // TestBlockingAutoPipelineHookReads: the blocking face was never affected;
 // pin that with the same hooks.
 func TestBlockingAutoPipelineHookReads(t *testing.T) {
-	for _, before := range []bool{false, true} {
-		t.Run(fmt.Sprintf("before=%v", before), func(t *testing.T) {
-			ctx := context.Background()
-			c := redis.NewClient(apTestOptions())
-			defer c.Close()
-			c.AddHook(resultPeekHook{before: before})
-			c.FlushDB(ctx)
+	ctx := context.Background()
+	c := redis.NewClient(apTestOptions())
+	defer c.Close()
+	c.AddHook(resultPeekHook{})
+	c.FlushDB(ctx)
 
-			ap, err := c.AutoPipeline()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer ap.Close()
-
-			runWithWatchdog(t, 30*time.Second, func() {
-				for i := 0; i < 50; i++ {
-					if err := ap.Set(ctx, fmt.Sprintf("hookpeek:b:%d", i), i, 0).Err(); err != nil {
-						t.Errorf("set %d: %v", i, err)
-					}
-				}
-			})
-		})
+	ap, err := c.AutoPipeline()
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer ap.Close()
+
+	runWithWatchdog(t, 30*time.Second, func() {
+		for i := 0; i < 50; i++ {
+			if err := ap.Set(ctx, fmt.Sprintf("hookpeek:b:%d", i), i, 0).Err(); err != nil {
+				t.Errorf("set %d: %v", i, err)
+			}
+		}
+	})
 }
 
 // TestAsyncAutoPipelineDoHookReads drives Do's background goroutine (its own
 // close path) under a result-reading ProcessHook.
 func TestAsyncAutoPipelineDoHookReads(t *testing.T) {
-	for _, before := range []bool{false, true} {
-		t.Run(fmt.Sprintf("before=%v", before), func(t *testing.T) {
-			ctx := context.Background()
-			c := redis.NewClient(apTestOptions())
-			defer c.Close()
-			c.AddHook(resultPeekHook{before: before})
+	ctx := context.Background()
+	c := redis.NewClient(apTestOptions())
+	defer c.Close()
+	c.AddHook(resultPeekHook{})
 
-			ap, err := c.AsyncAutoPipeline()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer ap.Close()
-
-			runWithWatchdog(t, 30*time.Second, func() {
-				cmd := ap.Do(ctx, "PING")
-				if v, err := cmd.Result(); err != nil || v != "PONG" {
-					t.Errorf("do ping: v=%v err=%v", v, err)
-				}
-			})
-		})
+	ap, err := c.AsyncAutoPipeline()
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer ap.Close()
+
+	runWithWatchdog(t, 30*time.Second, func() {
+		cmd := ap.Do(ctx, "PING")
+		if v, err := cmd.Result(); err != nil || v != "PONG" {
+			t.Errorf("do ping: v=%v err=%v", v, err)
+		}
+	})
 }
 
 // ===== from autopipeline_leak_test.go =====
 // TestAutoPipelineNoGoroutineLeak opens and closes many autopipelines (both
 // faces, ordered + unordered) and asserts goroutines return to baseline — i.e.
-// flushers AND dispatcher workers all exit on Close, nothing leaks.
+// the engine's goroutines all exit on Close, nothing leaks.
 func TestAutoPipelineNoGoroutineLeak(t *testing.T) {
 	ctx := context.Background()
 	opt := apTestOptions()
@@ -1841,9 +1794,9 @@ func TestAutoPipelineNoGoroutineLeak(t *testing.T) {
 	}
 
 	cfgs := []*redis.AutoPipelineOptions{
-		{MaxBatchSize: 300}, // ordered, 1 permit, 1 stripe
-		{MaxBatchSize: 300, MaxConcurrentBatches: 8, Unordered: true},  // unordered, 8 permits, 8 stripes
-		{MaxBatchSize: 300, MaxConcurrentBatches: 50, Unordered: true}, // many permits -> many workers
+		{MaxBatchSize: 300},                  // ordered, 1 permit, 1 stripe
+		{MaxBatchSize: 300, Unordered: true}, // unordered, 8 permits, 8 stripes
+		{MaxBatchSize: 300, Unordered: true}, // many permits -> many workers
 	}
 
 	cycle := func() {
@@ -1889,7 +1842,7 @@ func TestAutoPipelineNoGoroutineLeak(t *testing.T) {
 	got := settleGoroutines(base + 8) // poll: exiting goroutines wind down at their own pace
 
 	// Allow small slack for pool/runtime background goroutines; a leak of
-	// flushers/workers would be rounds*(shards+workers) ~ hundreds.
+	// the engine's goroutines would be a multiple of rounds.
 	if got > base+8 {
 		t.Fatalf("goroutine leak: baseline=%d after %d open/close rounds=%d (delta %d)",
 			base, rounds, got, got-base)
@@ -1988,8 +1941,7 @@ func TestAutoPipelineRetriesOnNetworkError(t *testing.T) {
 // AutoPipeline commands surface the error to their futures.
 //
 // This matters more for AutoPipeline than for manual Pipeline: manual Pipeline
-// returns the error from Exec, but AutoPipeline discards the pipeline error
-// (dispatchCmds: `_ = ...processPipelineHook(...)`) and results are observable
+// returns the error from Exec, but AutoPipeline results are observable
 // ONLY via each command's future. If generalProcessPipeline does not call
 // setCmdsErr on exhaustion (it only does so on the early-exit branch), a caller
 // sees a nil error and a zero value — silent loss.
@@ -2028,10 +1980,9 @@ func TestAutoPipelineSequential(t *testing.T) {
 
 	opt := apTestOptions()
 	opt.AutoPipelineOptions = &redis.AutoPipelineOptions{
-		MaxBatchSize:         10,
-		MaxFlushDelay:        50 * time.Millisecond,
-		MaxConcurrentBatches: 5,
-		Unordered:            true,
+		MaxBatchSize:  10,
+		MaxFlushDelay: 50 * time.Millisecond,
+		Unordered:     true,
 	}
 	client := redis.NewClient(opt)
 	defer client.Close()
@@ -2079,10 +2030,9 @@ func TestAutoPipelineSequentialSmallBatches(t *testing.T) {
 
 	opt := apTestOptions()
 	opt.AutoPipelineOptions = &redis.AutoPipelineOptions{
-		MaxBatchSize:         1000,                  // Large batch size
-		MaxFlushDelay:        20 * time.Millisecond, // Rely on timer
-		MaxConcurrentBatches: 5,
-		Unordered:            true,
+		MaxBatchSize:  1000,                  // Large batch size
+		MaxFlushDelay: 20 * time.Millisecond, // Rely on timer
+		Unordered:     true,
 	}
 	client := redis.NewClient(opt)
 	defer client.Close()
@@ -2129,10 +2079,9 @@ func TestAutoPipelineSequentialMixed(t *testing.T) {
 
 	opt := apTestOptions()
 	opt.AutoPipelineOptions = &redis.AutoPipelineOptions{
-		MaxBatchSize:         5,
-		MaxFlushDelay:        50 * time.Millisecond,
-		MaxConcurrentBatches: 5,
-		Unordered:            true,
+		MaxBatchSize:  5,
+		MaxFlushDelay: 50 * time.Millisecond,
+		Unordered:     true,
 	}
 	client := redis.NewClient(opt)
 	defer client.Close()
@@ -2176,7 +2125,7 @@ func TestAutoPipelineSequentialMixed(t *testing.T) {
 // TestAutoPipelineConcurrentFirstCall guards a data race where AutoPipeline()
 // did its cache check-and-set on the client's autopipeliner field without a
 // lock. Concurrent first calls could each build a separate AutoPipeliner —
-// racing the field (caught by -race) and leaking the loser's flusher goroutines
+// racing the field (caught by -race) and leaking the loser's goroutines
 // and pipeline pool. Every concurrent caller must observe the SAME instance.
 func TestAutoPipelineConcurrentFirstCall(t *testing.T) {
 	ctx := context.Background()
@@ -2232,10 +2181,9 @@ var _ = Describe("AutoPipeline", func() {
 	BeforeEach(func() {
 		opt := redisOptions()
 		opt.AutoPipelineOptions = &redis.AutoPipelineOptions{
-			MaxBatchSize:         10,
-			MaxFlushDelay:        50 * time.Millisecond,
-			MaxConcurrentBatches: 5,
-			Unordered:            true,
+			MaxBatchSize:  10,
+			MaxFlushDelay: 50 * time.Millisecond,
+			Unordered:     true,
 		}
 		client = redis.NewClient(opt)
 		Expect(client.FlushDB(ctx).Err()).NotTo(HaveOccurred())
@@ -2448,52 +2396,17 @@ var _ = Describe("AutoPipeline", func() {
 		Expect(cmd.Err()).To(Equal(redis.ErrClosed))
 	})
 
-	It("should respect MaxConcurrentBatches", func() {
-		// Create autopipeliner with low concurrency limit
-		opt := redisOptions()
-		opt.AutoPipelineOptions = &redis.AutoPipelineOptions{
-			MaxBatchSize:         5,
-			MaxFlushDelay:        10 * time.Millisecond,
-			MaxConcurrentBatches: 2,
-			Unordered:            true,
-		}
-		client2 := redis.NewClient(opt)
-		defer client2.Close()
-
-		ap2, err := client2.AutoPipeline()
-		Expect(err).NotTo(HaveOccurred())
-		defer ap2.Close()
-
-		// Queue many commands to trigger multiple batches concurrently
-		var wg sync.WaitGroup
-		for i := 0; i < 50; i++ {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				key := fmt.Sprintf("key%d", idx)
-				ap2.Set(ctx, key, idx, 0)
-			}(i)
-		}
-
-		// Wait for all commands to complete
-		wg.Wait()
-
-		// Verify all commands were executed
-		for i := 0; i < 50; i++ {
-			key := fmt.Sprintf("key%d", i)
-			val, err := client2.Get(ctx, key).Int()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(val).To(Equal(i))
-		}
-	})
-
 	It("should report queue length", func() {
-		// Deferred face with a wide explicit window: queued commands stay
-		// queued until the window elapses, so Len is deterministic.
-		aap, err := client.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-			MaxBatchSize:  100,
-			MaxFlushDelay: time.Second,
-		})
+		// Hold the dial so the queued commands cannot leave the pipe.
+		gate := make(chan struct{})
+		opt := apTestOptions()
+		opt.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			<-gate
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		}
+		held := redis.NewClient(opt)
+		defer held.Close()
+		aap, err := held.AsyncAutoPipeline()
 		Expect(err).NotTo(HaveOccurred())
 		defer aap.Close()
 
@@ -2501,12 +2414,15 @@ var _ = Describe("AutoPipeline", func() {
 
 		cmds := make([]*redis.StatusCmd, 0, 5)
 		for i := 0; i < 5; i++ {
-			cmds = append(cmds, aap.Set(ctx, fmt.Sprintf("key%d", i), i, 0)) // queued, non-blocking
+			cmds = append(cmds, aap.Set(ctx, fmt.Sprintf("key%d", i), i, 0))
 		}
-		Expect(aap.Len()).To(Equal(5))
+		// The pipe's writer can already hold the first command.
+		queued := aap.Len()
+		close(gate)
+		Expect(queued).To(BeNumerically(">=", 4))
 
 		for _, c := range cmds {
-			Expect(c.Err()).NotTo(HaveOccurred()) // blocks until the window flushes
+			Expect(c.Err()).NotTo(HaveOccurred())
 		}
 		Expect(aap.Len()).To(Equal(0))
 	})
@@ -2517,10 +2433,9 @@ func TestAutoPipelineBasic(t *testing.T) {
 
 	opt := apTestOptions()
 	opt.AutoPipelineOptions = &redis.AutoPipelineOptions{
-		MaxBatchSize:         10,
-		MaxFlushDelay:        50 * time.Millisecond,
-		MaxConcurrentBatches: 5,
-		Unordered:            true,
+		MaxBatchSize:  10,
+		MaxFlushDelay: 50 * time.Millisecond,
+		Unordered:     true,
 	}
 	client := redis.NewClient(opt)
 	defer client.Close()
@@ -2569,10 +2484,9 @@ func TestAutoPipelineMaxFlushDelay(t *testing.T) {
 
 	opt := apTestOptions()
 	opt.AutoPipelineOptions = &redis.AutoPipelineOptions{
-		MaxBatchSize:         1000, // Large batch size so only timer triggers flush
-		MaxFlushDelay:        50 * time.Millisecond,
-		MaxConcurrentBatches: 5,
-		Unordered:            true,
+		MaxBatchSize:  1000, // Large batch size so only timer triggers flush
+		MaxFlushDelay: 50 * time.Millisecond,
+		Unordered:     true,
 	}
 	client := redis.NewClient(opt)
 	defer client.Close()
@@ -2981,7 +2895,7 @@ func TestAPZeroCopyBufferCluster(t *testing.T) {
 	ctx := context.Background()
 	c := redis.NewClusterClient(&redis.ClusterOptions{
 		Addrs:               []string{":16600", ":16601", ":16602", ":16603", ":16604", ":16605"},
-		AutoPipelineOptions: &redis.AutoPipelineOptions{MaxBatchSize: 100, MaxConcurrentBatches: 30, Unordered: true},
+		AutoPipelineOptions: &redis.AutoPipelineOptions{MaxBatchSize: 100, Unordered: true},
 	})
 	defer c.Close()
 	skipIfClusterUnhealthy(t, c)
@@ -3039,7 +2953,7 @@ func newTestCluster() *redis.ClusterClient {
 	return redis.NewClusterClient(&redis.ClusterOptions{
 		Addrs: []string{":16600", ":16601", ":16602", ":16603", ":16604", ":16605"},
 		AutoPipelineOptions: &redis.AutoPipelineOptions{
-			MaxBatchSize: 200, MaxConcurrentBatches: 50, Unordered: true,
+			MaxBatchSize: 200, Unordered: true,
 		},
 	})
 }
@@ -3229,7 +3143,7 @@ func TestAPClusterMovedSurfacedWithoutRedirects(t *testing.T) {
 		Addrs:        []string{":16600", ":16601", ":16602", ":16603", ":16604", ":16605"},
 		MaxRedirects: -1, // normalized to 0: a single attempt, no follow-through
 		AutoPipelineOptions: &redis.AutoPipelineOptions{
-			MaxBatchSize: 200, MaxConcurrentBatches: 50, Unordered: true,
+			MaxBatchSize: 200, Unordered: true,
 		},
 	})
 	defer c.Close()
@@ -3269,10 +3183,9 @@ func TestClusterAutoPipelineBasic(t *testing.T) {
 	client := redis.NewClusterClient(&redis.ClusterOptions{
 		Addrs: []string{":16600", ":16601", ":16602"},
 		AutoPipelineOptions: &redis.AutoPipelineOptions{
-			MaxBatchSize:         10,
-			MaxFlushDelay:        50 * time.Millisecond,
-			MaxConcurrentBatches: 5,
-			Unordered:            true,
+			MaxBatchSize:  10,
+			MaxFlushDelay: 50 * time.Millisecond,
+			Unordered:     true,
 		},
 	})
 	defer client.Close()
@@ -3324,10 +3237,9 @@ func TestClusterAutoPipelineConcurrency(t *testing.T) {
 	client := redis.NewClusterClient(&redis.ClusterOptions{
 		Addrs: []string{":16600", ":16601", ":16602"},
 		AutoPipelineOptions: &redis.AutoPipelineOptions{
-			MaxBatchSize:         50,
-			MaxFlushDelay:        10 * time.Millisecond,
-			MaxConcurrentBatches: 10,
-			Unordered:            true,
+			MaxBatchSize:  50,
+			MaxFlushDelay: 10 * time.Millisecond,
+			Unordered:     true,
 		},
 	})
 	defer client.Close()
@@ -3385,10 +3297,9 @@ func TestClusterAutoPipelineCrossSlot(t *testing.T) {
 	client := redis.NewClusterClient(&redis.ClusterOptions{
 		Addrs: []string{":16600", ":16601", ":16602"},
 		AutoPipelineOptions: &redis.AutoPipelineOptions{
-			MaxBatchSize:         20,
-			MaxFlushDelay:        10 * time.Millisecond,
-			MaxConcurrentBatches: 5,
-			Unordered:            true,
+			MaxBatchSize:  20,
+			MaxFlushDelay: 10 * time.Millisecond,
+			Unordered:     true,
 		},
 	})
 	defer client.Close()
@@ -3559,12 +3470,12 @@ func TestAutoPipelineHookAddedAfterCreate(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Round 2: result-reading hook added on the client after creation.
-		c.AddHook(resultPeekHook{before: false})
+		c.AddHook(resultPeekHook{})
 		if v, err := ap.Get(ctx, "late:0").Result(); err != nil || v != "v0" {
 			t.Fatalf("after client AddHook: v=%q err=%v", v, err)
 		}
 		// Round 3: another added through the AutoPipeliner's delegate.
-		ap.AddHook(resultPeekHook{before: true})
+		ap.AddHook(resultPeekHook{})
 		cmds := make([]*redis.StatusCmd, 0, 30)
 		for i := 0; i < 30; i++ {
 			cmds = append(cmds, ap.Set(ctx, fmt.Sprintf("late:%d", i), i, 0))
@@ -3720,55 +3631,6 @@ func TestAsyncAutoPipelineBlockingCommand(t *testing.T) {
 	})
 }
 
-// TestAdaptiveDelayEndToEnd runs real traffic through an autopipeliner
-// constructed with AdaptiveDelay (previously only the pure delay math was
-// tested; no command had ever executed under this configuration).
-func TestAdaptiveDelayEndToEnd(t *testing.T) {
-	ctx := context.Background()
-	c := redis.NewClient(apTestOptions())
-	defer c.Close()
-	if err := c.Ping(ctx).Err(); err != nil {
-		t.Skipf("no redis: %v", err)
-	}
-	if err := c.FlushDB(ctx).Err(); err != nil {
-		t.Fatal(err)
-	}
-
-	ap, err := c.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		MaxBatchSize:  50,
-		MaxFlushDelay: 5 * time.Millisecond,
-		AdaptiveDelay: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ap.Close()
-
-	runWithWatchdog(t, 60*time.Second, func() {
-		// Windowed bursts exercise the fill-level-dependent delay branches.
-		const rounds, window = 5, 80
-		for r := 0; r < rounds; r++ {
-			cmds := make([]*redis.StatusCmd, 0, window)
-			for i := 0; i < window; i++ {
-				cmds = append(cmds, ap.Set(ctx, fmt.Sprintf("ad:%d:%d", r, i), i, 0))
-			}
-			for i, cmd := range cmds {
-				if err := cmd.Err(); err != nil {
-					t.Fatalf("round %d cmd %d: %v", r, i, err)
-				}
-			}
-		}
-		for r := 0; r < rounds; r++ {
-			for i := 0; i < window; i += 17 {
-				v, err := ap.Get(ctx, fmt.Sprintf("ad:%d:%d", r, i)).Result()
-				if err != nil || v != fmt.Sprint(i) {
-					t.Fatalf("round %d get %d: v=%q err=%v", r, i, v, err)
-				}
-			}
-		}
-	})
-}
-
 // TestClusterPipelineUsesDedicatedPool pins the fix for the review finding
 // that cluster pipelines acquired connections via getConn (main pool),
 // bypassing the dedicated pipeline pool entirely: node clients inherit the
@@ -3843,7 +3705,7 @@ func TestAutoPipelineDoRawOutsidePipeline(t *testing.T) {
 			if err := c.Ping(ctx).Err(); err != nil {
 				t.Skipf("no redis: %v", err)
 			}
-			c.AddHook(resultPeekHook{before: false}) // reads results in hooks
+			c.AddHook(resultPeekHook{}) // reads results in hooks
 
 			var ap *redis.AutoPipeliner
 			var err error
@@ -4013,78 +3875,11 @@ func TestAutoPipelineHookPostNextError(t *testing.T) {
 	}
 }
 
-// TestAutoPipelineHookPostNextErrorPartialBatch pins the boundary of the
-// post-next rule: when the exec recorded ANY per-command outcome-error
-// (here a redis.Nil), those results are the source of truth — a hook's
-// post-next error must not rewrite them, exactly as a plain pipeline never
-// rewrites per-command results (the hook's verdict goes to the Exec caller,
-// which does not exist here).
-func TestAutoPipelineHookPostNextErrorPartialBatch(t *testing.T) {
-	errInjected := errors.New("hook injected after next")
-	ctx := context.Background()
-	c := redis.NewClient(apTestOptions())
-	defer c.Close()
-	if err := c.Ping(ctx).Err(); err != nil {
-		t.Skipf("no redis: %v", err)
-	}
-	if err := c.FlushDB(ctx).Err(); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Set(ctx, "pnp:present", "v", 0).Err(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Wide flush window so all three commands deterministically land in ONE
-	// pipeline batch (the rule is per-batch: hooks fire per batch).
-	ap, err := c.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		MaxBatchSize:  100,
-		MaxFlushDelay: 50 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ap.Close()
-
-	// Initialize the dedicated pipeline-pool connection BEFORE installing the
-	// error-injecting hook: connection init runs its handshake pipeline through
-	// the client's hook chain (newConn shares hooksMixin), so a hook that
-	// unconditionally injects an error would fail the pipeline conn's init and
-	// this test would measure init poisoning instead of the post-next rule.
-	// Must be a real multi-command batch — a lone command takes the solo fast
-	// path (Process on the main pool) and would not init the pipeline conn.
-	w1 := ap.Set(ctx, "pnp:warm", 1, 0)
-	w2 := ap.Set(ctx, "pnp:warm2", 1, 0)
-	if err := w1.Err(); err != nil {
-		t.Fatal(err)
-	}
-	if err := w2.Err(); err != nil {
-		t.Fatal(err)
-	}
-	c.AddHook(postNextErrorHook{err: errInjected})
-
-	runWithWatchdog(t, 30*time.Second, func() {
-		// One batch: a hit, a miss (redis.Nil), and a write.
-		hit := ap.Get(ctx, "pnp:present")
-		miss := ap.Get(ctx, "pnp:absent")
-		set := ap.Set(ctx, "pnp:new", 1, 0)
-
-		if err := miss.Err(); err != redis.Nil {
-			t.Errorf("miss: err = %v, want redis.Nil kept (exec outcome wins)", err)
-		}
-		if v, err := hit.Result(); err != nil || v != "v" {
-			t.Errorf("hit: v=%q err=%v, want success kept", v, err)
-		}
-		if err := set.Err(); err != nil {
-			t.Errorf("set: err = %v, want success kept", err)
-		}
-	})
-}
-
 // Regression: the async face with NO hooks must survive a multi-command
 // batch whose first reply is an error. pipelineProcessCmds re-reads the
 // first command's error after the himport re-issue pass; doing that via
-// Err() awaited the command's own still-open batch and self-deadlocked the
-// dispatcher (the dispGid guard is unarmed without hooks). A plain redis.Nil
+// Err() awaited the command's own still-open batch and self-deadlocked
+// (the dispGid guard is unarmed without hooks). A plain redis.Nil
 // on the first command was enough to trigger it. rawErr() is the fix.
 func TestAsyncAutoPipelineErrorFirstReplyNoHooks(t *testing.T) {
 	ctx := context.Background()
@@ -4294,7 +4089,7 @@ func (h armablePostNextPipelineHook) ProcessPipelineHook(next redis.ProcessPipel
 }
 
 // TestClusterNodeHookPostNextError pins that a NODE-level hook's post-next
-// verdict is applied to an all-clean sub-batch (mirroring dispatchCmds):
+// verdict is applied to an all-clean sub-batch:
 // the exec succeeds on the wire, the hook returns an error afterwards, and
 // every command must carry that error instead of reporting success
 // (suppressed Copilot finding on #3867: the verdict was dropped on the
@@ -4430,12 +4225,10 @@ func TestClusterPipelineNonPipelinableAllOrNothing(t *testing.T) {
 // explicit Unordered opt-in. Neither outcome affects neighboring batches.
 func TestAPClusterFanoutRespectsOrdering(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		fullDuplex bool
-		unordered  bool
+		name      string
+		unordered bool
 	}{
 		{name: "ordered"},
-		{name: "ordered-full-duplex", fullDuplex: true},
 		{name: "unordered", unordered: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4469,7 +4262,6 @@ func TestAPClusterFanoutRespectsOrdering(t *testing.T) {
 			ap, err := c.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
 				MaxBatchSize:  100,
 				MaxFlushDelay: 20 * time.Millisecond,
-				FullDuplex:    tc.fullDuplex,
 				Unordered:     tc.unordered,
 			})
 			if err != nil {
@@ -4518,7 +4310,7 @@ func TestAPClusterFanoutRespectsOrdering(t *testing.T) {
 // Regression: reading a Submit()-ed command's result accessors BEFORE calling
 // Wait() must be safe — Submit now marks the command ready like every other
 // async entry point, so Err()/Val() self-gate through await(). Previously
-// this was a silent data race with the dispatch goroutine (this test trips
+// this was a silent data race with the reader (this test trips
 // -race on the unfixed code).
 func TestAutoPipelineSubmitReadBeforeWait(t *testing.T) {
 	ctx := context.Background()
@@ -4586,90 +4378,6 @@ func (h batchSizeRecordingHook) ProcessPipelineHook(next redis.ProcessPipelineHo
 	}
 }
 
-// TestAutoPipelineMaxBatchBytes pins the byte-volume flush cap: with large
-// payloads and a small MaxBatchBytes, a window that would otherwise coalesce
-// into one huge burst is split into several bounded batches (300 x 64KiB in
-// one batch is ~19MB written down a single connection before any reply is
-// read — enough to stall a constrained link past its write deadline).
-func TestAutoPipelineMaxBatchBytes(t *testing.T) {
-	ctx := context.Background()
-	const payload = 64 * 1024
-	value := strings.Repeat("x", payload)
-
-	run := func(maxBytes int) []int {
-		client := redis.NewClient(apTestOptions())
-		defer client.Close()
-		if err := client.Ping(ctx).Err(); err != nil {
-			t.Skipf("no redis: %v", err)
-		}
-		var mu sync.Mutex
-		var sizes []int
-		client.AddHook(batchSizeRecordingHook{mu: &mu, sizes: &sizes})
-
-		ap, err := client.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-			MaxBatchSize:  100,
-			MaxFlushDelay: 30 * time.Millisecond, // would coalesce everything without the byte cap
-			MaxBatchBytes: maxBytes,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		cmds := make([]*redis.StatusCmd, 10)
-		for i := range cmds {
-			cmds[i] = ap.Set(ctx, fmt.Sprintf("mbb:%d", i), value, 0)
-		}
-		for i, cmd := range cmds {
-			if err := cmd.Err(); err != nil {
-				t.Fatalf("cmd %d: %v", i, err)
-			}
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		out := make([]int, len(sizes))
-		copy(out, sizes)
-		return out
-	}
-
-	runWithWatchdog(t, 60*time.Second, func() {
-		capped := run(150 * 1024) // ~2 x 64KiB per batch
-		total, maxBatch := 0, 0
-		for _, n := range capped {
-			total += n
-			if n > maxBatch {
-				maxBatch = n
-			}
-		}
-		if total != 10 {
-			t.Fatalf("capped run dispatched %d commands, want 10", total)
-		}
-		if len(capped) < 4 {
-			t.Fatalf("capped run used %d batches (%v), want the byte cap to split into >= 4", len(capped), capped)
-		}
-		if maxBatch > 3 {
-			t.Fatalf("capped run had a %d-command batch (%v) — cap not enforced", maxBatch, capped)
-		}
-
-		// 0 no longer means "uncapped" (it now gets the 128 KiB default
-		// guardrail — see MaxBatchBytes's GoDoc); opt out explicitly with a
-		// value comfortably above this run's total payload (10 x 64 KiB).
-		uncapped := run(10 * 1024 * 1024)
-		utotal := 0
-		for _, n := range uncapped {
-			utotal += n
-		}
-		if utotal != 10 {
-			t.Fatalf("uncapped run dispatched %d commands, want 10", utotal)
-		}
-		if len(uncapped) > 4 {
-			// A slow runner can split a solo straggler off the window; the
-			// signal is "far fewer dispatches than the capped run", not an
-			// exact count.
-			t.Fatalf("uncapped control fragmented into %d batches (%v) — coalescing regressed", len(uncapped), uncapped)
-		}
-	})
-}
-
 // panicPipelineHook panics inside the pipeline hook chain when armed — a
 // stand-in for a hook or command-encoder panic during dispatch.
 type panicPipelineHook struct{ armed *atomic.Bool }
@@ -4686,50 +4394,6 @@ func (h panicPipelineHook) ProcessPipelineHook(next redis.ProcessPipelineHook) r
 		}
 		return next(ctx, cmds)
 	}
-}
-
-// TestAutoPipelinePanicInDispatchWakesWaiters pins the engine's panic
-// containment: a panic inside the dispatch (hook chain / exec) must not kill
-// the process — on a plain client it unwinds into the caller, but the
-// engine's dispatch goroutines have no caller. Every waiter must wake with a
-// descriptive error, and the engine must stay usable afterwards.
-func TestAutoPipelinePanicInDispatchWakesWaiters(t *testing.T) {
-	ctx := context.Background()
-	client := redis.NewClient(apTestOptions())
-	defer client.Close()
-	if err := client.Ping(ctx).Err(); err != nil {
-		t.Skipf("no redis: %v", err)
-	}
-	var armed atomic.Bool
-	client.AddHook(panicPipelineHook{armed: &armed})
-
-	ap, err := client.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		MaxBatchSize:  100,
-		MaxFlushDelay: 20 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	runWithWatchdog(t, 30*time.Second, func() {
-		armed.Store(true)
-		cmds := make([]*redis.StatusCmd, 5)
-		for i := range cmds {
-			cmds[i] = ap.Set(ctx, fmt.Sprintf("pan:%d", i), i, 0)
-		}
-		for i, cmd := range cmds {
-			err := cmd.Err() // must wake, not hang, not crash
-			if err == nil || !strings.Contains(err.Error(), "panic during dispatch") {
-				t.Fatalf("cmd %d: err = %v, want the recovered-panic error", i, err)
-			}
-		}
-		armed.Store(false)
-
-		// Engine survived: the next round executes normally.
-		if err := ap.Set(ctx, "pan:after", "ok", 0).Err(); err != nil {
-			t.Fatalf("engine unusable after recovered panic: %v", err)
-		}
-	})
 }
 
 // TestAPBlockingContextCancelDoesNotCancelExecution is the blocking-face twin
@@ -4802,7 +4466,7 @@ func TestAsyncAutoPipelineBlockingCommandDoesNotStallSubmit(t *testing.T) {
 // TestWithTimeoutCloneCloseBlocksParentResurrection pins the shared-pool
 // closed flag: closing an ordinary WithTimeout clone closes the SHARED pools,
 // so the parent's AutoPipeline getters must return ErrClosed instead of
-// building fresh flushers against dead pools.
+// building a fresh engine against dead pools.
 func TestWithTimeoutCloneCloseBlocksParentResurrection(t *testing.T) {
 	ctx := context.Background()
 	parent := redis.NewClient(apTestOptions())
@@ -4995,14 +4659,11 @@ func TestFDShardsReplyCorrelation(t *testing.T) {
 
 	shards := 8
 	if v := os.Getenv("FD_SHARDS"); v != "" {
-		// Overridable so the same test can run at ONE engine, which is how the
-		// silent half-duplex fallback was first caught: 1 passed, 8 failed.
 		shards, _ = strconv.Atoi(v)
 	}
 	ap, err := cl.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		FullDuplex:           true,
-		NumShards:            shards,
-		MaxConcurrentBatches: 1,
+		FullDuplex: true,
+		NumShards:  shards,
 	})
 	if err != nil {
 		t.Fatalf("construct: %v", err)
@@ -5073,10 +4734,8 @@ func TestFDShardsReplyCorrelation(t *testing.T) {
 	t.Logf("ok: %d keys correlated, 500 same-key write-then-read ordered, %d engines", keys, shards)
 }
 
-// NumShards>1 under FullDuplex must actually ENGAGE full duplex, not fall
-// back to half-duplex shards. Config() reports the EFFECTIVE state, so a
-// fallback surfaces as FullDuplex:false.
-func TestFDShardsKeepsFullDuplexOn(t *testing.T) {
+// NumShards next to FullDuplex is the 9.23.0 spelling of FullDuplexPipes.
+func TestFDShardsSetsPipeCount(t *testing.T) {
 	ctx := context.Background()
 	cl := redis.NewClient(&redis.Options{Addr: apTestAddr()})
 	defer cl.Close()
@@ -5084,42 +4743,15 @@ func TestFDShardsKeepsFullDuplexOn(t *testing.T) {
 		t.Skipf("no local redis: %v", err)
 	}
 	ap, err := cl.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		FullDuplex:           true,
-		NumShards:            8,
-		MaxConcurrentBatches: 1,
+		FullDuplex: true,
+		NumShards:  8,
 	})
 	if err != nil {
 		t.Fatalf("construct: %v", err)
 	}
 	defer ap.Close()
-	if got := ap.Config(); !got.FullDuplex {
-		t.Fatal("FullDuplex reported false with NumShards=8: the engine fell back " +
-			"to half-duplex shards, which are unordered")
-	}
-}
-
-// Full duplex that cannot engage (no pipeline pool) falls back to round-robin
-// half-duplex shards, which do not keep submit order. The NumShards>1 ordering
-// check must then apply: the FullDuplex exemption follows the effective state,
-// not the requested one. Construction only, so no server is needed.
-func TestFDShardsFallbackStillNeedsUnordered(t *testing.T) {
-	cl := redis.NewClient(&redis.Options{
-		Addr:             apTestAddr(),
-		PipelinePoolSize: -1,
-	})
-	defer cl.Close()
-	ap, err := cl.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		FullDuplex:           true,
-		NumShards:            2,
-		MaxConcurrentBatches: 1,
-	})
-	if err == nil {
-		ap.Close()
-		t.Fatal("FullDuplex without a pipeline pool fell back to round-robin shards " +
-			"without the Unordered opt-in")
-	}
-	if !strings.Contains(err.Error(), "Unordered") {
-		t.Fatalf("error should name the Unordered opt-in, got: %v", err)
+	if got := ap.Config(); got.FullDuplexPipes != 8 {
+		t.Fatalf("NumShards=8 runs %d pipes, want 8", got.FullDuplexPipes)
 	}
 }
 
@@ -5136,9 +4768,8 @@ func TestFDShardsRejectsMoreEnginesThanPool(t *testing.T) {
 		t.Skipf("no local redis: %v", err)
 	}
 	_, err := cl.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		FullDuplex:           true,
-		NumShards:            8,
-		MaxConcurrentBatches: 1,
+		FullDuplex: true,
+		NumShards:  8,
 	})
 	if err == nil {
 		t.Fatal("expected NumShards=8 with PipelinePoolSize=4 to be rejected")
@@ -5181,7 +4812,7 @@ func TestTruthBlockingPerGoroutineOrder(t *testing.T) {
 	defer client.Close()
 	client.FlushDB(ctx)
 	ap, err := client.AutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		MaxBatchSize: 64, MaxConcurrentBatches: 8, Unordered: true, NumShards: 4,
+		MaxBatchSize: 64, Unordered: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -5279,7 +4910,7 @@ func TestTruthResponseDemux(t *testing.T) {
 	defer client.Close()
 	client.FlushDB(ctx)
 	ap, err := client.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		MaxBatchSize: 128, MaxConcurrentBatches: 32, Unordered: true, NumShards: 8,
+		MaxBatchSize: 128, Unordered: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -5384,8 +5015,8 @@ func TestTruthCountersExact(t *testing.T) {
 		opts *redis.AutoPipelineOptions
 	}{
 		{"ordered-default", nil},
-		{"unordered-parallel", &redis.AutoPipelineOptions{MaxBatchSize: 200, MaxConcurrentBatches: 40, Unordered: true, NumShards: 8}},
-		{"tiny-batches", &redis.AutoPipelineOptions{MaxBatchSize: 2, MaxConcurrentBatches: 4, Unordered: true}},
+		{"unordered-parallel", &redis.AutoPipelineOptions{MaxBatchSize: 200, Unordered: true}},
+		{"tiny-batches", &redis.AutoPipelineOptions{MaxBatchSize: 2, Unordered: true}},
 	} {
 		t.Run(cfg.name, func(t *testing.T) {
 			var ap *redis.AutoPipeliner
@@ -5448,7 +5079,7 @@ func TestTruthDifferentialVsPlainClient(t *testing.T) {
 	defer client.Close()
 	client.FlushDB(ctx)
 	ap, err := client.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		MaxBatchSize: 100, MaxConcurrentBatches: 16, Unordered: true, NumShards: 4,
+		MaxBatchSize: 100, Unordered: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -5553,7 +5184,7 @@ func TestTruthChunkedDispatchIntegrity(t *testing.T) {
 	defer client.Close()
 	client.FlushDB(ctx)
 	ap, err := client.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		MaxBatchSize: 500, MaxConcurrentBatches: 8, Unordered: true,
+		MaxBatchSize: 500, Unordered: true,
 		MaxBatchBytes: 64 * 1024, // ~4 x 16KiB values per chunk
 	})
 	if err != nil {
@@ -5648,7 +5279,7 @@ func TestTruthCloseDrains(t *testing.T) {
 	defer client.Close()
 	client.FlushDB(ctx)
 	ap, err := client.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		MaxBatchSize: 64, MaxConcurrentBatches: 8, Unordered: true,
+		MaxBatchSize: 64, Unordered: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -5772,7 +5403,7 @@ func TestTruthRESP2Demux(t *testing.T) {
 	}
 	client.FlushDB(ctx)
 	ap, err := client.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		MaxBatchSize: 100, MaxConcurrentBatches: 16, Unordered: true, NumShards: 4,
+		MaxBatchSize: 100, Unordered: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -5843,7 +5474,7 @@ func TestTruthPipelinePoolInterleaving(t *testing.T) {
 	}
 	client.FlushDB(ctx)
 	ap, err := client.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		MaxBatchSize: 128, MaxConcurrentBatches: 16, Unordered: true,
+		MaxBatchSize: 128, Unordered: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -5923,7 +5554,7 @@ func TestTruthRetriesDoNotDuplicate(t *testing.T) {
 	}
 	client.FlushDB(ctx)
 	ap, err := client.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-		MaxBatchSize: 64, MaxConcurrentBatches: 16, Unordered: true, NumShards: 4,
+		MaxBatchSize: 64, Unordered: true,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -359,7 +359,8 @@ Explicit `Pipeline` and `TxPipeline` calls keep each command local to its select
 node; automatic metadata fan-out is suppressed inside these batches. A transaction
 still requires all keys to share a slot. Ordered `AsyncAutoPipeline` rejects
 metadata fan-out before dispatch; same-slot metadata commands remain batchable.
-Use the blocking face or unordered half-duplex mode for automatic fan-out.
+Use the blocking face, or the async face with `Unordered: true`, for automatic
+fan-out.
 Existing direct helpers and special routing retain their separate execution
 path: await prior async results before a dependent direct call.
 `SCAN`, `INFO`, and known diagnostic commands remain node-local; use
@@ -485,8 +486,8 @@ back successful siblings. MOVED permits a fresh tracked destination fetch;
 ASK executes without cache lookup or publication.
 
 Marked `AutoPipeline` calls pass through normal routing admission. Ordered async
-mode rejects cross-slot fan-out before dispatch; blocking and unordered
-half-duplex modes support it. Custom node factories must preserve the supplied
+mode rejects cross-slot fan-out before dispatch; the blocking face and
+`Unordered: true` support it. Custom node factories must preserve the supplied
 Options, including cache policy and command metadata configuration.
 
 For a Cluster client, use the same configuration on `ClusterOptions`:
@@ -505,14 +506,14 @@ Limits apply **per node**: discovering more nodes can increase total memory.
 Cluster cache hits still perform slot routing, but do not acquire a connection.
 Primary and replica reads use their selected node's cache. Replica routing and
 its replication-lag trade-off are unchanged.
-Ordinary pipelines, transactions and full-duplex batches remain uncached;
-AutoPipeline's existing ordered solo path can use CSC. With CSC enabled, native
-full-duplex sessions use pipeline-pool connections with tracking disabled and send no
-`CLIENT CACHING` commands. If that pool is full, acquisition waits up to
+Ordinary pipelines and transactions remain uncached. Autopipelined commands on a
+Cluster client do not read or fill the cache either: to use it, mark the read
+with `WithCache` on the blocking face (or on the async face with
+`Unordered: true`), which runs it on a normal connection. On a standalone client
+autopipelined reads do use the cache. The held autopipeline connections come from
+the pipeline pool. If that pool is full, acquisition waits up to
 `DefaultPipelinePoolTimeout` (or a smaller positive `PoolTimeout`) before applying
-the existing retry policy; these sessions do not spill to the main pool. Ordinary
-pipeline fallback execution and commands diverted to `Process` retain their
-normal behavior.
+the existing retry policy; they do not spill to the main pool.
 Direct node handles (`MasterForKey`, `SlaveForKey`, `ForEachShard`) and their clones
 behave as standalone clients, including caching when enabled. `ClusterClient.CSCStats()` and
 `CSCRefreshStats()` aggregate currently registered node statistics; counters of
@@ -683,14 +684,13 @@ comes in two faces:
 - **`AutoPipeline()` — blocking, drop-in.** Each command call blocks until it
   executes and returns its own value/error, exactly like a normal client, so
   existing code keeps working unchanged. Under concurrency the engine coalesces
-  commands from all goroutines into deep, back-to-back pipelines (a single
-  ordered batch stream by default), reaching several times a plain client's
-  executed commands per second in the same environment — roughly an order of
-  magnitude with a parallel-batch config (`MaxConcurrentBatches` > 1 with
-  `Unordered`). Per-goroutine ordering is preserved.
+  commands from all goroutines and streams them over one held connection
+  without waiting for earlier replies (full duplex), reaching several times a
+  plain client's executed commands per second in the same environment.
+  Per-goroutine ordering is preserved.
 - **`AsyncAutoPipeline()` — deferred, highest throughput.** Command calls return
   immediately; you submit a window of commands and read their results afterward,
-  which keeps each pipeline deep — tens of times a plain client's throughput.
+  which keeps the connection full — tens of times a plain client's throughput.
   Ordered by default. Absolute numbers depend heavily on the machine, network
   path and server; see `autopipeline_bench_README.md` for the benchmark
   methodology and multipliers.
@@ -746,20 +746,21 @@ Each face has a no-argument form that uses `Options.AutoPipelineOptions` (or the
 built-in default) and a `WithOptions` form that takes an explicit
 `*AutoPipelineOptions`; both return `(*AutoPipeliner, error)` — the error is
 non-nil for an invalid config or a closed client (e.g.
-`ap, err := rdb.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{MaxConcurrentBatches: 8, Unordered: true})`);
-a handful of parallel batches saturates the link — more permits only add
-overlapping batches without deepening them.
-They work on `ClusterClient` too: commands are routed to the correct shard per
-key, so a single batch may span many slots; ordering across nodes is per key
-(same-key commands stay in order, different nodes' sub-pipelines run
-concurrently). Ordered `AsyncAutoPipeline` rejects metadata fan-out and custom
-multi-shard policies that would bypass its batch stream. Same-slot commands
+`ap, err := rdb.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{FullDuplexPipes: 4})`).
+`FullDuplexPipes` is the number of held connections on a standalone client. Raise
+it only when one connection is saturated; order then holds per key. Autopipelining
+needs the pipeline pool, so the getters return an error when `PipelinePoolSize` is
+negative.
+They work on `ClusterClient` too: each node has its own held connection and
+commands are routed to it per key, so ordering across nodes is per key (same-key
+commands stay in order, different nodes run concurrently). Ordered `AsyncAutoPipeline` rejects metadata fan-out and custom
+multi-shard policies that would bypass its ordered stream. Same-slot commands
 with metadata policies remain batchable. Use the blocking face, or
-`Unordered: true` in half-duplex mode, for automatic fan-out. Alternatively,
+`Unordered: true` on the async face, for automatic fan-out. Alternatively,
 await pending results and execute the dependent command through `ClusterClient`.
 Existing direct helpers (`DBSize`, script-management methods, and `Do`) and
 special routing still bypass the batch stream; await dependent results when
-mixing these with async batches. Because batches share
+mixing these with async batches. Because commands share
 a few pipeline connections, autopipelining
 also needs far fewer connections than a plain client at the same concurrency
 (see `PipelinePoolSize`). Autopipelining is only a win under concurrency (or
@@ -767,22 +768,22 @@ windowed submission) — a single goroutine issuing one blocking command at a
 time sees little benefit, and a hand-written `Pipeline()` is still fastest when
 you can batch by hand.
 
-Caveats: a command's context is not honored once it is queued (batches execute
+Caveats: a command's context is not honored once it is queued (it runs
 on the autopipeliner's own context) — use a plain client for per-command
 deadlines. Blocking commands (`BLPOP`, `WAIT`, ...) are never batched and run
 directly on your context — as are `SHUTDOWN` and `MONITOR`, which would
 poison a shared pipeline connection — and `Do` also bypasses batching with plain
 `Client.Do` semantics — prefer the typed methods (`ap.Set`, `ap.Get`, ...). On
-a dropped connection a batch is retried whole (up to `MaxRetries`), so
-non-idempotent commands may execute twice. Both faces return a cached,
-client-shared instance: the first call's config wins and `Close` stops it for
-all callers. Hooks may read command results (the engine hands a hook running
-on the dispatch goroutine the same view a plain pipeline hook gets), but a
-hook must never issue a command on the same autopipeliner and wait for it —
-the nested command needs the very dispatch slot the hook is holding, and the
-engine only recovers by failing that flush after its 30s permit backstops.
-`Options.Limiter` is consulted once per batch dispatch (as with a manual
-pipeline), not once per command, plus once for the handshake of a fresh
+a dropped connection the commands without a reply are sent again (up to
+`MaxRetries`), so non-idempotent commands may execute twice. Both faces return a
+cached, client-shared instance: the first call's config wins and `Close` stops
+it for all callers. `ProcessHook` runs once per command and
+`ProcessPipelineHook` does not run. The command is already queued when its hooks
+start, so a hook cannot stop it, and must not read or set its result before
+`next` returns. A hook must also not issue a command on the same autopipeliner
+and wait for it.
+`Options.Limiter` is consulted once per write, not once per command, plus once
+for the handshake of a fresh
 connection, as with a pooled command that dials. An autopipeliner created on a
 `WithTimeout`/`WithReadTimeout` clone is not stopped by the parent's `Close` —
 close it explicitly.

@@ -1,17 +1,15 @@
 # Client-side caching on the full-duplex autopipeline
 
-Design notes for client-side caching (CSC) on the ordered full-duplex (FD)
+Design notes for client-side caching (CSC) on the full-duplex (FD)
 autopipeliner (`autopipeline_csc.go`, `csc_write_barrier.go`, `local_cache.go`,
 the CSC parts of `autopipeline.go` and `autopipeline_fullduplex.go`). Read this
 before changing that code; see also `full-duplex.md` and `push.md`.
 
 ## Scope
 
-CSC serves reads on the FD autopipeliner only for a standalone `*Client` with
-the built-in `LocalCache`, `FullDuplex: true`, ordered (blocking or async face).
-Half-duplex autopipelining, `Unordered`, cluster, ring, MultiDB and custom
-`Cache` implementations keep their old behavior. The write barrier (below)
-also covers half-duplex autopipelined writes.
+CSC serves autopipelined reads only for a standalone `*Client` with the built-in
+`LocalCache` (blocking or async face, `Unordered` or not). Cluster, ring, MultiDB
+and custom `Cache` implementations do not read the cache on the pipe.
 
 ## Design
 
@@ -109,7 +107,7 @@ the cache is stale only until the push is read:
 
 ## Rejected designs
 
-- Half-duplex CSC reads (divert on miss): far slower than plain AP at low hit
+- Reads diverted to a normal connection on a miss: far slower than plain AP at low hit
   rates.
 - Storing only some misses at low hit rates: every miss must be stored.
 - OPT-OUT tracking on the pipe: small gain, needs a per-conn mode switch that

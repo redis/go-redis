@@ -499,7 +499,7 @@ func TestFDPipelineMultiEngineStaysOnItsKeysEngine(t *testing.T) {
 	srv := newFDStateServer(t)
 	c := NewClient(&Options{Addr: srv.addr(), Protocol: 2, DisableIdentity: true, PipelinePoolSize: 4})
 	t.Cleanup(func() { _ = c.Close() })
-	ap, err := c.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{FullDuplex: true, NumShards: 4, MaxConcurrentBatches: 1})
+	ap, err := c.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{FullDuplex: true, NumShards: 4})
 	if err != nil {
 		t.Fatalf("AsyncAutoPipeline: %v", err)
 	}

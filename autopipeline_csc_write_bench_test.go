@@ -20,60 +20,53 @@ import (
 func BenchmarkAPCSCWriteCost(b *testing.B) {
 	addr := benchRedisServer(b)
 	for _, csc := range []bool{false, true} {
-		for _, fd := range []bool{false, true} {
-			name := "csc=off"
+		name := "csc=off"
+		if csc {
+			name = "csc=on"
+		}
+		b.Run(name, func(b *testing.B) {
+			opt := &Options{
+				Addr: addr, Protocol: 3, DisableIdentity: true, PoolSize: 16,
+				MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
+			}
 			if csc {
-				name = "csc=on"
+				opt.ClientSideCacheConfig = &ClientSideCacheConfig{MaxEntries: 1 << 16}
 			}
-			if fd {
-				name += "/FD"
-			} else {
-				name += "/HD"
+			c := NewClient(opt)
+			defer c.Close()
+			ap, err := c.AutoPipeline()
+			if err != nil {
+				b.Fatal(err)
 			}
-			b.Run(name, func(b *testing.B) {
-				opt := &Options{
-					Addr: addr, Protocol: 3, DisableIdentity: true, PoolSize: 16,
-					MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
-				}
-				if csc {
-					opt.ClientSideCacheConfig = &ClientSideCacheConfig{MaxEntries: 1 << 16}
-				}
-				c := NewClient(opt)
-				defer c.Close()
-				ap, err := c.AutoPipelineWithOptions(&AutoPipelineOptions{FullDuplex: fd})
-				if err != nil {
-					b.Fatal(err)
-				}
-				defer ap.Close()
-				ctx := context.Background()
-				keys := make([]string, 4096)
-				for i := range keys {
-					keys[i] = "wc:" + strconv.Itoa(i)
-				}
-				var next atomic.Uint64
-				before := benchBarrierRegistrations(c)
-				b.ReportAllocs()
-				b.ResetTimer()
-				b.RunParallel(func(pb *testing.PB) {
-					for pb.Next() {
-						k := keys[next.Add(1)%uint64(len(keys))]
-						if err := ap.Set(ctx, k, "v", 0).Err(); err != nil {
-							b.Error(err)
-							return
-						}
-					}
-				})
-				b.StopTimer()
-				// before < 0: the baseline tree has no barrier to count.
-				if csc && before >= 0 {
-					if got := benchBarrierRegistrations(c) - before; got == 0 {
-						b.Fatal("CSC on: no write registered")
-					} else if got > 0 {
-						b.ReportMetric(float64(got)/float64(b.N), "reg/op")
+			defer ap.Close()
+			ctx := context.Background()
+			keys := make([]string, 4096)
+			for i := range keys {
+				keys[i] = "wc:" + strconv.Itoa(i)
+			}
+			var next atomic.Uint64
+			before := benchBarrierRegistrations(c)
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					k := keys[next.Add(1)%uint64(len(keys))]
+					if err := ap.Set(ctx, k, "v", 0).Err(); err != nil {
+						b.Error(err)
+						return
 					}
 				}
 			})
-		}
+			b.StopTimer()
+			// before < 0: the baseline tree has no barrier to count.
+			if csc && before >= 0 {
+				if got := benchBarrierRegistrations(c) - before; got == 0 {
+					b.Fatal("CSC on: no write registered")
+				} else if got > 0 {
+					b.ReportMetric(float64(got)/float64(b.N), "reg/op")
+				}
+			}
+		})
 	}
 }
 

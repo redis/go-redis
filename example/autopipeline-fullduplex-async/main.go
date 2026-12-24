@@ -85,12 +85,12 @@ func oneEngine(ctx context.Context) {
 	// FullDuplexWindow bounds the commands in flight on the connection
 	// (written, reply not yet read). The default, 65536, covers ~50 ms links
 	// at ~1.3M ops/s; it costs memory only while commands are in flight.
-	ap, err := rdb.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{FullDuplex: true})
+	ap, err := rdb.AsyncAutoPipeline()
 	if err != nil {
 		fatalf("AsyncAutoPipelineWithOptions: %v", err)
 	}
 	defer ap.Close()
-	fmt.Printf("   full duplex engaged: %v, window %d\n", ap.Config().FullDuplex, ap.Config().FullDuplexWindow)
+	fmt.Printf("   window %d\n", ap.Config().FullDuplexWindow)
 
 	// 1. A window: every Set returns at once, so all 1000 are on the wire
 	// before the first result is read. Reading a result blocks only until
@@ -155,7 +155,7 @@ func severalEngines(ctx context.Context, admin *redis.Client) {
 	// covers one autopipeliner: the blocking and async faces share the pool,
 	// so size it for every full-duplex autopipeliner the client runs.
 	small := redis.NewClient(&redis.Options{Addr: addr(), PipelinePoolSize: 2})
-	_, err := small.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{FullDuplex: true, FullDuplexPipes: engines})
+	_, err := small.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{FullDuplexPipes: engines})
 	small.Close()
 	if err == nil {
 		fatalf("FullDuplexPipes %d on a pipeline pool of 2 was accepted", engines)
@@ -165,13 +165,13 @@ func severalEngines(ctx context.Context, admin *redis.Client) {
 	const name = "fd-engines-example"
 	rdb := redis.NewClient(&redis.Options{Addr: addr(), ClientName: name, PipelinePoolSize: engines})
 	defer rdb.Close()
-	ap, err := rdb.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{FullDuplex: true, FullDuplexPipes: engines})
+	ap, err := rdb.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{FullDuplexPipes: engines})
 	if err != nil {
 		fatalf("AsyncAutoPipelineWithOptions: %v", err)
 	}
 	defer ap.Close()
-	fmt.Printf("   FullDuplexPipes=%d, PipelinePoolSize=%d -> %d engines, full duplex %v\n",
-		engines, engines, ap.Config().FullDuplexPipes, ap.Config().FullDuplex)
+	fmt.Printf("   FullDuplexPipes=%d, PipelinePoolSize=%d -> %d engines\n",
+		engines, engines, ap.Config().FullDuplexPipes)
 
 	// 5. Routing by first key. These SET/GET pairs are submitted without
 	// waiting in between; each pair shares a key, so both commands take the
@@ -270,7 +270,7 @@ func bench(ctx context.Context, admin *redis.Client, n, goroutines, window int) 
 	name := fmt.Sprintf("fd-bench-%d-%d", n, goroutines)
 	rdb := redis.NewClient(&redis.Options{Addr: addr(), ClientName: name, PipelinePoolSize: engines})
 	defer rdb.Close()
-	ap, err := rdb.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{FullDuplex: true, FullDuplexPipes: n})
+	ap, err := rdb.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{FullDuplexPipes: n})
 	if err != nil {
 		fatalf("bench: %v", err)
 	}

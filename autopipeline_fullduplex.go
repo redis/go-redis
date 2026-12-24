@@ -17,9 +17,9 @@ import (
 
 // Ordered full-duplex dispatch for the async and blocking AutoPipeline faces.
 //
-// Half-duplex sends one batch per round trip. A slow link caps throughput at
-// batch/RTT, and a late command waits one RTT behind the in-flight batch.
-// Full-duplex holds one pipeline-pool connection with a writer goroutine and a
+// Sending one batch per round trip caps throughput at batch/RTT on a slow link,
+// and a late command waits one RTT behind the in-flight batch. The full-duplex
+// engine holds one pipeline-pool connection with a writer goroutine and a
 // reader goroutine. The writer streams command groups without waiting for
 // replies. The reader drains replies in FIFO order and completes each command
 // when its reply lands. Latency is about 1 RTT; throughput saturates the pipe.
@@ -32,13 +32,12 @@ import (
 // Retries: on a connection failure the engine re-issues the unacked tail, in
 // order, on a fresh connection ahead of new work. It honors shouldRetry,
 // MaxRetries, backoff, and the per-command NoRetry flag. A NoRetry command in the
-// tail fails the tail instead of replaying it (half-duplex uses cmdsContainNoRetry
-// for the same result). After the budget is spent it fails those commands and
+// tail fails the tail instead of replaying it. After the budget is spent it fails those commands and
 // keeps serving on a fresh connection. The at-least-once contract matches a normal
 // Pipeline: a command whose write landed but whose reply was lost can re-execute.
 // Only the unacked tail is ambiguous.
 //
-// Enable it with AutoPipelineOptions.FullDuplex. It runs on the ordered faces
+// It runs on both faces
 // of a standalone *Client with a pipeline pool (see FullDuplexPipes for several
 // held connections) and, on a ClusterClient, natively per node (see
 // autopipeline_cluster_fd.go). Tune it with the FullDuplex* options (see their
@@ -574,15 +573,13 @@ func (f *fdInflight) takeRemaining() []fdReq {
 // low concurrency that is exactly right — a lone caller pays one round trip and
 // nothing waits on its behalf. Under load it is pathological: measured on a
 // 2-vCPU client at 1024 concurrent callers, the writer flushed ~4.6 commands per
-// batch and issued ~75k write syscalls/sec, saturating the CPU, while the
-// half-duplex path on the same connection batched ~460 commands per flush at
-// 130% CPU.
+// batch and issued ~75k write syscalls/sec, saturating the CPU, while one batch
+// per round trip on the same connection averaged ~460 commands per flush at 130%
+// CPU.
 //
 // Waiting unconditionally is not the answer either: a fixed delay armed on every
 // flush costs every low-concurrency command roughly a round trip (measured: 64
-// callers went from 130k ops/sec at p50 0.48ms to 41k at p50 1.59ms). That is the
-// same failure mode documented for the half-duplex path's old debounce timer,
-// which is why that path coalesces on expected-arrival count instead.
+// callers went from 130k ops/sec at p50 0.48ms to 41k at p50 1.59ms).
 //
 // So the wait is gated on in-flight depth: below accumMin the writer never waits
 // (low concurrency keeps its 1xRTT behaviour), above it the writer is
@@ -881,6 +878,48 @@ func newFDEngine(ap *AutoPipeliner, client *Client) *fdEngine {
 	return fd
 }
 
+// newFDOwnerLane builds an engine that leases no connection: it runs its queue,
+// in submit order and in batches, through the owner's path (reroute). MultiDB
+// uses one for the commands no member engine can take (see
+// multidbFDRouter.submitOrdered).
+func newFDOwnerLane(ap *AutoPipeliner) *fdEngine {
+	return &fdEngine{
+		ap:               ap,
+		epoch:            time.Now(),
+		q:                newFDQueue(ap.config.FullDuplexWindow),
+		maxBatch:         ap.config.MaxBatchSize,
+		window:           ap.config.FullDuplexWindow,
+		reroute:          ap.config.fdReroute,
+		ownerRetries:     true,
+		ownerRetryBudget: ap.config.fdRetryBudget,
+	}
+}
+
+// serveOwnerLane is run's loop for an owner lane. While one batch executes,
+// later commands collect in the queue and form the next one. A batch that fails
+// in transport fails alone: the next one gets its own attempt, as the owner may
+// have selected another member by then.
+func (fd *fdEngine) serveOwnerLane(bg context.Context) {
+	for {
+		if fd.ap.ctx.Err() != nil {
+			fd.shutdownFlush(bg, nil)
+			return
+		}
+		if reqs := fd.q.takeInto(nil, fd.maxBatch); len(reqs) > 0 {
+			_ = fd.flushReqs(bg, reqs, fd.retryBudget())
+			continue
+		}
+		if !fd.q.park(1) {
+			continue // work landed between the take and the park
+		}
+		select {
+		case <-fd.q.wakeCh():
+		case <-fd.ap.ctx.Done():
+		}
+		fd.q.unpark()
+	}
+}
+
 // fdSpareFits reports whether a pipeline pool has room for a warm spare next to
 // the engines' held connections. The spare must not take a slot an engine needs
 // (the session would spill to the main pool), and the idle limit must hold the
@@ -1128,7 +1167,7 @@ func (fd *fdEngine) hostHook(ctx context.Context, cmd Cmder, b *apBatch, hookDon
 	// A user ProcessHook runs on this goroutine; an unrecovered panic here would
 	// crash the process (and leave the caller blocked on b). Recover, fail the
 	// command, and close the batch so the waiter always wakes — mirroring the
-	// dispatch path's recoverDispatchPanic.
+	// diverted path's recoverDispatchPanic.
 	// awaited tracks whether hookDone has already been received, so no path awaits
 	// it twice. hookDone is closed (not sent) by complete(), so a second receive is
 	// harmless in practice, but tracking it keeps the recover path unambiguously
@@ -1533,6 +1572,10 @@ func (fd *fdEngine) run() {
 	// this defer only fires once run() has returned, after that read is done.
 	defer fd.curInflight.Store(nil)
 	bg := context.Background()
+	if fd.ap.config.fdOwnerLane {
+		fd.serveOwnerLane(bg)
+		return
+	}
 	var carry []fdReq // unacked tail to re-issue at the start of the next attempt
 	// Two SEPARATE budgets, each counting only CONSECUTIVE failures of its own
 	// kind: a shared counter would let transient lease failures eat the reconnect
@@ -2117,7 +2160,7 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 							// below — does NOT gate on the node client's MaxRetries: cluster node
 							// clients default MaxRetries to -1 (osscluster.go), which is <= 0, so a
 							// MaxRetries>0 gate would wrongly settle the reply inline and fail the
-							// caller instead of recovering it the way half-duplex does. cc.process
+							// caller instead of recovering it. cc.process
 							// owns the whole cluster retry budget; startAttempt is unused by the
 							// cluster reprocess. shouldRetry(e) here matches only reply-level Redis
 							// errors (see the fdReplyIsFatal note above).
@@ -2225,7 +2268,7 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 	// return fdConnErr NORMALLY, so attempt()'s release defer Removes the desynced conn
 	// and run() replays the eligible tail (errFDPanicRecovered is replayable, bounded by
 	// each command's own attempt budget). The known sizing/limiter/metrics panics are
-	// already contained at their sites (cmdApproxBytesSafe, fdBatchEndSafe, fdAllow,
+	// already contained at their sites (fdBatchEndSafe, fdAllow,
 	// reportReplyMetrics); this backstop guarantees the goroutine survives any other.
 	defer func() {
 		if r := recover(); r != nil {
@@ -2714,8 +2757,7 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 // fdAllow calls the user Limiter's Allow under a recovery boundary. Allow is user
 // code that runs on the engine's background writer goroutine, BEFORE writeBatch
 // arms its serialize-panic defer, so a panicking Allow would otherwise escape
-// fd.run and crash the process with the whole accepted chunk unsettled (half-duplex
-// wraps user code via recoverDispatchPanic). A recovered panic is converted to a
+// fd.run and crash the process with the whole accepted chunk unsettled. A recovered panic is converted to a
 // wrapped error and handled EXACTLY like a deny: no permit was granted, so the
 // caller reports nothing (strict Allow/ReportResult pairing) and fails only this
 // chunk, leaving the connection healthy and untouched.
@@ -2738,7 +2780,7 @@ func (fd *fdEngine) writeBatch(bg context.Context, cn *pool.Conn, inflight *fdIn
 	}
 	// Per-chunk Limiter admission. The Limiter's unit everywhere else in the
 	// client is one connection-acquiring wire operation — a single-command
-	// attempt, a pipeline exec, a half-duplex autopipeline flush — and the FD
+	// attempt, a pipeline exec — and the FD
 	// equivalent of that unit is one written chunk, so Allow/ReportResult pair
 	// here, per chunk. The session LEASE deliberately does not pay: a lease-long
 	// permit pinned a breaker's half-open probe budget for the whole session
@@ -2899,7 +2941,7 @@ func fdBatchEnd(reqs []fdReq, start, maxBatch int, byteLimit int64) int {
 
 // fdBatchEndSafe is fdBatchEnd with a per-command recover. cmd.Args() (used by
 // cmdApproxBytes) is user code and may panic. A carried chunk can include commands
-// that never passed the serve loop's cmdApproxBytesSafe admission — the session-start
+// that never passed the serve loop's sizing — the session-start
 // command handed straight from fd.q (run() blocks on the first command and re-issues
 // it as carry) and an unacked tail carried between sessions — so a deterministic
 // panicking Args() can reach here; it must be contained WITHOUT tearing down a healthy
@@ -3075,7 +3117,7 @@ func (fd *fdEngine) writeCarryChunked(bg context.Context, cn *pool.Conn, infligh
 		}
 		// Carry re-sizing uses cmd.Args() (user code), guarded by fdBatchEndSafe. A
 		// carried chunk CAN include commands that never passed the serve loop's
-		// cmdApproxBytesSafe admission — the session-start command taken straight from
+		// sizing — the session-start command taken straight from
 		// fd.q (run() blocks on the first command and hands it in as carry) and an
 		// unacked tail carried between sessions — so a deterministic panicking Args()
 		// can reach here. (The terminal Close backlog drained by takeQueue does NOT reach
@@ -3655,8 +3697,7 @@ func (fd *fdEngine) flushReqsVia(bg context.Context, reqs []fdReq, maxRetries in
 			// (cmdsContainNoRetry). That would strip retryable commands in the same
 			// accepted backlog of their budget. Break the chunk at the first
 			// NoRetry-policy change so a NoRetry command (e.g. RawWriteToCmd) is
-			// isolated from its retryable neighbors, like the half-duplex
-			// dispatcher's contiguous retry-policy runs. The clamp starts at i+1,
+			// isolated from its retryable neighbors. The clamp starts at i+1,
 			// so end stays > i and the chunk is never empty (no infinite loop).
 			policy := reqs[i].cmd.NoRetry()
 			for k := i + 1; k < end; k++ {

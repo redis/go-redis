@@ -49,8 +49,8 @@ type multidbFDRouter struct {
 	mu       sync.RWMutex
 	closed   bool
 	children map[*multidbDatabase]*AutoPipeliner
-	// noFD holds members where full duplex does not engage (no pipeline pool,
-	// replica routing on a cluster member, or a build error): their commands
+	// noFD holds members where full duplex does not engage (no pipeline pool
+	// or a build error): their commands
 	// divert without rebuilding a child each time.
 	noFD map[*multidbDatabase]struct{}
 	// retired holds closed children taken out of children before their drain
@@ -59,16 +59,17 @@ type multidbFDRouter struct {
 	retired map[*multidbDatabase][]*AutoPipeliner
 
 	// Async face only: one ordered lane at a time (see submitOrdered). lane is
-	// the autopipeliner commands go to now: the active member's FD child, or hd,
-	// an ordered half-duplex MultiDB autopipeliner for commands that cannot
-	// take the fast path. laneSem (a 1-slot semaphore, so a submit can give up
-	// on its context while a drain holds it) serializes lane switches and hd
-	// writes; hd is atomic so len can read it without waiting out a lane
-	// switch's drain.
-	lane    atomic.Pointer[AutoPipeliner]
-	laneSem chan struct{}
-	hd      atomic.Pointer[AutoPipeliner]
-	hdCfg   AutoPipelineOptions
+	// the autopipeliner commands go to now: the active member's FD child, or
+	// fallback, which runs its queue in ordered batches through MultiDB's
+	// pipeline path (see newFDOwnerLane) for commands that cannot take the fast
+	// path. laneSem (a 1-slot semaphore, so a submit can give up on its context
+	// while a drain holds it) serializes lane switches and fallback writes;
+	// fallback is atomic so len can read it without waiting out a lane switch's
+	// drain.
+	lane        atomic.Pointer[AutoPipeliner]
+	laneSem     chan struct{}
+	fallback    atomic.Pointer[AutoPipeliner]
+	fallbackCfg AutoPipelineOptions
 
 	// removeHooks holds the members this router registered an onRemove hook
 	// on (see childFor), so close can unregister them. Guarded by mu.
@@ -78,29 +79,24 @@ type multidbFDRouter struct {
 func newMultiDBFDRouter(parent *AutoPipeliner, c *MultiDBClient, cfg *AutoPipelineOptions, blocking bool) *multidbFDRouter {
 	child := *cfg
 	child.FullDuplex = true
-	child.Unordered = false
-	child.MaxConcurrentBatches = 1
-	child.NumShards = 1
 	child.FullDuplexPipes = 1 // ordered single engine per member
 	child.noCSCWrites = true  // keep MultiDB's cache behavior on the members
-	child.contentSharded = false
 	child.clusterReprocess = nil
 	child.clusterRetryBudget = 0
-	hd := *cfg
-	hd.FullDuplex = false
-	hd.contentSharded = false
-	hd.clusterReprocess = nil
-	hd.clusterRetryBudget = 0
+	fallback := *cfg
+	fallback.fdOwnerLane = true
+	fallback.fdReroute = c.core.processPipelineRetries
+	fallback.fdRetryBudget = c.core.opts.CommandRetries
 	return &multidbFDRouter{
-		parent:   parent,
-		c:        c,
-		blocking: blocking,
-		childCfg: child,
-		children: make(map[*multidbDatabase]*AutoPipeliner),
-		noFD:     make(map[*multidbDatabase]struct{}),
-		retired:  make(map[*multidbDatabase][]*AutoPipeliner),
-		laneSem:  make(chan struct{}, 1),
-		hdCfg:    hd,
+		parent:      parent,
+		c:           c,
+		blocking:    blocking,
+		childCfg:    child,
+		children:    make(map[*multidbDatabase]*AutoPipeliner),
+		noFD:        make(map[*multidbDatabase]struct{}),
+		retired:     make(map[*multidbDatabase][]*AutoPipeliner),
+		laneSem:     make(chan struct{}, 1),
+		fallbackCfg: fallback,
 	}
 }
 
@@ -174,9 +170,8 @@ func (r *multidbFDRouter) target() (child *AutoPipeliner, token fdOutcomeToken, 
 
 // submitOrdered is the async face's submit. The ordered async face promises
 // submit order, so commands go to ONE lane at a time — the active member's FD
-// child, or the ordered half-duplex MultiDB autopipeliner (hd) when the fast
-// path is not available — and switching lanes first drains the old one: its
-// Close completes every accepted command, in order (a dead member's backlog
+// child, or the fallback lane when the fast path is not available — and
+// switching lanes first drains the old one: its Close completes every accepted command, in order (a dead member's backlog
 // reroutes through MultiDB), before any command reaches the new lane. Lane
 // switches happen on failover, fallback and breaker transitions; the switch
 // stalls submitters for the drain.
@@ -198,7 +193,7 @@ func (r *multidbFDRouter) submitOrdered(ctx context.Context, cmd Cmder) AutoFutu
 		return r.rejectClosed(cmd)
 	}
 	if want == nil {
-		want = r.hd.Load()
+		want = r.fallback.Load()
 	}
 	if want != nil && r.lane.Load() == want {
 		fut := want.submitToken(ctx, cmd, token)
@@ -217,8 +212,8 @@ func (r *multidbFDRouter) submitOrdered(ctx context.Context, cmd Cmder) AutoFutu
 const fdLaneAttempts = 4
 
 // submitLocked picks the lane, switches to it and submits cmd, all under
-// laneSem. If no lane can take the command (no hd lane could be built, or the
-// picked lane kept closing), it drains the current lane, runs cmd on
+// laneSem. If no lane can take the command (no fallback lane could be built,
+// or the picked lane kept closing), it drains the current lane, runs cmd on
 // MultiDB's normal path and waits for it, still under laneSem: every command
 // accepted before it has completed by then, and none after it can start
 // first, so the fallback keeps submit order.
@@ -242,7 +237,7 @@ func (r *multidbFDRouter) submitLocked(ctx context.Context, cmd Cmder) AutoFutur
 	for attempt := 0; ; attempt++ {
 		want, token, reject := r.target()
 		if !reject && want == nil {
-			want, reject = r.hdLaneLocked()
+			want, reject = r.fallbackLaneLocked()
 			token = fdOutcomeToken{}
 		}
 		if reject {
@@ -269,28 +264,28 @@ func (r *multidbFDRouter) submitLocked(ctx context.Context, cmd Cmder) AutoFutur
 	}
 }
 
-// hdLaneLocked returns the ordered half-duplex lane, building it on first
-// use. reject is true when the router is closed. laneSem MUST be held.
-func (r *multidbFDRouter) hdLaneLocked() (ap *AutoPipeliner, reject bool) {
+// fallbackLaneLocked returns the fallback lane, building it on first use.
+// reject is true when the router is closed. laneSem MUST be held.
+func (r *multidbFDRouter) fallbackLaneLocked() (ap *AutoPipeliner, reject bool) {
 	if r.isClosed() {
 		return nil, true
 	}
-	if hd := r.hd.Load(); hd != nil && !hd.IsClosed() {
-		return hd, false
+	if fb := r.fallback.Load(); fb != nil && !fb.IsClosed() {
+		return fb, false
 	}
-	cfg := r.hdCfg
-	hd, err := r.c.newMultiDBAutoPipeliner(&cfg, false)
+	cfg := r.fallbackCfg
+	fb, err := r.c.newMultiDBAutoPipeliner(&cfg, false)
 	if err != nil {
 		return nil, false
 	}
-	r.hd.Store(hd)
-	return hd, false
+	r.fallback.Store(fb)
+	return fb, false
 }
 
 // drainLaneLocked closes the current lane and waits for its drain: every
 // command it accepted completes (or is rerouted through MultiDB) before this
 // returns. A closed member child is rebuilt by childFor on its next use; a
-// closed hd by hdLaneLocked. laneSem MUST be held.
+// closed fallback lane by fallbackLaneLocked. laneSem MUST be held.
 func (r *multidbFDRouter) drainLaneLocked() {
 	cur := r.lane.Load()
 	if cur == nil {
@@ -298,7 +293,7 @@ func (r *multidbFDRouter) drainLaneLocked() {
 	}
 	_ = cur.Close()
 	_ = cur.WaitClosed()
-	r.hd.CompareAndSwap(cur, nil)
+	r.fallback.CompareAndSwap(cur, nil)
 	r.lane.Store(nil)
 }
 
@@ -472,9 +467,9 @@ func (r *multidbFDRouter) newChild(db *multidbDatabase) (*AutoPipeliner, error) 
 		err   error
 	)
 	if db.cc != nil {
-		child, err = newAutoPipeliner(db.cc, clusterAutoPipelineOptions(&cfg), r.blocking)
+		child, err = newAutoPipeliner(db.cc, &cfg, r.blocking)
 		if err == nil {
-			db.cc.installAutoPipelineSharding(child)
+			db.cc.installAutoPipelineRouting(child)
 			if child.clusterFD != nil {
 				// Routing misses (keyless command, topology miss, a node
 				// without FD) take MultiDB's path, not db.cc.Process.
@@ -494,8 +489,8 @@ func (r *multidbFDRouter) newChild(db *multidbDatabase) (*AutoPipeliner, error) 
 	return child, nil
 }
 
-// len sums the backlog of the children and of the half-duplex lane, for
-// AutoPipeliner.Len. hd is never one of the children.
+// len sums the backlog of the children and of the fallback lane, for
+// AutoPipeliner.Len. The fallback lane is never one of the children.
 func (r *multidbFDRouter) len() int {
 	r.mu.RLock()
 	total := 0
@@ -503,8 +498,8 @@ func (r *multidbFDRouter) len() int {
 		total += ch.Len()
 	}
 	r.mu.RUnlock()
-	if hd := r.hd.Load(); hd != nil {
-		total += hd.Len()
+	if fb := r.fallback.Load(); fb != nil {
+		total += fb.Len()
 	}
 	return total
 }
@@ -529,8 +524,8 @@ func (r *multidbFDRouter) close() error {
 	}
 	r.mu.Unlock()
 	r.lockLane()
-	if hd := r.hd.Swap(nil); hd != nil {
-		children = append(children, hd)
+	if fb := r.fallback.Swap(nil); fb != nil {
+		children = append(children, fb)
 	}
 	r.lane.Store(nil)
 	r.unlockLane()

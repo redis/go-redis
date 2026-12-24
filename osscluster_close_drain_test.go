@@ -37,7 +37,9 @@ func (h *blockingClusterPipelineHook) ProcessPipelineHook(next ProcessPipelineHo
 	}
 }
 
-func newHermeticClusterClient(t *testing.T) *ClusterClient {
+// newHermeticClusterClient returns a one-node cluster client that never dials.
+// Hooks go on the node client: the autopipeliner sends through it.
+func newHermeticClusterClient(t *testing.T, nodeHooks ...Hook) *ClusterClient {
 	t.Helper()
 	cc := NewClusterClient(&ClusterOptions{
 		Addrs: []string{"127.0.0.1:1"},
@@ -56,6 +58,11 @@ func newHermeticClusterClient(t *testing.T) *ClusterClient {
 		MaxRetries:             0,
 		MinRetryBackoff:        time.Millisecond,
 		MaxRetryBackoff:        time.Millisecond,
+	})
+	cc.OnNewNode(func(c *Client) {
+		for _, h := range nodeHooks {
+			c.AddHook(h)
+		}
 	})
 	t.Cleanup(func() { _ = cc.Close() })
 	return cc
@@ -76,9 +83,8 @@ func waitForAutoPipelinerClosed(t *testing.T, ap *AutoPipeliner) {
 // already claimed AutoPipeliner.Close's shutdown CAS and is draining a batch,
 // ClusterClient.Close waits for WaitClosed before tearing down cluster nodes.
 func TestClusterCloseWaitsForAutopipelinerDrain(t *testing.T) {
-	cc := newHermeticClusterClient(t)
 	block := newBlockingClusterPipelineHook()
-	cc.AddHook(block)
+	cc := newHermeticClusterClient(t, block)
 
 	ap, err := cc.AutoPipeline()
 	if err != nil {
@@ -141,9 +147,8 @@ func TestClusterCloseWaitsForAutopipelinerDrain(t *testing.T) {
 // ClusterClient.Close does not race ahead to close clusterNodes while the first
 // Close is still draining an active autopipeliner.
 func TestClusterCloseConcurrentWaitsForDrain(t *testing.T) {
-	cc := newHermeticClusterClient(t)
 	block := newBlockingClusterPipelineHook()
-	cc.AddHook(block)
+	cc := newHermeticClusterClient(t, block)
 
 	ap, err := cc.AutoPipeline()
 	if err != nil {
@@ -200,9 +205,8 @@ func TestClusterCloseConcurrentWaitsForDrain(t *testing.T) {
 // CAS and a new autopipeliner was created) is still awaited by
 // ClusterClient.Close before clusterNodes are torn down.
 func TestClusterCloseWaitsForEvictedAutopipelinerDrain(t *testing.T) {
-	cc := newHermeticClusterClient(t)
 	block := newBlockingClusterPipelineHook()
-	cc.AddHook(block)
+	cc := newHermeticClusterClient(t, block)
 
 	ap1, err := cc.AutoPipeline()
 	if err != nil {

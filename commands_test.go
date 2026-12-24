@@ -83,8 +83,8 @@ var _ = Describe("Commands", func() {
 			Expect(cmds[0].Err().Error()).To(authErr)
 
 			stats := rawClient.PoolStats()
-			if stats.PipelineStats != nil && isFullDuplexSubject() {
-				// Full-duplex keeps a warm spare in the pipeline pool, refilled
+			if stats.PipelineStats != nil && isAutoPipelineSubject() {
+				// The autopipeliner keeps a warm spare in the pipeline pool, refilled
 				// by a background dial, so whether a lease hits the spare or
 				// dials races that refill, and the held session can carry the
 				// second Pipelined without a pool operation. Pin the intent

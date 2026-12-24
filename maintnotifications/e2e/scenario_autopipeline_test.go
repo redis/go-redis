@@ -27,20 +27,15 @@ type apSchMode struct {
 var standaloneAPModes = []apSchMode{
 	{name: "blocking"},
 	{name: "async", async: true},
-	{name: "async-unordered", async: true, opts: &redis.AutoPipelineOptions{Unordered: true, MaxConcurrentBatches: 4}},
-	{name: "async-shards", async: true, opts: &redis.AutoPipelineOptions{Unordered: true, NumShards: 4}},
-	{name: "fd-blocking", opts: &redis.AutoPipelineOptions{FullDuplex: true}},
-	{name: "fd-async", async: true, opts: &redis.AutoPipelineOptions{FullDuplex: true}},
-	{name: "fd-engines", opts: &redis.AutoPipelineOptions{FullDuplex: true, NumShards: 2}},
-	{name: "fd-pipelined", pipelined: true, opts: &redis.AutoPipelineOptions{FullDuplex: true}},
+	{name: "async-unordered", async: true, opts: &redis.AutoPipelineOptions{Unordered: true}},
+	{name: "pipes", opts: &redis.AutoPipelineOptions{FullDuplexPipes: 2}},
+	{name: "pipelined", pipelined: true},
 }
 
 var clusterAPModes = []apSchMode{
 	{name: "blocking"},
 	{name: "async", async: true},
-	{name: "async-unordered", async: true, opts: &redis.AutoPipelineOptions{Unordered: true, MaxConcurrentBatches: 4}},
-	{name: "fd-blocking", opts: &redis.AutoPipelineOptions{FullDuplex: true}},
-	{name: "fd-async", async: true, opts: &redis.AutoPipelineOptions{FullDuplex: true}},
+	{name: "async-unordered", async: true, opts: &redis.AutoPipelineOptions{Unordered: true}},
 }
 
 // apSchClient is one client with one autopipeliner and its traffic.
@@ -101,12 +96,6 @@ func newAPSchClient(t *testing.T, factory *ClientFactory, mode apSchMode, cluste
 	if err != nil {
 		t.Fatalf("%s: autopipeliner: %v", mode.name, err)
 	}
-	// The mode must run on the engine it names: a silent fallback to
-	// half-duplex would make the FD rows test nothing.
-	if want := mode.opts != nil && mode.opts.FullDuplex; c.ap.Config().FullDuplex != want {
-		t.Fatalf("%s: FullDuplex engaged = %v, want %v", mode.name, c.ap.Config().FullDuplex, want)
-	}
-
 	if cluster {
 		c.key = func(w, seq int) string {
 			slot := (seq % 17) * 1001 // spread over every shard
@@ -276,7 +265,7 @@ func finishAPSch(t *testing.T, clients []*apSchClient) {
 }
 
 // TestAutoPipelinePushNotifications drives every standalone autopipeline mode
-// (half-duplex, unordered, sharded, full-duplex, full-duplex pipelines)
+// (blocking, async, unordered, several pipes, pipelines)
 // through FAILING_OVER/FAILED_OVER, MIGRATING/MIGRATED and MOVING. Each mode
 // has its own client. Checks, per mode: the notifications arrive, traffic
 // keeps making progress after each phase (including after the MOVING
