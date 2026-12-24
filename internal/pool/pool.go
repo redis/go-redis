@@ -601,8 +601,7 @@ func (p *ConnPool) checkMinIdleConns() {
 				}()
 				defer func() {
 					if err := recover(); err != nil {
-						p.poolSize.Add(-1)
-						p.idleConnsLen.Add(-1)
+						p.releaseIdleReservation()
 
 						p.freeTurn()
 						internal.Logger.Printf(context.Background(), "addIdleConn panic: %+v", err)
@@ -612,8 +611,7 @@ func (p *ConnPool) checkMinIdleConns() {
 				err := p.addIdleConn()
 				added = err == nil
 				if err != nil && err != ErrClosed {
-					p.poolSize.Add(-1)
-					p.idleConnsLen.Add(-1)
+					p.releaseIdleReservation()
 				}
 				p.freeTurn()
 			}()
@@ -2488,4 +2486,26 @@ func (p *ConnPool) isHealthyConn(cn *Conn, nowNs int64) bool {
 	// Only update UsedAt if connection is healthy (avoids unnecessary atomic store)
 	cn.SetUsedAtNs(nowNs)
 	return true
+}
+
+// releaseIdleReservation returns one reservation taken by checkMinIdleConns.
+// Close() resets poolSize and idleConnsLen to zero, so a background dial that
+// fails after Close() must not take them below zero: a plain Add(-1) does, and
+// IdleLen() then reports a negative count.
+func (p *ConnPool) releaseIdleReservation() {
+	decAboveZero(&p.poolSize)
+	decAboveZero(&p.idleConnsLen)
+}
+
+// decAboveZero subtracts one from c, but never below zero.
+func decAboveZero(c *atomic.Int32) {
+	for {
+		cur := c.Load()
+		if cur <= 0 {
+			return
+		}
+		if c.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
 }
