@@ -10,6 +10,7 @@ import (
 )
 
 func TestTLSDialerContext(t *testing.T) {
+	warmUpTLSClientHello(t)
 	for _, kind := range []string{"default", "sentinel"} {
 		for _, mode := range []string{"deadline", "cancel", "dial timeout"} {
 			t.Run(kind+"/"+mode, func(t *testing.T) {
@@ -110,4 +111,16 @@ func TestTLSDialerContext(t *testing.T) {
 			})
 		}
 	}
+}
+
+func warmUpTLSClientHello(t *testing.T) {
+	t.Helper()
+	client, server := net.Pipe()
+	defer client.Close()
+	go func() {
+		var b [1]byte
+		_, _ = server.Read(b[:])
+		_ = server.Close()
+	}()
+	_ = tls.Client(client, &tls.Config{InsecureSkipVerify: true}).Handshake()
 }
