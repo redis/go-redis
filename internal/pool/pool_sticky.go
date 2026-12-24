@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 )
 
@@ -35,10 +36,24 @@ func (e BadConnError) Unwrap() error {
 
 type StickyConnPool struct {
 	pool   Pooler
-	shared int32 // atomic
+	shared atomic.Int32
 
-	state uint32 // atomic
+	state atomic.Uint32
+	chMu  sync.RWMutex
 	ch    chan *Conn
+
+	// onFirstConn runs once when this sticky pool claims a connection from its
+	// parent. CSC uses it to revoke cache ownership before the connection leaves
+	// the parent's background drainer.
+	onFirstConn func(*Conn)
+
+	// discardOnClose makes Close remove the claimed connection from the parent
+	// pool instead of returning it. Client.EphemeralConn sets it: the session
+	// state a dedicated connection accumulates (AUTH, SELECT, CLIENT SETNAME,
+	// CLIENT TRACKING, RESET, ...) cannot be undone, and a pooled caller must
+	// never inherit it.
+	discardOnClose bool
+	newConnOnGet   bool
 
 	_badConnError atomic.Value
 }
@@ -53,7 +68,7 @@ func NewStickyConnPool(pool Pooler) *StickyConnPool {
 			ch:   make(chan *Conn, 1),
 		}
 	}
-	atomic.AddInt32(&p.shared, 1)
+	p.shared.Add(1)
 	return p
 }
 
@@ -61,32 +76,56 @@ func (p *StickyConnPool) NewConn(ctx context.Context) (*Conn, error) {
 	return p.pool.NewConn(ctx)
 }
 
-func (p *StickyConnPool) CloseConn(cn *Conn) error {
-	return p.pool.CloseConn(cn)
+func (p *StickyConnPool) CloseConn(ctx context.Context, cn *Conn, reason string, fromState string) error {
+	return p.pool.CloseConn(ctx, cn, reason, fromState)
 }
 
 func (p *StickyConnPool) Get(ctx context.Context) (*Conn, error) {
 	// In worst case this races with Close which is not a very common operation.
 	for i := 0; i < 1000; i++ {
-		switch atomic.LoadUint32(&p.state) {
+		switch p.state.Load() {
 		case stateDefault:
-			cn, err := p.pool.Get(ctx)
+			var cn *Conn
+			var err error
+			if p.newConnOnGet {
+				cn, err = p.pool.NewConn(ctx)
+			} else {
+				cn, err = p.pool.Get(ctx)
+			}
 			if err != nil {
 				return nil, err
 			}
-			if atomic.CompareAndSwapUint32(&p.state, stateDefault, stateInited) {
+			if p.state.CompareAndSwap(stateDefault, stateInited) {
+				if p.onFirstConn != nil {
+					p.onFirstConn(cn)
+				}
 				return cn, nil
 			}
-			p.pool.Remove(ctx, cn, ErrClosed)
+			p.removeConn(ctx, cn, ErrClosed)
 		case stateInited:
 			if err := p.badConnError(); err != nil {
 				return nil, err
 			}
-			cn, ok := <-p.ch
-			if !ok {
-				return nil, ErrClosed
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-			return cn, nil
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case cn, ok := <-p.ch:
+				if !ok {
+					return nil, ErrClosed
+				}
+				if err := p.badConnError(); err != nil {
+					p.returnBadConn(ctx, cn, err)
+					return nil, err
+				}
+				if p.state.Load() == stateClosed {
+					p.freeConn(ctx, cn)
+					return nil, ErrClosed
+				}
+				return cn, nil
+			}
 		case stateClosed:
 			return nil, ErrClosed
 		default:
@@ -96,45 +135,100 @@ func (p *StickyConnPool) Get(ctx context.Context) (*Conn, error) {
 	return nil, fmt.Errorf("redis: StickyConnPool.Get: infinite loop")
 }
 
+// SetOnFirstConn configures a callback that runs when the sticky pool first
+// claims a parent connection. It must be called before the pool is used.
+func (p *StickyConnPool) SetOnFirstConn(fn func(*Conn)) {
+	p.onFirstConn = fn
+}
+
+// DiscardOnClose configures the pool to remove the claimed connection from
+// the parent pool on Close instead of returning it. It must be called before
+// the pool is used.
+func (p *StickyConnPool) DiscardOnClose() {
+	p.discardOnClose = true
+}
+
+// NewConnOnGet makes the first Get (and the first Get after Reset) dial a new,
+// non-pooled connection instead of borrowing an idle one. Such connections do
+// not acquire a pool turn and are always removed on Close, without freeing one.
+// It must be called before the pool is used.
+func (p *StickyConnPool) NewConnOnGet() {
+	p.newConnOnGet = true
+}
+
 func (p *StickyConnPool) Put(ctx context.Context, cn *Conn) {
-	defer func() {
-		if recover() != nil {
-			p.freeConn(ctx, cn)
-		}
-	}()
+	// A connection marked for removal on release (it may hold unread
+	// replies) must not be served to the next Get: record it as a bad
+	// connection — exactly like Remove — so Get refuses and the underlying
+	// connection is removed from the parent pool when the sticky pool
+	// unwinds (the parent's Put honors the same mark).
+	if reason := cn.CloseOnPutReason(); reason != "" {
+		p._badConnError.Store(BadConnError{wrapped: errors.New(reason)})
+	}
+	p.chMu.RLock()
+	if p.state.Load() == stateClosed {
+		p.chMu.RUnlock()
+		p.freeConn(ctx, cn)
+		return
+	}
 	p.ch <- cn
+	p.chMu.RUnlock()
 }
 
 func (p *StickyConnPool) freeConn(ctx context.Context, cn *Conn) {
 	if err := p.badConnError(); err != nil {
-		p.pool.Remove(ctx, cn, err)
+		p.removeConn(ctx, cn, err)
+	} else if p.discardOnClose || p.newConnOnGet {
+		p.removeConn(ctx, cn, ErrClosed)
 	} else {
 		p.pool.Put(ctx, cn)
 	}
 }
 
-func (p *StickyConnPool) Remove(ctx context.Context, cn *Conn, reason error) {
-	defer func() {
-		if recover() != nil {
-			p.pool.Remove(ctx, cn, ErrClosed)
-		}
-	}()
-	p._badConnError.Store(BadConnError{wrapped: reason})
+func (p *StickyConnPool) removeConn(ctx context.Context, cn *Conn, reason error) {
+	if p.newConnOnGet {
+		p.pool.RemoveWithoutTurn(ctx, cn, reason)
+	} else {
+		p.pool.Remove(ctx, cn, reason)
+	}
+}
+
+func (p *StickyConnPool) returnBadConn(ctx context.Context, cn *Conn, reason error) {
+	p.chMu.RLock()
+	if p.state.Load() == stateClosed {
+		p.chMu.RUnlock()
+		p.removeConn(ctx, cn, reason)
+		return
+	}
 	p.ch <- cn
+	p.chMu.RUnlock()
+}
+
+func (p *StickyConnPool) Remove(ctx context.Context, cn *Conn, reason error) {
+	p._badConnError.Store(BadConnError{wrapped: reason})
+	p.returnBadConn(ctx, cn, ErrClosed)
+}
+
+// RemoveWithoutTurn has the same behavior as Remove for StickyConnPool
+// since StickyConnPool doesn't use a turn-based queue system.
+func (p *StickyConnPool) RemoveWithoutTurn(ctx context.Context, cn *Conn, reason error) {
+	p.Remove(ctx, cn, reason)
 }
 
 func (p *StickyConnPool) Close() error {
-	if shared := atomic.AddInt32(&p.shared, -1); shared > 0 {
+	if shared := p.shared.Add(-1); shared > 0 {
 		return nil
 	}
 
 	for i := 0; i < 1000; i++ {
-		state := atomic.LoadUint32(&p.state)
+		state := p.state.Load()
 		if state == stateClosed {
 			return ErrClosed
 		}
-		if atomic.CompareAndSwapUint32(&p.state, state, stateClosed) {
+		if p.state.CompareAndSwap(state, stateClosed) {
+			p.chMu.Lock()
 			close(p.ch)
+			p.chMu.Unlock()
 			cn, ok := <-p.ch
 			if ok {
 				p.freeConn(context.TODO(), cn)
@@ -156,14 +250,14 @@ func (p *StickyConnPool) Reset(ctx context.Context) error {
 		if !ok {
 			return ErrClosed
 		}
-		p.pool.Remove(ctx, cn, ErrClosed)
+		p.removeConn(ctx, cn, ErrClosed)
 		p._badConnError.Store(BadConnError{wrapped: nil})
 	default:
 		return errors.New("redis: StickyConnPool does not have a Conn")
 	}
 
-	if !atomic.CompareAndSwapUint32(&p.state, stateInited, stateDefault) {
-		state := atomic.LoadUint32(&p.state)
+	if !p.state.CompareAndSwap(stateInited, stateDefault) {
+		state := p.state.Load()
 		return fmt.Errorf("redis: invalid StickyConnPool state: %d", state)
 	}
 
@@ -179,8 +273,14 @@ func (p *StickyConnPool) badConnError() error {
 	return nil
 }
 
+// Bad reports whether the connection was marked bad. Every Get then fails
+// with the same BadConnError until Reset.
+func (p *StickyConnPool) Bad() bool {
+	return p.badConnError() != nil
+}
+
 func (p *StickyConnPool) Len() int {
-	switch atomic.LoadUint32(&p.state) {
+	switch p.state.Load() {
 	case stateDefault:
 		return 0
 	case stateInited:
@@ -196,6 +296,13 @@ func (p *StickyConnPool) IdleLen() int {
 	return len(p.ch)
 }
 
+// Size returns the maximum pool size, which is always 1 for StickyConnPool.
+func (p *StickyConnPool) Size() int { return 1 }
+
 func (p *StickyConnPool) Stats() *Stats {
 	return &Stats{}
 }
+
+func (p *StickyConnPool) AddPoolHook(hook PoolHook) {}
+
+func (p *StickyConnPool) RemovePoolHook(hook PoolHook) {}

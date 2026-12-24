@@ -2,9 +2,11 @@ package redisotel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -32,18 +34,24 @@ func InstrumentTracing(rdb redis.UniversalClient, opts ...TracingOption) error {
 	case *redis.ClusterClient:
 		rdb.OnNewNode(func(rdb *redis.Client) {
 			opt := rdb.Options()
-			opts = addServerAttributes(opts, opt.Addr)
+			// Clone: the captured opts are shared by every node.
+			opts := addServerAttributes(slices.Clone(opts), opt.Addr)
 			connString := formatDBConnString(opt.Network, opt.Addr)
 			rdb.AddHook(newTracingHook(connString, opts...))
 		})
 		return nil
 	case *redis.Ring:
-		rdb.OnNewNode(func(rdb *redis.Client) {
+		instrument := func(rdb *redis.Client) {
 			opt := rdb.Options()
-			opts = addServerAttributes(opts, opt.Addr)
+			opts := addServerAttributes(slices.Clone(opts), opt.Addr)
 			connString := formatDBConnString(opt.Network, opt.Addr)
 			rdb.AddHook(newTracingHook(connString, opts...))
-		})
+		}
+		// NewRing creates the shards before OnNewNode can be called.
+		for _, shard := range rdb.GetShardClients() {
+			instrument(shard)
+		}
+		rdb.OnNewNode(instrument)
 		return nil
 	default:
 		return fmt.Errorf("redisotel: %T not supported", rdb)
@@ -87,6 +95,11 @@ func newTracingHook(connString string, opts ...TracingOption) *tracingHook {
 
 func (th *tracingHook) DialHook(hook redis.DialHook) redis.DialHook {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+
+		if th.conf.filterDial {
+			return hook(ctx, network, addr)
+		}
+
 		ctx, span := th.conf.tracer.Start(ctx, "redis.dial", th.spanOpts...)
 		defer span.End()
 
@@ -101,17 +114,27 @@ func (th *tracingHook) DialHook(hook redis.DialHook) redis.DialHook {
 
 func (th *tracingHook) ProcessHook(hook redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		fn, file, line := funcFileLine("github.com/redis/go-redis")
 
+		// Check if the command should be filtered out
+		if th.conf.filterProcess != nil && th.conf.filterProcess(cmd) {
+			// If so, just call the next hook
+			return hook(ctx, cmd)
+		}
 
-		customAttrs := th.conf.attrsFunc(ctx)
+		var customAttrs []attribute.KeyValue
+		if th.conf.attrsFunc != nil {
+			customAttrs = th.conf.attrsFunc(ctx)
+		}
 
-		attrs := make([]attribute.KeyValue, 0, len(customAttrs) + 8)
-		attrs = append(attrs,
-			semconv.CodeFunction(fn),
-			semconv.CodeFilepath(file),
-			semconv.CodeLineNumber(line),
-		)
+		attrs := make([]attribute.KeyValue, 0, 8)
+		if th.conf.callerEnabled {
+			fn, file, line := funcFileLine("github.com/redis/go-redis")
+			attrs = append(attrs,
+				semconv.CodeFunction(fn),
+				semconv.CodeFilepath(file),
+				semconv.CodeLineNumber(line),
+			)
+		}
 
 		if th.conf.dbStmtEnabled {
 			cmdString := rediscmd.CmdString(cmd)
@@ -119,7 +142,9 @@ func (th *tracingHook) ProcessHook(hook redis.ProcessHook) redis.ProcessHook {
 		}
 
 		opts := th.spanOpts
-		opts = append(opts, trace.WithAttributes(customAttrs...))
+		if len(customAttrs) > 0 {
+			opts = append(opts, trace.WithAttributes(customAttrs...))
+		}
 		opts = append(opts, trace.WithAttributes(attrs...))
 
 		ctx, span := th.conf.tracer.Start(ctx, cmd.FullName(), opts...)
@@ -137,17 +162,29 @@ func (th *tracingHook) ProcessPipelineHook(
 	hook redis.ProcessPipelineHook,
 ) redis.ProcessPipelineHook {
 	return func(ctx context.Context, cmds []redis.Cmder) error {
-		fn, file, line := funcFileLine("github.com/redis/go-redis")
 
-		customAttrs := th.conf.attrsFunc(ctx)
-		
-		attrs := make([]attribute.KeyValue, 0, len(customAttrs) + 8)
+		if th.conf.filterProcessPipeline != nil && th.conf.filterProcessPipeline(cmds) {
+			return hook(ctx, cmds)
+		}
+
+		var customAttrs []attribute.KeyValue
+		if th.conf.attrsFunc != nil {
+			customAttrs = th.conf.attrsFunc(ctx)
+		}
+
+		attrs := make([]attribute.KeyValue, 0, 8)
 		attrs = append(attrs,
-			semconv.CodeFunction(fn),
-			semconv.CodeFilepath(file),
-			semconv.CodeLineNumber(line),
 			attribute.Int("db.redis.num_cmd", len(cmds)),
 		)
+
+		if th.conf.callerEnabled {
+			fn, file, line := funcFileLine("github.com/redis/go-redis")
+			attrs = append(attrs,
+				semconv.CodeFunction(fn),
+				semconv.CodeFilepath(file),
+				semconv.CodeLineNumber(line),
+			)
+		}
 
 		summary, cmdsString := rediscmd.CmdsString(cmds)
 		if th.conf.dbStmtEnabled {
@@ -155,22 +192,24 @@ func (th *tracingHook) ProcessPipelineHook(
 		}
 
 		opts := th.spanOpts
-		opts = append(opts, trace.WithAttributes(customAttrs...))
+		if len(customAttrs) > 0 {
+			opts = append(opts, trace.WithAttributes(customAttrs...))
+		}
 		opts = append(opts, trace.WithAttributes(attrs...))
 
 		ctx, span := th.conf.tracer.Start(ctx, "redis.pipeline "+summary, opts...)
 		defer span.End()
 
-		if err := hook(ctx, cmds); err != nil {
-			recordError(span, err)
-			return err
+		err := hook(ctx, cmds)
+		if reportErr := pipelineTelemetryError(err, cmds); reportErr != nil {
+			recordError(span, reportErr)
 		}
-		return nil
+		return err
 	}
 }
 
 func recordError(span trace.Span, err error) {
-	if err != redis.Nil {
+	if !errors.Is(err, redis.Nil) {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 	}

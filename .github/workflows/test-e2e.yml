@@ -1,0 +1,141 @@
+name: E2E Tests
+
+on:
+  push:
+    branches: [master, v9, 'v9.*']
+  pull_request:
+    branches: [master, v9, v9.7, v9.8, 'ndyakov/**', 'ofekshenawa/**', 'ce/**', 'feature/**']
+
+permissions:
+  contents: read
+
+# Fork pull requests and Dependabot runs do not receive the Tracebit secret.
+env:
+  TRACEBIT_ENABLED: ${{ secrets.SECURITY_API_TOKEN != '' }}
+
+jobs:
+  test-e2e-mock:
+    name: E2E Tests (Mock Proxy)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go-version:
+          - stable
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+      - name: Configure credentials
+        if: env.TRACEBIT_ENABLED == 'true'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: ${{ vars.TRACEBIT_PROFILE }}
+          profile-region: ${{ vars.TRACEBIT_REGION }}
+          async: true
+
+      - name: Set up Go ${{ matrix.go-version }}
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go-version }}
+
+      - name: Start Docker services for E2E tests
+        run: make docker.e2e.start
+
+      - name: Wait for services to be ready
+        run: |
+          echo "Waiting for Redis to be ready..."
+          timeout 30 bash -c 'until docker exec redis-standalone redis-cli ping 2>/dev/null; do sleep 1; done'
+          echo "Waiting for cae-resp-proxy to be ready..."
+          timeout 30 bash -c 'until curl -s http://localhost:18100/stats > /dev/null; do sleep 1; done'
+          echo "All services are ready!"
+
+      - name: Run E2E tests with mock proxy
+        env:
+          E2E_SCENARIO_TESTS: "true"
+        run: |
+          go test -v ./maintnotifications/e2e/ -timeout 30m -race
+        continue-on-error: false
+
+      - name: Stop Docker services
+        if: always()
+        run: make docker.e2e.stop
+
+      - name: Show Docker logs on failure
+        if: failure()
+        run: |
+          echo "=== Redis logs ==="
+          docker logs redis-standalone 2>&1 | tail -100
+          echo "=== cae-resp-proxy logs ==="
+          docker logs cae-resp-proxy 2>&1 | tail -100
+          echo "=== proxy-fault-injector logs ==="
+          docker logs proxy-fault-injector 2>&1 | tail -100
+
+  test-multidb-e2e:
+    name: MultiDB E2E Tests (Per-Member Proxies)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go-version:
+          - stable
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+      - name: Configure credentials
+        if: env.TRACEBIT_ENABLED == 'true'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: ${{ vars.TRACEBIT_PROFILE }}
+          profile-region: ${{ vars.TRACEBIT_REGION }}
+          async: true
+
+      - name: Set up Go ${{ matrix.go-version }}
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go-version }}
+
+      - name: Start Docker services for MultiDB E2E tests
+        run: docker compose --profile multidb up -d
+
+      - name: Wait for services to be ready
+        run: |
+          echo "Waiting for Redis to be ready..."
+          timeout 30 bash -c 'until docker exec redis-standalone redis-cli ping 2>/dev/null; do sleep 1; done'
+          echo "Waiting for the per-member proxies to be ready..."
+          # 127.0.0.1, not localhost: the e2e harness dials 127.0.0.1 because
+          # IPv6-first hosts resolve localhost to ::1 and can miss Docker's
+          # IPv4-published ports — the readiness probe must match.
+          for port in 18120 18121 18122; do
+            timeout 30 bash -c "until curl -s http://127.0.0.1:$port/stats > /dev/null; do sleep 1; done"
+          done
+          echo "All services are ready!"
+
+      - name: Run MultiDB E2E tests
+        env:
+          E2E_MULTIDB_TESTS: "true"
+        run: |
+          go test -v -race -count=1 -timeout 30m ./multidb/e2e/...
+        continue-on-error: false
+
+      # Logs BEFORE the compose down below: `down` removes the containers,
+      # which would leave the diagnostics step with nothing to read.
+      - name: Show Docker logs on failure
+        if: failure()
+        run: |
+          echo "=== Redis logs ==="
+          docker logs redis-standalone 2>&1 | tail -100
+          for c in cae-proxy-db0 cae-proxy-db1 cae-proxy-db2; do
+            echo "=== $c logs ==="
+            docker logs "$c" 2>&1 | tail -100
+          done
+
+      - name: Stop Docker services
+        if: always()
+        run: docker compose --profile multidb down
+

@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 )
@@ -60,6 +61,16 @@ type SortedSetCmdable interface {
 	ZDiffWithScores(ctx context.Context, keys ...string) *ZSliceCmd
 	ZDiffStore(ctx context.Context, destination string, keys ...string) *IntCmd
 	ZScan(ctx context.Context, key string, cursor uint64, match string, count int64) *ScanCmd
+
+	// Atomic moves between sorted sets, since Redis 8.12.
+	ZMove(ctx context.Context, source, destination, end string) *ZSliceCmd
+	ZMoveCount(ctx context.Context, source, destination, end string, count int64) *ZSliceCmd
+	ZMoveByScore(ctx context.Context, source, destination, min, max string) *ZSliceCmd
+	ZMoveByScoreCount(ctx context.Context, source, destination, min, max string, count int64) *ZSliceCmd
+	BZMove(ctx context.Context, source, destination, end string, timeout time.Duration) *ZSliceCmd
+	BZMoveCount(ctx context.Context, source, destination, end string, timeout time.Duration, count int64) *ZSliceCmd
+	ZMoveMember(ctx context.Context, source, destination string, members ...string) *ZSliceCmd
+	ZMoveMemberWithArgs(ctx context.Context, source, destination string, condition ZMoveMemberCondition, members ...string) *ZSliceCmd
 }
 
 // BZPopMax Redis `BZPOPMAX key [key ...] timeout` command.
@@ -69,7 +80,7 @@ func (c cmdable) BZPopMax(ctx context.Context, timeout time.Duration, keys ...st
 	for i, key := range keys {
 		args[1+i] = key
 	}
-	args[len(args)-1] = formatSec(ctx, timeout)
+	args[len(args)-1] = timeout.Seconds()
 	cmd := NewZWithKeyCmd(ctx, args...)
 	cmd.setReadTimeout(timeout)
 	_ = c(ctx, cmd)
@@ -83,7 +94,7 @@ func (c cmdable) BZPopMin(ctx context.Context, timeout time.Duration, keys ...st
 	for i, key := range keys {
 		args[1+i] = key
 	}
-	args[len(args)-1] = formatSec(ctx, timeout)
+	args[len(args)-1] = timeout.Seconds()
 	cmd := NewZWithKeyCmd(ctx, args...)
 	cmd.setReadTimeout(timeout)
 	_ = c(ctx, cmd)
@@ -98,13 +109,17 @@ func (c cmdable) BZPopMin(ctx context.Context, timeout time.Duration, keys ...st
 func (c cmdable) BZMPop(ctx context.Context, timeout time.Duration, order string, count int64, keys ...string) *ZSliceWithKeyCmd {
 	args := make([]interface{}, 3+len(keys), 6+len(keys))
 	args[0] = "bzmpop"
-	args[1] = formatSec(ctx, timeout)
+	args[1] = timeout.Seconds()
 	args[2] = len(keys)
 	for i, key := range keys {
 		args[3+i] = key
 	}
 	args = append(args, strings.ToLower(order), "count", count)
 	cmd := NewZSliceWithKeyCmd(ctx, args...)
+	// The key follows numkeys, not args[1]: route by it.
+	if len(keys) > 0 {
+		cmd.SetFirstKeyPos(3)
+	}
 	cmd.setReadTimeout(timeout)
 	_ = c(ctx, cmd)
 	return cmd
@@ -257,17 +272,20 @@ func (c cmdable) ZInterWithScores(ctx context.Context, store *ZStore) *ZSliceCmd
 }
 
 func (c cmdable) ZInterCard(ctx context.Context, limit int64, keys ...string) *IntCmd {
-	args := make([]interface{}, 4+len(keys))
+	numKeys := len(keys)
+	args := make([]interface{}, 4+numKeys)
 	args[0] = "zintercard"
-	numkeys := int64(0)
+	args[1] = numKeys
 	for i, key := range keys {
 		args[2+i] = key
-		numkeys++
 	}
-	args[1] = numkeys
-	args[2+numkeys] = "limit"
-	args[3+numkeys] = limit
+	args[2+numKeys] = "limit"
+	args[3+numKeys] = limit
 	cmd := NewIntCmd(ctx, args...)
+	// The key follows numkeys, not args[1]: route by it.
+	if len(keys) > 0 {
+		cmd.SetFirstKeyPos(2)
+	}
 	_ = c(ctx, cmd)
 	return cmd
 }
@@ -284,6 +302,10 @@ func (c cmdable) ZMPop(ctx context.Context, order string, count int64, keys ...s
 	}
 	args = append(args, strings.ToLower(order), "count", count)
 	cmd := NewZSliceWithKeyCmd(ctx, args...)
+	// The key follows numkeys, not args[1]: route by it.
+	if len(keys) > 0 {
+		cmd.SetFirstKeyPos(2)
+	}
 	_ = c(ctx, cmd)
 	return cmd
 }
@@ -312,7 +334,9 @@ func (c cmdable) ZPopMax(ctx context.Context, key string, count ...int64) *ZSlic
 	case 1:
 		args = append(args, count[0])
 	default:
-		panic("too many arguments")
+		cmd := NewZSliceCmd(ctx)
+		cmd.SetErr(errors.New("too many arguments"))
+		return cmd
 	}
 
 	cmd := NewZSliceCmd(ctx, args...)
@@ -332,7 +356,9 @@ func (c cmdable) ZPopMin(ctx context.Context, key string, count ...int64) *ZSlic
 	case 1:
 		args = append(args, count[0])
 	default:
-		panic("too many arguments")
+		cmd := NewZSliceCmd(ctx)
+		cmd.SetErr(errors.New("too many arguments"))
+		return cmd
 	}
 
 	cmd := NewZSliceCmd(ctx, args...)
@@ -367,6 +393,17 @@ type ZRangeArgs struct {
 	//	 	}
 	// 	 	cmd: "ZRange example-key (3 8 ByScore"  (3 < score <= 8).
 	//
+	// When the Rev option is also provided, <Start> should be the higher score value and
+	// <Stop> should be the lower score value (i.e. reversed order):
+	//		ZRangeArgs{
+	//			Key: 				"example-key",
+	//	 		Start: 				8,
+	//	 		Stop: 				"(3",
+	//			ByScore:			true,
+	//			Rev:				true,
+	//	 	}
+	// 	 	cmd: "ZRange example-key 8 (3 ByScore Rev"  (8 >= score > 3, in reverse order).
+	//
 	// For the ByLex option, it is similar to the deprecated(6.2.0+) ZRangeByLex command.
 	// You can set the <Start> and <Stop> options as follows:
 	//		ZRangeArgs{
@@ -376,6 +413,17 @@ type ZRangeArgs struct {
 	//			ByLex:				true,
 	//	 	}
 	//		cmd: "ZRange example-key [abc (def ByLex"
+	//
+	// When the Rev option is also provided, <Start> should be the lexicographically higher
+	// value and <Stop> should be the lower value:
+	//		ZRangeArgs{
+	//			Key: 				"example-key",
+	//	 		Start: 				"(def",
+	//	 		Stop: 				"[abc",
+	//			ByLex:				true,
+	//			Rev:				true,
+	//	 	}
+	//		cmd: "ZRange example-key (def [abc ByLex Rev"
 	//
 	// For normal cases (ByScore==false && ByLex==false), <Start> and <Stop> should be set to the index range (int).
 	// You can read the documentation for more information: https://redis.io/commands/zrange
@@ -394,12 +442,7 @@ type ZRangeArgs struct {
 }
 
 func (z ZRangeArgs) appendArgs(args []interface{}) []interface{} {
-	// For Rev+ByScore/ByLex, we need to adjust the position of <Start> and <Stop>.
-	if z.Rev && (z.ByScore || z.ByLex) {
-		args = append(args, z.Key, z.Stop, z.Start)
-	} else {
-		args = append(args, z.Key, z.Start, z.Stop)
-	}
+	args = append(args, z.Key, z.Start, z.Stop)
 
 	if z.ByScore {
 		args = append(args, "byscore")
@@ -473,10 +516,16 @@ func (c cmdable) zRangeBy(ctx context.Context, zcmd, key string, opt *ZRangeBy, 
 	return cmd
 }
 
+// ZRangeByScore returns members in a sorted set within a range of scores.
+//
+// Deprecated: Use ZRangeArgs with ByScore option instead as of Redis 6.2.0.
 func (c cmdable) ZRangeByScore(ctx context.Context, key string, opt *ZRangeBy) *StringSliceCmd {
 	return c.zRangeBy(ctx, "zrangebyscore", key, opt, false)
 }
 
+// ZRangeByLex returns members in a sorted set within a lexicographical range.
+//
+// Deprecated: Use ZRangeArgs with ByLex option instead as of Redis 6.2.0.
 func (c cmdable) ZRangeByLex(ctx context.Context, key string, opt *ZRangeBy) *StringSliceCmd {
 	return c.zRangeBy(ctx, "zrangebylex", key, opt, false)
 }
@@ -553,6 +602,9 @@ func (c cmdable) ZRemRangeByLex(ctx context.Context, key, min, max string) *IntC
 	return cmd
 }
 
+// ZRevRange returns members in a sorted set within a range of indexes in reverse order.
+//
+// Deprecated: Use ZRangeArgs with Rev option instead as of Redis 6.2.0.
 func (c cmdable) ZRevRange(ctx context.Context, key string, start, stop int64) *StringSliceCmd {
 	cmd := NewStringSliceCmd(ctx, "zrevrange", key, start, stop)
 	_ = c(ctx, cmd)
@@ -582,10 +634,16 @@ func (c cmdable) zRevRangeBy(ctx context.Context, zcmd, key string, opt *ZRangeB
 	return cmd
 }
 
+// ZRevRangeByScore returns members in a sorted set within a range of scores in reverse order.
+//
+// Deprecated: Use ZRangeArgs with Rev and ByScore options instead as of Redis 6.2.0.
 func (c cmdable) ZRevRangeByScore(ctx context.Context, key string, opt *ZRangeBy) *StringSliceCmd {
 	return c.zRevRangeBy(ctx, "zrevrangebyscore", key, opt)
 }
 
+// ZRevRangeByLex returns members in a sorted set within a lexicographical range in reverse order.
+//
+// Deprecated: Use ZRangeArgs with Rev and ByLex options instead as of Redis 6.2.0.
 func (c cmdable) ZRevRangeByLex(ctx context.Context, key string, opt *ZRangeBy) *StringSliceCmd {
 	return c.zRevRangeBy(ctx, "zrevrangebylex", key, opt)
 }
@@ -740,7 +798,7 @@ type ZWithKey struct {
 type ZStore struct {
 	Keys    []string
 	Weights []float64
-	// Can be SUM, MIN or MAX.
+	// Can be SUM, MIN, MAX or COUNT.
 	Aggregate string
 }
 
@@ -769,4 +827,114 @@ func (z ZStore) appendArgs(args []interface{}) []interface{} {
 		args = append(args, "aggregate", z.Aggregate)
 	}
 	return args
+}
+
+// ZMoveMemberCondition is the destination condition of ZMOVEMEMBER. The zero
+// value sets no condition: the source score overwrites the destination score.
+type ZMoveMemberCondition string
+
+const (
+	ZMoveMemberNX ZMoveMemberCondition = "NX" // move only members the destination does not have
+	ZMoveMemberXX ZMoveMemberCondition = "XX" // move only members the destination already has
+)
+
+// ZMove atomically moves one member from the "MIN" or "MAX" end of source to
+// destination, keeping its score. Both keys must be in one cluster slot.
+// It returns the moved [member, score] pairs, or redis.Nil when nothing moved.
+// Available since Redis 8.12.
+//
+// cmd: ZMOVE source destination MIN|MAX
+func (c cmdable) ZMove(ctx context.Context, source, destination, end string) *ZSliceCmd {
+	return c.zMove(ctx, []interface{}{"zmove", source, destination, end}, false, 0)
+}
+
+// ZMoveCount is ZMove with COUNT: it moves up to count members from the end.
+//
+// cmd: ZMOVE source destination MIN|MAX COUNT count
+func (c cmdable) ZMoveCount(ctx context.Context, source, destination, end string, count int64) *ZSliceCmd {
+	return c.zMove(ctx, []interface{}{"zmove", source, destination, end}, true, count)
+}
+
+// ZMoveByScore moves every member of source with a score in [min, max] to
+// destination, lowest score first. The bounds are as in ZRANGEBYSCORE: "(" for
+// exclusive, "-inf" and "+inf". A large range moves in one command; use
+// ZMoveByScoreCount to bound it.
+//
+// cmd: ZMOVE source destination BYSCORE min max
+func (c cmdable) ZMoveByScore(ctx context.Context, source, destination, min, max string) *ZSliceCmd {
+	return c.zMove(ctx, []interface{}{"zmove", source, destination, "byscore", min, max}, false, 0)
+}
+
+// ZMoveByScoreCount is ZMoveByScore with COUNT: it moves up to count members,
+// the lowest scores of the range.
+//
+// cmd: ZMOVE source destination BYSCORE min max COUNT count
+func (c cmdable) ZMoveByScoreCount(ctx context.Context, source, destination, min, max string, count int64) *ZSliceCmd {
+	return c.zMove(ctx, []interface{}{"zmove", source, destination, "byscore", min, max}, true, count)
+}
+
+// BZMove is the blocking form of ZMove. When source is empty it waits up to
+// timeout for a member; 0 waits without limit. The timeout keeps its fraction
+// of a second. It returns redis.Nil on timeout.
+//
+// cmd: BZMOVE source destination MIN|MAX timeout
+func (c cmdable) BZMove(ctx context.Context, source, destination, end string, timeout time.Duration) *ZSliceCmd {
+	return c.bzMove(ctx, source, destination, end, timeout, false, 0)
+}
+
+// BZMoveCount is BZMove with COUNT. It wakes on the first member and moves up
+// to count members; it does not wait for a full batch.
+//
+// cmd: BZMOVE source destination MIN|MAX timeout COUNT count
+func (c cmdable) BZMoveCount(ctx context.Context, source, destination, end string, timeout time.Duration, count int64) *ZSliceCmd {
+	return c.bzMove(ctx, source, destination, end, timeout, true, count)
+}
+
+// ZMoveMember moves the named members from source to destination, keeping
+// their scores. The reply is in argument order; missing members are skipped
+// and a member given twice moves once. It returns redis.Nil when nothing moved.
+//
+// cmd: ZMOVEMEMBER source destination MEMBERS num-members member [member ...]
+func (c cmdable) ZMoveMember(ctx context.Context, source, destination string, members ...string) *ZSliceCmd {
+	return c.ZMoveMemberWithArgs(ctx, source, destination, "", members...)
+}
+
+// ZMoveMemberWithArgs is ZMoveMember with a destination condition (NX or XX).
+// Members the condition leaves out stay in source and are not in the reply.
+//
+// cmd: ZMOVEMEMBER source destination [NX|XX] MEMBERS num-members member [member ...]
+func (c cmdable) ZMoveMemberWithArgs(ctx context.Context, source, destination string, condition ZMoveMemberCondition, members ...string) *ZSliceCmd {
+	args := make([]interface{}, 3, 6+len(members))
+	args[0], args[1], args[2] = "zmovemember", source, destination
+	if condition != "" {
+		args = append(args, string(condition))
+	}
+	args = append(args, "members", len(members))
+	for _, m := range members {
+		args = append(args, m)
+	}
+	cmd := NewZSliceCmd(ctx, args...)
+	_ = c(ctx, cmd)
+	return cmd
+}
+
+func (c cmdable) zMove(ctx context.Context, args []interface{}, withCount bool, count int64) *ZSliceCmd {
+	if withCount {
+		args = append(args, "count", count)
+	}
+	cmd := NewZSliceCmd(ctx, args...)
+	_ = c(ctx, cmd)
+	return cmd
+}
+
+func (c cmdable) bzMove(ctx context.Context, source, destination, end string, timeout time.Duration, withCount bool, count int64) *ZSliceCmd {
+	// Seconds as a float: BZMOVE takes a fractional timeout.
+	args := []interface{}{"bzmove", source, destination, end, timeout.Seconds()}
+	if withCount {
+		args = append(args, "count", count)
+	}
+	cmd := NewZSliceCmd(ctx, args...)
+	cmd.setReadTimeout(timeout)
+	_ = c(ctx, cmd)
+	return cmd
 }

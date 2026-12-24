@@ -2,34 +2,48 @@ name: RE Tests
 
 on:
   push:
-    branches: [master]
+    branches: [master, v9, v9.7, v9.8]
   pull_request:
 
 permissions:
   contents: read
 
+# Fork pull requests and Dependabot runs do not receive the Tracebit secret.
+env:
+  TRACEBIT_ENABLED: ${{ secrets.SECURITY_API_TOKEN != '' }}
+
 jobs:
   build:
+    if: false  # Temporarily disabled, should be enabled when we have a current and stable RE build
     name: build
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        go-version: [1.24.x]
+        go-version: [1.26.x]
         re-build: ["7.4.2-54"]
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+      - name: Configure credentials
+        if: env.TRACEBIT_ENABLED == 'true'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: ${{ vars.TRACEBIT_PROFILE }}
+          profile-region: ${{ vars.TRACEBIT_REGION }}
+          async: true
 
       - name: Clone Redis EE docker repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: RedisLabs/redis-ee-docker
           path: redis-ee
 
       - name: Set up ${{ matrix.go-version }}
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
 
@@ -50,9 +64,11 @@ jobs:
           REDIS_VERSION: "7.4"
         run: |
           go test \
+          -skip="^TestTLS" \
           --ginkgo.skip-file="ring_test.go" \
           --ginkgo.skip-file="sentinel_test.go" \
           --ginkgo.skip-file="osscluster_test.go" \
           --ginkgo.skip-file="pubsub_test.go" \
-          --ginkgo.skip-file="gears_commands_test.go" \
+          --ginkgo.skip-file="tls_test.go" \
+          --ginkgo.skip-file="tls_cluster_test.go" \
           --ginkgo.label-filter='!NonRedisEnterprise'

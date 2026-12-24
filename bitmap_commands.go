@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"strings"
 )
 
 type BitMapCmdable interface {
@@ -12,9 +13,15 @@ type BitMapCmdable interface {
 	BitOpAnd(ctx context.Context, destKey string, keys ...string) *IntCmd
 	BitOpOr(ctx context.Context, destKey string, keys ...string) *IntCmd
 	BitOpXor(ctx context.Context, destKey string, keys ...string) *IntCmd
+	BitOpDiff(ctx context.Context, destKey string, keys ...string) *IntCmd
+	BitOpDiff1(ctx context.Context, destKey string, keys ...string) *IntCmd
+	BitOpAndOr(ctx context.Context, destKey string, keys ...string) *IntCmd
+	BitOpOne(ctx context.Context, destKey string, keys ...string) *IntCmd
 	BitOpNot(ctx context.Context, destKey string, key string) *IntCmd
 	BitPos(ctx context.Context, key string, bit int64, pos ...int64) *IntCmd
 	BitPosSpan(ctx context.Context, key string, bit int8, start, end int64, span string) *IntCmd
+	BitRangeIntArray(ctx context.Context, key string, start, end int64) *IntSliceCmd
+	BitRangeIntArrayWithOptions(ctx context.Context, key string, start, end int64, opts *BitRangeIntArrayOptions) *IntSliceCmd
 	BitField(ctx context.Context, key string, values ...interface{}) *IntSliceCmd
 	BitFieldRO(ctx context.Context, key string, values ...interface{}) *IntSliceCmd
 }
@@ -52,7 +59,10 @@ func (c cmdable) BitCount(ctx context.Context, key string, bitCount *BitCount) *
 	if bitCount != nil {
 		args = append(args, bitCount.Start, bitCount.End)
 		if bitCount.Unit != "" {
-			if bitCount.Unit != BitCountIndexByte && bitCount.Unit != BitCountIndexBit {
+			// Redis reads the unit case-insensitively, as BitPosSpan and
+			// BitRangeIntArray (which send it as given) already allow.
+			if !strings.EqualFold(bitCount.Unit, BitCountIndexByte) &&
+				!strings.EqualFold(bitCount.Unit, BitCountIndexBit) {
 				cmd := NewIntCmd(ctx)
 				cmd.SetErr(errors.New("redis: invalid bitcount index"))
 				return cmd
@@ -74,24 +84,53 @@ func (c cmdable) bitOp(ctx context.Context, op, destKey string, keys ...string) 
 		args[3+i] = key
 	}
 	cmd := NewIntCmd(ctx, args...)
+	cmd.SetFirstKeyPos(2) // the key is not args[1]: route by it
 	_ = c(ctx, cmd)
 	return cmd
 }
 
+// BitOpAnd creates a new bitmap in which users are members of all given bitmaps
 func (c cmdable) BitOpAnd(ctx context.Context, destKey string, keys ...string) *IntCmd {
 	return c.bitOp(ctx, "and", destKey, keys...)
 }
 
+// BitOpOr creates a new bitmap in which users are member of at least one given bitmap
 func (c cmdable) BitOpOr(ctx context.Context, destKey string, keys ...string) *IntCmd {
 	return c.bitOp(ctx, "or", destKey, keys...)
 }
 
+// BitOpXor creates a new bitmap in which users are the result of XORing all given bitmaps
 func (c cmdable) BitOpXor(ctx context.Context, destKey string, keys ...string) *IntCmd {
 	return c.bitOp(ctx, "xor", destKey, keys...)
 }
 
+// BitOpNot creates a new bitmap in which users are not members of a given bitmap
 func (c cmdable) BitOpNot(ctx context.Context, destKey string, key string) *IntCmd {
 	return c.bitOp(ctx, "not", destKey, key)
+}
+
+// BitOpDiff creates a new bitmap in which users are members of bitmap X but not of any of bitmaps Y1, Y2, …
+// Introduced with Redis 8.2
+func (c cmdable) BitOpDiff(ctx context.Context, destKey string, keys ...string) *IntCmd {
+	return c.bitOp(ctx, "diff", destKey, keys...)
+}
+
+// BitOpDiff1 creates a new bitmap in which users are members of one or more of bitmaps Y1, Y2, … but not members of bitmap X
+// Introduced with Redis 8.2
+func (c cmdable) BitOpDiff1(ctx context.Context, destKey string, keys ...string) *IntCmd {
+	return c.bitOp(ctx, "diff1", destKey, keys...)
+}
+
+// BitOpAndOr creates a new bitmap in which users are members of bitmap X and also members of one or more of bitmaps Y1, Y2, …
+// Introduced with Redis 8.2
+func (c cmdable) BitOpAndOr(ctx context.Context, destKey string, keys ...string) *IntCmd {
+	return c.bitOp(ctx, "andor", destKey, keys...)
+}
+
+// BitOpOne creates a new bitmap in which users are members of exactly one of the given bitmaps
+// Introduced with Redis 8.2
+func (c cmdable) BitOpOne(ctx context.Context, destKey string, keys ...string) *IntCmd {
+	return c.bitOp(ctx, "one", destKey, keys...)
 }
 
 // BitPos is an API before Redis version 7.0, cmd: bitpos key bit start end
@@ -109,7 +148,9 @@ func (c cmdable) BitPos(ctx context.Context, key string, bit int64, pos ...int64
 		args[3] = pos[0]
 		args[4] = pos[1]
 	default:
-		panic("too many arguments")
+		cmd := NewIntCmd(ctx)
+		cmd.SetErr(errors.New("too many arguments"))
+		return cmd
 	}
 	cmd := NewIntCmd(ctx, args...)
 	_ = c(ctx, cmd)
@@ -124,6 +165,53 @@ func (c cmdable) BitPos(ctx context.Context, key string, bit int64, pos ...int64
 // span = "byte", cmd: bitpos key bit start end byte
 func (c cmdable) BitPosSpan(ctx context.Context, key string, bit int8, start, end int64, span string) *IntCmd {
 	cmd := NewIntCmd(ctx, "bitpos", key, bit, start, end, span)
+	_ = c(ctx, cmd)
+	return cmd
+}
+
+// BitRangeIntArrayOptions holds the optional arguments of BITRANGEINTARRAY.
+type BitRangeIntArrayOptions struct {
+	// Unit of start and end: "BYTE" (default) or "BIT". Sent as given.
+	Unit string
+	// Limit returns only the lowest *Limit offsets of the range. Nil sends no
+	// LIMIT; a pointer to 0 sends LIMIT 0, which returns an empty array.
+	// In BYTE units a page can hold up to 7 more offsets than the limit, and
+	// the offsets are bit offsets in both units.
+	Limit *int64
+	// Zeros returns the offsets of the clear bits instead of the set bits.
+	Zeros bool
+}
+
+// BitRangeIntArray returns the offsets of the set bits of key in the byte
+// range [start, end], in ascending order. The range is read as in BITCOUNT.
+// cmd: BITRANGEINTARRAY key start end
+// Introduced with Redis 8.12
+func (c cmdable) BitRangeIntArray(ctx context.Context, key string, start, end int64) *IntSliceCmd {
+	return c.BitRangeIntArrayWithOptions(ctx, key, start, end, nil)
+}
+
+// BitRangeIntArrayWithOptions is BitRangeIntArray with a unit, a limit and
+// the ZEROS flag. opts may be nil.
+// cmd: BITRANGEINTARRAY key start end [BYTE|BIT] [LIMIT count] [ZEROS]
+// Introduced with Redis 8.12
+func (c cmdable) BitRangeIntArrayWithOptions(ctx context.Context, key string, start, end int64, opts *BitRangeIntArrayOptions) *IntSliceCmd {
+	args := make([]any, 4, 8)
+	args[0] = "bitrangeintarray"
+	args[1] = key
+	args[2] = start
+	args[3] = end
+	if opts != nil {
+		if opts.Unit != "" {
+			args = append(args, opts.Unit)
+		}
+		if opts.Limit != nil {
+			args = append(args, "limit", *opts.Limit)
+		}
+		if opts.Zeros {
+			args = append(args, "zeros")
+		}
+	}
+	cmd := NewIntSliceCmd(ctx, args...)
 	_ = c(ctx, cmd)
 	return cmd
 }
@@ -150,7 +238,9 @@ func (c cmdable) BitFieldRO(ctx context.Context, key string, values ...interface
 	args[0] = "BITFIELD_RO"
 	args[1] = key
 	if len(values)%2 != 0 {
-		panic("BitFieldRO: invalid number of arguments, must be even")
+		c := NewIntSliceCmd(ctx)
+		c.SetErr(errors.New("BitFieldRO: invalid number of arguments, must be even"))
+		return c
 	}
 	for i := 0; i < len(values); i += 2 {
 		args = append(args, "GET", values[i], values[i+1])

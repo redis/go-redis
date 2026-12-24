@@ -325,14 +325,16 @@ func ExampleClient_query_em() {
 
 	fmt.Println(res5) // >>> OK
 
+	// REMOVE_START
+	waitForIndexedDocs(ctx, rdb, "idx:email", 1)
+	// REMOVE_END
+
 	res6, err := rdb.FTSearch(ctx, "idx:email",
 		"@email:{test\\@redis\\.com}",
 	).Result()
-
 	if err != nil {
 		panic(err)
 	}
-
 	fmt.Println(res6.Total) // >>> 1
 	// STEP_END
 

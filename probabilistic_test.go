@@ -15,11 +15,13 @@ var _ = Describe("Probabilistic commands", Label("probabilistic"), func() {
 	ctx := context.TODO()
 
 	setupRedisClient := func(protocolVersion int) *redis.Client {
-		return redis.NewClient(&redis.Options{
-			Addr:     "localhost:6379",
+		opt := &redis.Options{
+			Addr:     redisAddr,
 			DB:       0,
 			Protocol: protocolVersion,
-		})
+		}
+		applyREConnection(opt)
+		return redis.NewClient(opt)
 	}
 
 	protocols := []int{2, 3}
@@ -27,17 +29,24 @@ var _ = Describe("Probabilistic commands", Label("probabilistic"), func() {
 		protocol := protocol // capture loop variable for each context
 
 		Context(fmt.Sprintf("with protocol version %d", protocol), func() {
-			var client *redis.Client
+			var client redis.UniversalClient
+			var rawClient *redis.Client
+			var closeSubject func() error
 
 			BeforeEach(func() {
-				client = setupRedisClient(protocol)
-				Expect(client.FlushAll(ctx).Err()).NotTo(HaveOccurred())
+				rawClient = setupRedisClient(protocol)
+				client, closeSubject = newUniversalSubject(rawClient)
+				Expect(rawClient.FlushAll(ctx).Err()).NotTo(HaveOccurred())
 			})
 
 			AfterEach(func() {
 				if client != nil {
-					client.FlushDB(ctx)
-					client.Close()
+					// Flush through the SUBJECT: ordered after queued writes
+					// (see json_test.go); awaiting Err() forces it to execute, and
+					// both steps are asserted so a failed teardown cannot silently
+					// leak state into later specs.
+					Expect(client.FlushDB(ctx).Err()).NotTo(HaveOccurred())
+					Expect(closeSubject()).NotTo(HaveOccurred())
 				}
 			})
 
@@ -215,8 +224,15 @@ var _ = Describe("Probabilistic commands", Label("probabilistic"), func() {
 					err := client.BFReserveNonScaling(ctx, "testbfns1", 0.001, 1000).Err()
 					Expect(err).NotTo(HaveOccurred())
 
-					_, err = client.BFInfo(ctx, "testbfns1").Result()
-					Expect(err).To(HaveOccurred())
+					// A non-scaling filter has no expansion rate.
+					result, err := client.BFInfo(ctx, "testbfns1").Result()
+					Expect(err).NotTo(HaveOccurred())
+					Expect(result.Capacity).To(BeEquivalentTo(int64(1000)))
+					Expect(result.ExpansionRate).To(BeEquivalentTo(int64(0)))
+
+					result, err = client.BFInfoExpansion(ctx, "testbfns1").Result()
+					Expect(err).NotTo(HaveOccurred())
+					Expect(result.ExpansionRate).To(BeEquivalentTo(int64(0)))
 				})
 
 				It("should BFScanDump and BFLoadChunk", Label("bloom", "bfscandump", "bfloadchunk"), func() {
@@ -241,7 +257,11 @@ var _ = Describe("Probabilistic commands", Label("probabilistic"), func() {
 						client.BFLoadChunk(ctx, "testbfsd1", e.Iter, e.Data)
 					}
 					infAfter := client.BFInfoSize(ctx, "testbfsd1")
-					Expect(infBefore).To(BeEquivalentTo(infAfter))
+					// Compare values, not command structs: on the async
+					// autopipeline face each command carries its own batch
+					// pointer, so struct equality is always false there (and
+					// Val() awaits the result).
+					Expect(infBefore.Val()).To(BeEquivalentTo(infAfter.Val()))
 				})
 
 				It("should BFReserveWithArgs", Label("bloom", "bfreserveargs"), func() {
@@ -298,7 +318,7 @@ var _ = Describe("Probabilistic commands", Label("probabilistic"), func() {
 				})
 
 				It("should CFCount", Label("cuckoo", "cfcount"), func() {
-					err := client.CFAdd(ctx, "testcf1", "item1").Err()
+					client.CFAdd(ctx, "testcf1", "item1")
 					cnt, err := client.CFCount(ctx, "testcf1", "item1").Result()
 					Expect(err).NotTo(HaveOccurred())
 					Expect(cnt).To(BeEquivalentTo(int64(1)))
@@ -309,6 +329,34 @@ var _ = Describe("Probabilistic commands", Label("probabilistic"), func() {
 					cnt, err = client.CFCount(ctx, "testcf1", "item1").Result()
 					Expect(err).NotTo(HaveOccurred())
 					Expect(cnt).To(BeEquivalentTo(int64(2)))
+				})
+
+				It("should CFCompact", Label("cuckoo", "cfcompact"), func() {
+					err := client.CFReserveWithArgs(ctx, "testcf1", &redis.CFReserveOptions{
+						Capacity:   2,
+						BucketSize: 1,
+						Expansion:  1,
+					}).Err()
+					Expect(err).NotTo(HaveOccurred())
+					for i := 0; i < 8; i++ {
+						Expect(client.CFAdd(ctx, "testcf1", fmt.Sprintf("item%d", i)).Err()).NotTo(HaveOccurred())
+					}
+					for i := 0; i < 6; i++ {
+						Expect(client.CFDel(ctx, "testcf1", fmt.Sprintf("item%d", i)).Err()).NotTo(HaveOccurred())
+					}
+
+					res, err := client.CFCompact(ctx, "testcf1").Result()
+					Expect(err).NotTo(HaveOccurred())
+					Expect(res).To(Equal("OK"))
+
+					for i := 6; i < 8; i++ {
+						exists, err := client.CFExists(ctx, "testcf1", fmt.Sprintf("item%d", i)).Result()
+						Expect(err).NotTo(HaveOccurred())
+						Expect(exists).To(BeTrue())
+					}
+
+					err = client.CFCompact(ctx, "nosuchcf").Err()
+					Expect(err).To(HaveOccurred())
 				})
 
 				It("should CFDel and CFExists", Label("cuckoo", "cfdel", "cfexists"), func() {
@@ -366,7 +414,8 @@ var _ = Describe("Probabilistic commands", Label("probabilistic"), func() {
 						client.CFLoadChunk(ctx, "testcfsd1", e.Iter, e.Data)
 					}
 					infAfter := client.CFInfo(ctx, "testcfsd1")
-					Expect(infBefore).To(BeEquivalentTo(infAfter))
+					// Compare values, not command structs (see BFScanDump above).
+					Expect(infBefore.Val()).To(BeEquivalentTo(infAfter.Val()))
 				})
 
 				It("should CFInfo and CFReserveWithArgs", Label("cuckoo", "cfinfo", "cfreserveargs"), func() {
@@ -394,7 +443,7 @@ var _ = Describe("Probabilistic commands", Label("probabilistic"), func() {
 						NoCreate: true,
 					}
 
-					result, err := client.CFInsert(ctx, "testcf1", args, "item1", "item2", "item3").Result()
+					_, err := client.CFInsert(ctx, "testcf1", args, "item1", "item2", "item3").Result()
 					Expect(err).To(HaveOccurred())
 
 					args = &redis.CFInsertOptions{
@@ -402,7 +451,7 @@ var _ = Describe("Probabilistic commands", Label("probabilistic"), func() {
 						NoCreate: false,
 					}
 
-					result, err = client.CFInsert(ctx, "testcf1", args, "item1", "item2", "item3").Result()
+					result, err := client.CFInsert(ctx, "testcf1", args, "item1", "item2", "item3").Result()
 					Expect(err).NotTo(HaveOccurred())
 					Expect(len(result)).To(BeEquivalentTo(3))
 				})
@@ -468,6 +517,17 @@ var _ = Describe("Probabilistic commands", Label("probabilistic"), func() {
 					Expect(info.Depth).To(BeEquivalentTo(int64(10)))
 				})
 
+				It("should report CMSInfo cell size", Label("cms", "cmsinfo"), func() {
+					SkipBeforeRedisVersion("8.11", "CMS.INFO reports cell_size since Redis 8.12 (8.11 pre-release)")
+
+					err := client.CMSInitByDim(ctx, "testcms1", 5, 10).Err()
+					Expect(err).NotTo(HaveOccurred())
+
+					info, err := client.CMSInfo(ctx, "testcms1").Result()
+					Expect(err).NotTo(HaveOccurred())
+					Expect(info.CellSize).To(BeEquivalentTo(int64(4)))
+				})
+
 				It("should CMSInitByProb", Label("cms", "cmsinitbyprob"), func() {
 					err := client.CMSInitByProb(ctx, "testcms1", 0.002, 0.01).Err()
 					Expect(err).NotTo(HaveOccurred())
@@ -475,6 +535,43 @@ var _ = Describe("Probabilistic commands", Label("probabilistic"), func() {
 					info, err := client.CMSInfo(ctx, "testcms1").Result()
 					Expect(err).NotTo(HaveOccurred())
 					Expect(info).To(BeAssignableToTypeOf(redis.CMSInfo{}))
+				})
+
+				It("should CMSInitByDimCellSize", Label("cms", "cmsinitbydim", "cmsinfo"), func() {
+					SkipBeforeRedisVersion("8.12", "CMS.INITBYDIM CELL_SIZE since Redis 8.12")
+
+					err := client.CMSInitByDimCellSize(ctx, "testcms1", 5, 10, 8).Err()
+					Expect(err).NotTo(HaveOccurred())
+
+					info, err := client.CMSInfo(ctx, "testcms1").Result()
+					Expect(err).NotTo(HaveOccurred())
+					Expect(info.Width).To(BeEquivalentTo(int64(5)))
+					Expect(info.Depth).To(BeEquivalentTo(int64(10)))
+					Expect(info.CellSize).To(BeEquivalentTo(int64(8)))
+				})
+
+				It("should CMSInitByProbCellSize", Label("cms", "cmsinitbyprob", "cmsinfo"), func() {
+					SkipBeforeRedisVersion("8.12", "CMS.INITBYPROB CELL_SIZE since Redis 8.12")
+
+					err := client.CMSInitByProbCellSize(ctx, "testcms1", 0.002, 0.01, 2).Err()
+					Expect(err).NotTo(HaveOccurred())
+
+					info, err := client.CMSInfo(ctx, "testcms1").Result()
+					Expect(err).NotTo(HaveOccurred())
+					Expect(info).To(BeAssignableToTypeOf(redis.CMSInfo{}))
+					Expect(info.CellSize).To(BeEquivalentTo(int64(2)))
+				})
+
+				It("should reject invalid cell size without calling the server", Label("cms", "cmsinitbydim", "cmsinitbyprob"), func() {
+					err := client.CMSInitByDimCellSize(ctx, "testcms1", 5, 10, 3).Err()
+					Expect(err).To(MatchError("redis: invalid cell size (must be 1, 2, 4 or 8)"))
+
+					err = client.CMSInitByProbCellSize(ctx, "testcms1", 0.002, 0.01, 0).Err()
+					Expect(err).To(MatchError("redis: invalid cell size (must be 1, 2, 4 or 8)"))
+
+					exists, err := client.Exists(ctx, "testcms1").Result()
+					Expect(err).NotTo(HaveOccurred())
+					Expect(exists).To(BeEquivalentTo(int64(0)))
 				})
 
 				It("should CMSMerge, CMSMergeWithWeight and CMSQuery", Label("cms", "cmsmerge", "cmsquery", "NonRedisEnterprise"), func() {

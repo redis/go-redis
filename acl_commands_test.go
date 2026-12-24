@@ -92,6 +92,76 @@ var _ = Describe("ACL user commands", Label("NonRedisEnterprise"), func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res).To(HaveLen(1))
 		Expect(res[0]).To(ContainSubstring("default"))
+
+		res, err = client.ACLUsers(ctx).Result()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(HaveLen(1))
+		Expect(res[0]).To(Equal("default"))
+
+		res1, err := client.ACLWhoAmI(ctx).Result()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res1).To(Equal("default"))
+	})
+
+	It("gets a user", func() {
+		SkipBeforeRedisVersion("7.0", "the selectors of ACL GETUSER require Redis 7.0+")
+
+		Expect(client.ACLSetUser(ctx, TestUserName,
+			"on", ">secret", "~app:*", "&news", "+get", "(~tmp:* +set)").Err()).NotTo(HaveOccurred())
+
+		user, err := client.ACLGetUser(ctx, TestUserName).Result()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(user.Flags).To(ContainElement("on"))
+		Expect(user.Passwords).To(HaveLen(1))
+		Expect(user.Commands).To(Equal("-@all +get"))
+		Expect(user.Keys).To(Equal("~app:*"))
+		Expect(user.Channels).To(Equal("&news"))
+		Expect(user.Selectors).To(Equal([]redis.ACLSelector{{Commands: "-@all +set", Keys: "~tmp:*"}}))
+
+		_, err = client.ACLGetUser(ctx, "no-such-user").Result()
+		Expect(err).To(Equal(redis.Nil))
+	})
+
+	It("gen password", func() {
+		password, err := client.ACLGenPass(ctx, 0).Result()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(password).NotTo(BeEmpty())
+	})
+
+	It("should authenticate a nopass user with only a username", func() {
+		add, err := client.ACLSetUser(ctx, TestUserName, "on", "nopass", "+acl").Result()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(add).To(Equal("OK"))
+
+		for _, protocol := range []int{3, 2} {
+			for _, authEmptyPassword := range []bool{false, true} {
+				opt := redisOptions()
+				opt.Username = TestUserName
+				opt.Password = ""
+				opt.Protocol = protocol
+				opt.AuthEmptyPassword = authEmptyPassword
+				userClient := redis.NewClient(opt)
+
+				whoami, err := userClient.ACLWhoAmI(ctx).Result()
+				Expect(userClient.Close()).NotTo(HaveOccurred())
+				Expect(err).NotTo(HaveOccurred())
+				// By default a username without a password sends no AUTH.
+				want := "default"
+				if authEmptyPassword {
+					want = TestUserName
+				}
+				Expect(whoami).To(Equal(want),
+					"protocol %d, AuthEmptyPassword %t", protocol, authEmptyPassword)
+			}
+		}
+	})
+
+	It("gen password with length", func() {
+		bit := 128
+		password, err := client.ACLGenPass(ctx, bit).Result()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(password).NotTo(BeEmpty())
+		Expect(len(password)).To(Equal(bit / 4))
 	})
 
 	It("setuser and deluser", func() {
@@ -242,7 +312,7 @@ var _ = Describe("ACL permissions", Label("NonRedisEnterprise"), func() {
 	})
 
 	It("set permissions for module commands", func() {
-		SkipBeforeRedisVersion(8, "permissions for modules are supported for Redis Version >=8")
+		SkipBeforeRedisVersion("8", "permissions for modules are supported for Redis Version >=8")
 		Expect(client.FlushDB(ctx).Err()).NotTo(HaveOccurred())
 		val, err := client.FTCreate(ctx, "txt", &redis.FTCreateOptions{}, &redis.FieldSchema{FieldName: "txt", FieldType: redis.SearchFieldTypeText}).Result()
 		Expect(err).NotTo(HaveOccurred())
@@ -283,7 +353,7 @@ var _ = Describe("ACL permissions", Label("NonRedisEnterprise"), func() {
 
 		// no perm for dropindex
 		err = c.FTDropIndex(ctx, "txt").Err()
-		Expect(err).ToNot(BeEmpty())
+		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("NOPERM"))
 
 		// json set and get have perm
@@ -292,7 +362,7 @@ var _ = Describe("ACL permissions", Label("NonRedisEnterprise"), func() {
 
 		// no perm for json clear
 		err = c.JSONClear(ctx, "foo", "$").Err()
-		Expect(err).ToNot(BeEmpty())
+		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("NOPERM"))
 
 		// perm for reserve
@@ -300,7 +370,7 @@ var _ = Describe("ACL permissions", Label("NonRedisEnterprise"), func() {
 
 		// no perm for info
 		err = c.BFInfo(ctx, "bloom").Err()
-		Expect(err).ToNot(BeEmpty())
+		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("NOPERM"))
 
 		// perm for cf.reserve
@@ -315,14 +385,14 @@ var _ = Describe("ACL permissions", Label("NonRedisEnterprise"), func() {
 		Expect(c.TSCreate(ctx, "tsts").Err()).NotTo(HaveOccurred())
 		// noperm for ts.info
 		err = c.TSInfo(ctx, "tsts").Err()
-		Expect(err).ToNot(BeEmpty())
+		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("NOPERM"))
 
 		Expect(client.FlushDB(ctx).Err()).NotTo(HaveOccurred())
 	})
 
 	It("set permissions for module categories", func() {
-		SkipBeforeRedisVersion(8, "permissions for modules are supported for Redis Version >=8")
+		SkipBeforeRedisVersion("8", "permissions for modules are supported for Redis Version >=8")
 		Expect(client.FlushDB(ctx).Err()).NotTo(HaveOccurred())
 		val, err := client.FTCreate(ctx, "txt", &redis.FTCreateOptions{}, &redis.FieldSchema{FieldName: "txt", FieldType: redis.SearchFieldTypeText}).Result()
 		Expect(err).NotTo(HaveOccurred())
@@ -419,7 +489,7 @@ var _ = Describe("ACL Categories", func() {
 	})
 
 	It("lists acl categories and subcategories with Modules", func() {
-		SkipBeforeRedisVersion(8, "modules are included in acl for redis version >= 8")
+		SkipBeforeRedisVersion("8", "modules are included in acl for redis version >= 8")
 		aclTestCase := map[string]string{
 			"search":     "FT.CREATE",
 			"bloom":      "bf.add",
