@@ -208,7 +208,7 @@ func (w *Writer) WriteArg(v interface{}) error {
 		}
 		return w.int(v.Nanoseconds())
 	case encoding.BinaryMarshaler:
-		if isNilPointer(v) {
+		if isNilValueMarshaler(v) {
 			return w.string("")
 		}
 		b, err := v.MarshalBinary()
@@ -274,10 +274,19 @@ func (w *Writer) crlf() error {
 	return w.WriteByte('\n')
 }
 
-// isNilPointer reports whether v is a nil pointer. A nil pointer whose type
-// implements encoding.BinaryMarshaler with a value receiver reaches the
-// BinaryMarshaler case in WriteArg, and calling the method on it panics.
-func isNilPointer(v interface{}) bool {
+var binaryMarshalerType = reflect.TypeOf((*encoding.BinaryMarshaler)(nil)).Elem()
+
+// isNilValueMarshaler reports whether v is a nil pointer whose MarshalBinary
+// method comes from the value type. Calling that method dereferences the nil
+// pointer and panics, so WriteArg replaces it with an empty string.
+//
+// A nil pointer whose own pointer-receiver method implements the interface is
+// not reported. That method can handle nil on purpose, for example to encode
+// JSON null, and it must keep running as it did before.
+func isNilValueMarshaler(v interface{}) bool {
 	rv := reflect.ValueOf(v)
-	return rv.Kind() == reflect.Pointer && rv.IsNil()
+	if rv.Kind() != reflect.Pointer || !rv.IsNil() {
+		return false
+	}
+	return rv.Type().Elem().Implements(binaryMarshalerType)
 }
