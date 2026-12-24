@@ -7,6 +7,8 @@ import (
 
 type pipelineExecer func(context.Context, []Cmder) error
 
+var errPipelinedScanPage = errors.New("redis: cannot iterate past the first page of a pipelined SCAN command, run it outside the pipeline")
+
 // Pipeliner is a mechanism to realise Redis Pipeline technique.
 //
 // Pipelining is a technique to extremely speed up processing by packing
@@ -60,8 +62,23 @@ type Pipeline struct {
 }
 
 func (c *Pipeline) init() {
-	c.cmdable = c.Process
+	c.cmdable = c.queue
 	c.statefulCmdable = c.Process
+}
+
+// queue is what the command methods of a Pipeline call.
+func (c *Pipeline) queue(ctx context.Context, cmd Cmder) error {
+	// ScanIterator fetches later pages through scan.process. Queuing them would
+	// never send them, and the iterator would repeat the first page forever.
+	if scan, ok := cmd.(*ScanCmd); ok {
+		scan.process = failPipelinedScanPage
+	}
+	return c.Process(ctx, cmd)
+}
+
+func failPipelinedScanPage(_ context.Context, cmd Cmder) error {
+	cmd.SetErr(errPipelinedScanPage)
+	return errPipelinedScanPage
 }
 
 // Len returns the number of queued commands.
