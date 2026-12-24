@@ -308,6 +308,7 @@ func addMetricsHook(rdb *redis.Client, conf *config) error {
 		createTime: createTime,
 		useTime:    useTime,
 		attrs:      conf.attrs,
+		attrsFunc:  conf.attrsFunc,
 	})
 	return nil
 }
@@ -316,6 +317,7 @@ type metricsHook struct {
 	createTime metric.Float64Histogram
 	useTime    metric.Float64Histogram
 	attrs      []attribute.KeyValue
+	attrsFunc  func(context.Context, []redis.Cmder) []attribute.KeyValue
 }
 
 var _ redis.Hook = (*metricsHook)(nil)
@@ -346,7 +348,13 @@ func (mh *metricsHook) ProcessHook(hook redis.ProcessHook) redis.ProcessHook {
 
 		dur := time.Since(start)
 
-		attrs := make([]attribute.KeyValue, 0, len(mh.attrs)+3)
+		var customAttrs []attribute.KeyValue
+		if mh.attrsFunc != nil {
+			customAttrs = mh.attrsFunc(ctx, []redis.Cmder{cmd})
+		}
+
+		attrs := make([]attribute.KeyValue, 0, len(mh.attrs)+len(customAttrs)+3)
+		attrs = append(attrs, customAttrs...)
 		attrs = append(attrs, mh.attrs...)
 		attrs = append(attrs, attribute.String("type", "command"))
 		attrs = append(attrs, statusAttr(err))
@@ -368,7 +376,13 @@ func (mh *metricsHook) ProcessPipelineHook(
 
 		dur := time.Since(start)
 
-		attrs := make([]attribute.KeyValue, 0, len(mh.attrs)+3)
+		var customAttrs []attribute.KeyValue
+		if mh.attrsFunc != nil {
+			customAttrs = mh.attrsFunc(ctx, cmds)
+		}
+
+		attrs := make([]attribute.KeyValue, 0, len(mh.attrs)+len(customAttrs)+3)
+		attrs = append(attrs, customAttrs...)
 		attrs = append(attrs, mh.attrs...)
 		attrs = append(attrs, attribute.String("type", "pipeline"))
 		reportErr := pipelineTelemetryError(err, cmds)

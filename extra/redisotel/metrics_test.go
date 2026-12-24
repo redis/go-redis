@@ -10,8 +10,10 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	semconv "go.opentelemetry.io/otel/semconv/v1.24.0"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -256,4 +258,138 @@ func Test_poolStatsAttrs_race(t *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+func TestMetricsHook_CustomAttributes(t *testing.T) {
+	ctxKey := struct{}{}
+	customAttrFn := func(ctx context.Context, cmds []redis.Cmder) []attribute.KeyValue {
+		var attrs []attribute.KeyValue
+		if val, ok := ctx.Value(ctxKey).(string); ok {
+			attrs = append(attrs, attribute.String("custom", val))
+		}
+		if len(cmds) == 1 {
+			attrs = append(attrs, attribute.String("command", cmds[0].Name()))
+		} else if len(cmds) > 1 {
+			attrs = append(attrs, attribute.Int("pipeline.len", len(cmds)))
+		}
+		return attrs
+	}
+
+	tests := []struct {
+		name      string
+		attrsFunc func(context.Context, []redis.Cmder) []attribute.KeyValue
+		pipeline  bool
+		wantAttrs []attribute.KeyValue
+	}{
+		{
+			name:      "process hook with custom attributes",
+			attrsFunc: customAttrFn,
+			wantAttrs: []attribute.KeyValue{
+				semconv.DBSystemRedis,
+				attribute.String("type", "command"),
+				attribute.String("status", "ok"),
+				attribute.String("error_type", "none"),
+				attribute.String("custom", "value"),
+				attribute.String("command", "ping"),
+			},
+		},
+		{
+			name:      "pipeline hook with custom attributes",
+			attrsFunc: customAttrFn,
+			pipeline:  true,
+			wantAttrs: []attribute.KeyValue{
+				semconv.DBSystemRedis,
+				attribute.String("type", "pipeline"),
+				attribute.String("status", "ok"),
+				attribute.String("error_type", "none"),
+				attribute.String("custom", "value"),
+				attribute.Int("pipeline.len", 2),
+			},
+		},
+		{
+			name:      "nil attributes func",
+			attrsFunc: nil,
+			wantAttrs: []attribute.KeyValue{
+				semconv.DBSystemRedis,
+				attribute.String("type", "command"),
+				attribute.String("status", "ok"),
+				attribute.String("error_type", "none"),
+			},
+		},
+		{
+			name: "built-in attributes take precedence",
+			attrsFunc: func(ctx context.Context, cmds []redis.Cmder) []attribute.KeyValue {
+				return []attribute.KeyValue{
+					semconv.DBSystemKey.String("override"),
+					attribute.String("status", "override"),
+					attribute.String("custom", "value"),
+				}
+			},
+			wantAttrs: []attribute.KeyValue{
+				semconv.DBSystemRedis,
+				attribute.String("type", "command"),
+				attribute.String("status", "ok"),
+				attribute.String("error_type", "none"),
+				attribute.String("custom", "value"),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := sdkmetric.NewManualReader()
+			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+			t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+
+			conf := newConfig(WithAttributesFunc(tt.attrsFunc))
+			meter := mp.Meter(instrumName)
+			useTime, err := meter.Float64Histogram(
+				"db.client.connections.use_time",
+				metric.WithDescription("The time between borrowing a connection and returning it to the pool."),
+				metric.WithUnit("ms"),
+			)
+			if err != nil {
+				t.Fatalf("Float64Histogram: %v", err)
+			}
+
+			mh := &metricsHook{
+				useTime:   useTime,
+				attrs:     conf.attrs,
+				attrsFunc: conf.attrsFunc,
+			}
+
+			ctx := context.WithValue(context.Background(), ctxKey, "value")
+			if tt.pipeline {
+				fn := mh.ProcessPipelineHook(func(ctx context.Context, cmds []redis.Cmder) error {
+					return nil
+				})
+				if err := fn(ctx, []redis.Cmder{redis.NewCmd(ctx, "ping"), redis.NewCmd(ctx, "get", "k")}); err != nil {
+					t.Fatalf("ProcessPipelineHook: %v", err)
+				}
+			} else {
+				fn := mh.ProcessHook(func(ctx context.Context, cmd redis.Cmder) error {
+					return nil
+				})
+				if err := fn(ctx, redis.NewCmd(ctx, "ping")); err != nil {
+					t.Fatalf("ProcessHook: %v", err)
+				}
+			}
+
+			var rm metricdata.ResourceMetrics
+			if err := reader.Collect(context.Background(), &rm); err != nil {
+				t.Fatalf("Collect: %v", err)
+			}
+			if len(rm.ScopeMetrics) != 1 || len(rm.ScopeMetrics[0].Metrics) != 1 {
+				t.Fatalf("unexpected metrics collected: %+v", rm.ScopeMetrics)
+			}
+			hist, ok := rm.ScopeMetrics[0].Metrics[0].Data.(metricdata.Histogram[float64])
+			if !ok || len(hist.DataPoints) != 1 {
+				t.Fatalf("unexpected histogram data: %#v", rm.ScopeMetrics[0].Metrics[0].Data)
+			}
+			wantSet := attribute.NewSet(tt.wantAttrs...)
+			if !hist.DataPoints[0].Attributes.Equals(&wantSet) {
+				t.Errorf("attributes = %v, want %v", hist.DataPoints[0].Attributes, wantSet)
+			}
+		})
+	}
 }

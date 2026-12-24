@@ -1,6 +1,7 @@
 package redisotel
 
 import (
+	"context"
 	"strings"
 
 	"github.com/redis/go-redis/v9"
@@ -14,8 +15,9 @@ import (
 type config struct {
 	// Common options.
 
-	dbSystem string
-	attrs    []attribute.KeyValue
+	dbSystem  string
+	attrs     []attribute.KeyValue
+	attrsFunc func(context.Context, []redis.Cmder) []attribute.KeyValue
 
 	// Tracing options.
 
@@ -69,8 +71,9 @@ func (fn option) metrics() {}
 
 func newConfig(opts ...baseOption) *config {
 	conf := &config{
-		dbSystem: "redis",
-		attrs:    []attribute.KeyValue{},
+		dbSystem:  "redis",
+		attrs:     []attribute.KeyValue{},
+		attrsFunc: func(ctx context.Context, cmds []redis.Cmder) []attribute.KeyValue { return []attribute.KeyValue{} },
 
 		tp:            otel.GetTracerProvider(),
 		mp:            otel.GetMeterProvider(),
@@ -106,6 +109,17 @@ func WithDBSystem(dbSystem string) Option {
 func WithAttributes(attrs ...attribute.KeyValue) Option {
 	return option(func(conf *config) {
 		conf.attrs = append(conf.attrs, attrs...)
+	})
+}
+
+// WithAttributesFunc takes a function that returns additional attributes to be added
+// using the context and executed command(s).
+// For single commands, cmds contains that single command; for pipelines, it contains all commands in the pipeline.
+// Built-in and static attributes take precedence if a returned attribute uses the same key.
+// This is executed only in ProcessPipelineHook and ProcessHook.
+func WithAttributesFunc(f func(ctx context.Context, cmds []redis.Cmder) []attribute.KeyValue) Option {
+	return option(func(conf *config) {
+		conf.attrsFunc = f
 	})
 }
 

@@ -397,12 +397,27 @@ func TestTracingHook_DialHook(t *testing.T) {
 	}
 }
 
+func customAttrFn(ctx context.Context, cmds []redis.Cmder) []attribute.KeyValue {
+	attributes := make([]attribute.KeyValue, 0)
+
+	if method, ok := ctx.Value(semconv.RPCMethodKey).(string); ok {
+		attributes = append(attributes, semconv.RPCMethodKey.String(method))
+	}
+	if len(cmds) == 1 {
+		attributes = append(attributes, attribute.String("redis.command", cmds[0].Name()))
+	} else if len(cmds) > 1 {
+		attributes = append(attributes, attribute.Int("redis.pipeline.size", len(cmds)))
+	}
+
+	return attributes
+}
 func TestTracingHook_ProcessHook(t *testing.T) {
 	imsb := tracetest.NewInMemoryExporter()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(imsb))
 	hook := newTracingHook(
 		"redis://localhost:6379",
 		WithTracerProvider(provider),
+		WithAttributesFunc(customAttrFn),
 	)
 
 	tests := []struct {
@@ -421,7 +436,9 @@ func TestTracingHook_ProcessHook(t *testing.T) {
 			processHook := hook.ProcessHook(func(ctx context.Context, cmd redis.Cmder) error {
 				return tt.errTest
 			})
-			assertEqual(t, tt.errTest, processHook(context.Background(), cmd))
+
+			ctx := context.WithValue(context.Background(), semconv.RPCMethodKey, "ping")
+			assertEqual(t, tt.errTest, processHook(ctx, cmd))
 			assertEqual(t, 1, len(imsb.GetSpans()))
 
 			spanData := imsb.GetSpans()[0]
@@ -431,6 +448,9 @@ func TestTracingHook_ProcessHook(t *testing.T) {
 			assertAttributeContains(t, spanData.Attributes, semconv.DBSystemRedis)
 			assertAttributeContains(t, spanData.Attributes, semconv.DBConnectionStringKey.String("redis://localhost:6379"))
 			assertAttributeContains(t, spanData.Attributes, semconv.DBStatementKey.String("ping"))
+			// check for custom attribute
+			assertAttributeContains(t, spanData.Attributes, semconv.RPCMethodKey.String("ping"))
+			assertAttributeContains(t, spanData.Attributes, attribute.String("redis.command", "ping"))
 
 			if tt.errTest == nil {
 				assertEqual(t, 0, len(spanData.Events))
@@ -454,6 +474,7 @@ func TestTracingHook_ProcessPipelineHook(t *testing.T) {
 	hook := newTracingHook(
 		"redis://localhost:6379",
 		WithTracerProvider(provider),
+		WithAttributesFunc(customAttrFn),
 	)
 
 	tests := []struct {
@@ -485,6 +506,7 @@ func TestTracingHook_ProcessPipelineHook(t *testing.T) {
 			assertAttributeContains(t, spanData.Attributes, semconv.DBSystemRedis)
 			assertAttributeContains(t, spanData.Attributes, semconv.DBConnectionStringKey.String("redis://localhost:6379"))
 			assertAttributeContains(t, spanData.Attributes, semconv.DBStatementKey.String("ping\nping"))
+			assertAttributeContains(t, spanData.Attributes, attribute.Int("redis.pipeline.size", 2))
 
 			if tt.errTest == nil {
 				assertEqual(t, 0, len(spanData.Events))
@@ -768,6 +790,34 @@ func TestInstrumentTracingClusterNodeAttributes(t *testing.T) {
 		}
 	}
 	assertEqual(t, 2, len(hosts))
+}
+
+func TestTracingHook_CustomAttributesPrecedence(t *testing.T) {
+	imsb := tracetest.NewInMemoryExporter()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(imsb))
+	hook := newTracingHook(
+		"redis://localhost:6379",
+		WithTracerProvider(provider),
+		WithAttributesFunc(func(ctx context.Context, cmds []redis.Cmder) []attribute.KeyValue {
+			return []attribute.KeyValue{
+				semconv.DBSystemKey.String("override"),
+				semconv.DBStatementKey.String("override"),
+				attribute.String("custom", "value"),
+			}
+		}),
+	)
+
+	cmd := redis.NewCmd(context.Background(), "ping")
+	processHook := hook.ProcessHook(func(ctx context.Context, cmd redis.Cmder) error {
+		return nil
+	})
+	assertEqual(t, nil, processHook(context.Background(), cmd))
+	assertEqual(t, 1, len(imsb.GetSpans()))
+
+	spanData := imsb.GetSpans()[0]
+	assertAttributeContains(t, spanData.Attributes, semconv.DBSystemRedis)
+	assertAttributeContains(t, spanData.Attributes, semconv.DBStatementKey.String("ping"))
+	assertAttributeContains(t, spanData.Attributes, attribute.String("custom", "value"))
 }
 
 func assertEqual(t *testing.T, expected, actual interface{}) {

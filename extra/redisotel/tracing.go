@@ -121,6 +121,11 @@ func (th *tracingHook) ProcessHook(hook redis.ProcessHook) redis.ProcessHook {
 			return hook(ctx, cmd)
 		}
 
+		var customAttrs []attribute.KeyValue
+		if th.conf.attrsFunc != nil {
+			customAttrs = th.conf.attrsFunc(ctx, []redis.Cmder{cmd})
+		}
+
 		attrs := make([]attribute.KeyValue, 0, 8)
 		if th.conf.callerEnabled {
 			fn, file, line := funcFileLine("github.com/redis/go-redis")
@@ -136,7 +141,14 @@ func (th *tracingHook) ProcessHook(hook redis.ProcessHook) redis.ProcessHook {
 			attrs = append(attrs, semconv.DBStatement(cmdString))
 		}
 
-		opts := th.spanOpts
+		var opts []trace.SpanStartOption
+		if len(customAttrs) > 0 {
+			opts = make([]trace.SpanStartOption, 0, len(th.spanOpts)+2)
+			opts = append(opts, trace.WithAttributes(customAttrs...))
+			opts = append(opts, th.spanOpts...)
+		} else {
+			opts = th.spanOpts
+		}
 		opts = append(opts, trace.WithAttributes(attrs...))
 
 		ctx, span := th.conf.tracer.Start(ctx, cmd.FullName(), opts...)
@@ -159,6 +171,11 @@ func (th *tracingHook) ProcessPipelineHook(
 			return hook(ctx, cmds)
 		}
 
+		var customAttrs []attribute.KeyValue
+		if th.conf.attrsFunc != nil {
+			customAttrs = th.conf.attrsFunc(ctx, cmds)
+		}
+
 		attrs := make([]attribute.KeyValue, 0, 8)
 		attrs = append(attrs,
 			attribute.Int("db.redis.num_cmd", len(cmds)),
@@ -178,7 +195,14 @@ func (th *tracingHook) ProcessPipelineHook(
 			attrs = append(attrs, semconv.DBStatement(cmdsString))
 		}
 
-		opts := th.spanOpts
+		var opts []trace.SpanStartOption
+		if len(customAttrs) > 0 {
+			opts = make([]trace.SpanStartOption, 0, len(th.spanOpts)+2)
+			opts = append(opts, trace.WithAttributes(customAttrs...))
+			opts = append(opts, th.spanOpts...)
+		} else {
+			opts = th.spanOpts
+		}
 		opts = append(opts, trace.WithAttributes(attrs...))
 
 		ctx, span := th.conf.tracer.Start(ctx, "redis.pipeline "+summary, opts...)
