@@ -317,7 +317,7 @@ type metricsHook struct {
 	createTime metric.Float64Histogram
 	useTime    metric.Float64Histogram
 	attrs      []attribute.KeyValue
-	attrsFunc  func(context.Context) []attribute.KeyValue
+	attrsFunc  func(context.Context, []redis.Cmder) []attribute.KeyValue
 }
 
 var _ redis.Hook = (*metricsHook)(nil)
@@ -350,7 +350,7 @@ func (mh *metricsHook) ProcessHook(hook redis.ProcessHook) redis.ProcessHook {
 
 		var customAttrs []attribute.KeyValue
 		if mh.attrsFunc != nil {
-			customAttrs = mh.attrsFunc(ctx)
+			customAttrs = mh.attrsFunc(ctx, []redis.Cmder{cmd})
 		}
 
 		attrs := make([]attribute.KeyValue, 0, len(mh.attrs)+len(customAttrs)+3)
@@ -378,7 +378,7 @@ func (mh *metricsHook) ProcessPipelineHook(
 
 		var customAttrs []attribute.KeyValue
 		if mh.attrsFunc != nil {
-			customAttrs = mh.attrsFunc(ctx)
+			customAttrs = mh.attrsFunc(ctx, cmds)
 		}
 
 		attrs := make([]attribute.KeyValue, 0, len(mh.attrs)+len(customAttrs)+3)

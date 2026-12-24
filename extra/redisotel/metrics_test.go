@@ -262,16 +262,22 @@ func Test_poolStatsAttrs_race(t *testing.T) {
 
 func TestMetricsHook_CustomAttributes(t *testing.T) {
 	ctxKey := struct{}{}
-	customAttrFn := func(ctx context.Context) []attribute.KeyValue {
+	customAttrFn := func(ctx context.Context, cmds []redis.Cmder) []attribute.KeyValue {
+		var attrs []attribute.KeyValue
 		if val, ok := ctx.Value(ctxKey).(string); ok {
-			return []attribute.KeyValue{attribute.String("custom", val)}
+			attrs = append(attrs, attribute.String("custom", val))
 		}
-		return nil
+		if len(cmds) == 1 {
+			attrs = append(attrs, attribute.String("command", cmds[0].Name()))
+		} else if len(cmds) > 1 {
+			attrs = append(attrs, attribute.Int("pipeline.len", len(cmds)))
+		}
+		return attrs
 	}
 
 	tests := []struct {
 		name      string
-		attrsFunc func(context.Context) []attribute.KeyValue
+		attrsFunc func(context.Context, []redis.Cmder) []attribute.KeyValue
 		pipeline  bool
 		wantAttrs []attribute.KeyValue
 	}{
@@ -284,6 +290,7 @@ func TestMetricsHook_CustomAttributes(t *testing.T) {
 				attribute.String("status", "ok"),
 				attribute.String("error_type", "none"),
 				attribute.String("custom", "value"),
+				attribute.String("command", "ping"),
 			},
 		},
 		{
@@ -296,6 +303,7 @@ func TestMetricsHook_CustomAttributes(t *testing.T) {
 				attribute.String("status", "ok"),
 				attribute.String("error_type", "none"),
 				attribute.String("custom", "value"),
+				attribute.Int("pipeline.len", 2),
 			},
 		},
 		{
@@ -338,7 +346,7 @@ func TestMetricsHook_CustomAttributes(t *testing.T) {
 				fn := mh.ProcessPipelineHook(func(ctx context.Context, cmds []redis.Cmder) error {
 					return nil
 				})
-				if err := fn(ctx, []redis.Cmder{redis.NewCmd(ctx, "ping")}); err != nil {
+				if err := fn(ctx, []redis.Cmder{redis.NewCmd(ctx, "ping"), redis.NewCmd(ctx, "get", "k")}); err != nil {
 					t.Fatalf("ProcessPipelineHook: %v", err)
 				}
 			} else {

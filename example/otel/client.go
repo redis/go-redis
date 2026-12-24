@@ -21,9 +21,8 @@ import (
 
 var tracer = otel.Tracer("github.com/redis/go-redis/example/otel")
 
-func customAttrFn(ctx context.Context) []attribute.KeyValue {
-
-	attributes := make([]attribute.KeyValue, 0)
+func customAttrFn(ctx context.Context, cmds []redis.Cmder) []attribute.KeyValue {
+	var attributes []attribute.KeyValue
 
 	if method, ok := ctx.Value(semconv.RPCMethodKey).(string); ok {
 		attributes = append(attributes, semconv.RPCMethodKey.String(method))
@@ -31,6 +30,7 @@ func customAttrFn(ctx context.Context) []attribute.KeyValue {
 
 	return attributes
 }
+
 func main() {
 	ctx := context.Background()
 
@@ -56,8 +56,7 @@ func main() {
 
 	for i := 0; i < 1e6; i++ {
 		ctx, rootSpan := tracer.Start(ctx, "handleRequest")
-		ctx = context.WithValue(ctx, semconv.RPCMethodKey, "handleRequest "+ strconv.Itoa(i))
-		
+		ctx = context.WithValue(ctx, semconv.RPCMethodKey, "handleRequest "+strconv.Itoa(i))
 		if err := handleRequest(ctx, rdb); err != nil {
 			rootSpan.RecordError(err)
 			rootSpan.SetStatus(codes.Error, err.Error())

@@ -33,6 +33,32 @@ See [example](../../example/otel) and
 [Monitoring Go Redis Performance and Errors](https://redis.uptrace.dev/guide/go-redis-monitoring.html)
 for details.
 
+## Custom attributes
+
+Use `WithAttributesFunc` to attach dynamic attributes to traces and metrics
+based on the request `context.Context` and the executed Redis command(s). It is
+called only in `ProcessHook` (with the single command) and `ProcessPipelineHook`
+(with all commands in the pipeline), not in `DialHook`.
+
+```go
+customAttrFn := func(ctx context.Context, cmds []redis.Cmder) []attribute.KeyValue {
+	var attrs []attribute.KeyValue
+
+	if method, ok := ctx.Value(myMethodKey).(string); ok {
+		attrs = append(attrs, attribute.String("rpc.method", method))
+	}
+
+	return attrs
+}
+
+if err := redisotel.InstrumentTracing(rdb, redisotel.WithAttributesFunc(customAttrFn)); err != nil {
+	panic(err)
+}
+if err := redisotel.InstrumentMetrics(rdb, redisotel.WithAttributesFunc(customAttrFn)); err != nil {
+	panic(err)
+}
+```
+
 ## Connection pool usage
 
 `db.client.connections.usage` reports open connections with `state="idle"` or

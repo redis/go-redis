@@ -123,7 +123,7 @@ func (th *tracingHook) ProcessHook(hook redis.ProcessHook) redis.ProcessHook {
 
 		var customAttrs []attribute.KeyValue
 		if th.conf.attrsFunc != nil {
-			customAttrs = th.conf.attrsFunc(ctx)
+			customAttrs = th.conf.attrsFunc(ctx, []redis.Cmder{cmd})
 		}
 
 		attrs := make([]attribute.KeyValue, 0, 8)
@@ -169,7 +169,7 @@ func (th *tracingHook) ProcessPipelineHook(
 
 		var customAttrs []attribute.KeyValue
 		if th.conf.attrsFunc != nil {
-			customAttrs = th.conf.attrsFunc(ctx)
+			customAttrs = th.conf.attrsFunc(ctx, cmds)
 		}
 
 		attrs := make([]attribute.KeyValue, 0, 8)

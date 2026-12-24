@@ -17,7 +17,7 @@ type config struct {
 
 	dbSystem  string
 	attrs     []attribute.KeyValue
-	attrsFunc func(context.Context) []attribute.KeyValue
+	attrsFunc func(context.Context, []redis.Cmder) []attribute.KeyValue
 
 	// Tracing options.
 
@@ -73,7 +73,7 @@ func newConfig(opts ...baseOption) *config {
 	conf := &config{
 		dbSystem:  "redis",
 		attrs:     []attribute.KeyValue{},
-		attrsFunc: func(ctx context.Context) []attribute.KeyValue { return []attribute.KeyValue{} },
+		attrsFunc: func(ctx context.Context, cmds []redis.Cmder) []attribute.KeyValue { return []attribute.KeyValue{} },
 
 		tp:            otel.GetTracerProvider(),
 		mp:            otel.GetMeterProvider(),
@@ -112,9 +112,11 @@ func WithAttributes(attrs ...attribute.KeyValue) Option {
 	})
 }
 
-// WithAttributesFunc takes a function that returns additional attributes to be added using the context.
-// This is executed only in ProcessPipelineHook and ProcessHook
-func WithAttributesFunc(f func(context.Context) []attribute.KeyValue) Option {
+// WithAttributesFunc takes a function that returns additional attributes to be added
+// using the context and executed command(s).
+// For single commands, cmds contains that single command; for pipelines, it contains all commands in the pipeline.
+// This is executed only in ProcessPipelineHook and ProcessHook.
+func WithAttributesFunc(f func(ctx context.Context, cmds []redis.Cmder) []attribute.KeyValue) Option {
 	return option(func(conf *config) {
 		conf.attrsFunc = f
 	})

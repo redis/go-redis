@@ -397,12 +397,16 @@ func TestTracingHook_DialHook(t *testing.T) {
 	}
 }
 
-func customAttrFn(ctx context.Context) []attribute.KeyValue {
-
+func customAttrFn(ctx context.Context, cmds []redis.Cmder) []attribute.KeyValue {
 	attributes := make([]attribute.KeyValue, 0)
 
 	if method, ok := ctx.Value(semconv.RPCMethodKey).(string); ok {
 		attributes = append(attributes, semconv.RPCMethodKey.String(method))
+	}
+	if len(cmds) == 1 {
+		attributes = append(attributes, attribute.String("redis.command", cmds[0].Name()))
+	} else if len(cmds) > 1 {
+		attributes = append(attributes, attribute.Int("redis.pipeline.size", len(cmds)))
 	}
 
 	return attributes
@@ -446,6 +450,7 @@ func TestTracingHook_ProcessHook(t *testing.T) {
 			assertAttributeContains(t, spanData.Attributes, semconv.DBStatementKey.String("ping"))
 			// check for custom attribute
 			assertAttributeContains(t, spanData.Attributes, semconv.RPCMethodKey.String("ping"))
+			assertAttributeContains(t, spanData.Attributes, attribute.String("redis.command", "ping"))
 
 			if tt.errTest == nil {
 				assertEqual(t, 0, len(spanData.Events))
@@ -469,6 +474,7 @@ func TestTracingHook_ProcessPipelineHook(t *testing.T) {
 	hook := newTracingHook(
 		"redis://localhost:6379",
 		WithTracerProvider(provider),
+		WithAttributesFunc(customAttrFn),
 	)
 
 	tests := []struct {
@@ -500,6 +506,7 @@ func TestTracingHook_ProcessPipelineHook(t *testing.T) {
 			assertAttributeContains(t, spanData.Attributes, semconv.DBSystemRedis)
 			assertAttributeContains(t, spanData.Attributes, semconv.DBConnectionStringKey.String("redis://localhost:6379"))
 			assertAttributeContains(t, spanData.Attributes, semconv.DBStatementKey.String("ping\nping"))
+			assertAttributeContains(t, spanData.Attributes, attribute.Int("redis.pipeline.size", 2))
 
 			if tt.errTest == nil {
 				assertEqual(t, 0, len(spanData.Events))
