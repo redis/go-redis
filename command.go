@@ -3169,9 +3169,13 @@ func (cmd *MapStringSliceInterfaceCmd) readReply(rd *proto.Reader) (err error) {
 			}
 		}
 	default:
-		// Any other reply type leaves the peeked frame unread. Returning nil
-		// here would put the connection back in the pool with those bytes
-		// buffered, so the next command reads them as its own reply.
+		// ReadLine consumes a server error or a null reply and returns it.
+		if _, err := rd.ReadLine(); err != nil {
+			return err
+		}
+		// Any other reply type may be left partly unread. Returning nil here
+		// would put the connection back in the pool with those bytes buffered,
+		// so the next command reads them as its own reply.
 		return fmt.Errorf("redis: can't parse map-string-slice-interface reply: unexpected type %c", readType)
 	}
 
