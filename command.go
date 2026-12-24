@@ -819,6 +819,46 @@ func (cmd *baseCmd) cloneBaseCmd() baseCmd {
 	}
 }
 
+// cloneReply copies a parsed reply with everything nested in it. Values of any
+// type a reply is not parsed into stay shared.
+func cloneReply(v interface{}) interface{} {
+	switch v := v.(type) {
+	case []interface{}:
+		return cloneReplySlice(v)
+	case map[interface{}]interface{}:
+		return cloneReplyMap(v)
+	case map[string]interface{}:
+		return cloneReplyMap(v)
+	case *big.Int:
+		if v == nil {
+			return v
+		}
+		return new(big.Int).Set(v)
+	default:
+		return v
+	}
+}
+
+func cloneReplySlice(s []interface{}) []interface{} {
+	out := slices.Clone(s)
+	for i, v := range out {
+		out[i] = cloneReply(v)
+	}
+	return out
+}
+
+func cloneReplyMap[K comparable](m map[K]interface{}) map[K]interface{} {
+	if m == nil {
+		return nil
+	}
+	// Fill a new map: writing to a copy would add an entry for a NaN key.
+	out := make(map[K]interface{}, len(m))
+	for k, v := range m {
+		out[k] = cloneReply(v)
+	}
+	return out
+}
+
 //------------------------------------------------------------------------------
 
 type Cmd struct {
@@ -1196,7 +1236,7 @@ func (cmd *Cmd) readReply(rd *proto.Reader) (err error) {
 func (cmd *Cmd) Clone() Cmder {
 	return &Cmd{
 		baseCmd: cmd.cloneBaseCmd(),
-		val:     cmd.val,
+		val:     cloneReply(cmd.val),
 	}
 }
 
@@ -1506,14 +1546,9 @@ func (cmd *SliceCmd) readReply(rd *proto.Reader) (err error) {
 }
 
 func (cmd *SliceCmd) Clone() Cmder {
-	var val []interface{}
-	if cmd.val != nil {
-		val = make([]interface{}, len(cmd.val))
-		copy(val, cmd.val)
-	}
 	return &SliceCmd{
 		baseCmd: cmd.cloneBaseCmd(),
-		val:     val,
+		val:     cloneReplySlice(cmd.val),
 	}
 }
 
@@ -3183,11 +3218,7 @@ func (cmd *MapStringSliceInterfaceCmd) Clone() Cmder {
 	if cmd.val != nil {
 		val = make(map[string][]interface{}, len(cmd.val))
 		for k, v := range cmd.val {
-			if v != nil {
-				newSlice := make([]interface{}, len(v))
-				copy(newSlice, v)
-				val[k] = newSlice
-			}
+			val[k] = cloneReplySlice(v)
 		}
 	}
 	return &MapStringSliceInterfaceCmd{
@@ -7495,16 +7526,9 @@ func (cmd *MapStringInterfaceCmd) readReply(rd *proto.Reader) error {
 }
 
 func (cmd *MapStringInterfaceCmd) Clone() Cmder {
-	var val map[string]interface{}
-	if cmd.val != nil {
-		val = make(map[string]interface{}, len(cmd.val))
-		for k, v := range cmd.val {
-			val[k] = v
-		}
-	}
 	return &MapStringInterfaceCmd{
 		baseCmd: cmd.cloneBaseCmd(),
-		val:     val,
+		val:     cloneReplyMap(cmd.val),
 	}
 }
 
@@ -7678,16 +7702,9 @@ func (cmd *MapMapStringInterfaceCmd) readReply(rd *proto.Reader) (err error) {
 }
 
 func (cmd *MapMapStringInterfaceCmd) Clone() Cmder {
-	var val map[string]interface{}
-	if cmd.val != nil {
-		val = make(map[string]interface{}, len(cmd.val))
-		for k, v := range cmd.val {
-			val[k] = v
-		}
-	}
 	return &MapMapStringInterfaceCmd{
 		baseCmd: cmd.cloneBaseCmd(),
-		val:     val,
+		val:     cloneReplyMap(cmd.val),
 	}
 }
 
@@ -7765,12 +7782,7 @@ func (cmd *MapStringInterfaceSliceCmd) Clone() Cmder {
 	if cmd.val != nil {
 		val = make([]map[string]interface{}, len(cmd.val))
 		for i, m := range cmd.val {
-			if m != nil {
-				val[i] = make(map[string]interface{}, len(m))
-				for k, v := range m {
-					val[i][k] = v
-				}
-			}
+			val[i] = cloneReplyMap(m)
 		}
 	}
 	return &MapStringInterfaceSliceCmd{
