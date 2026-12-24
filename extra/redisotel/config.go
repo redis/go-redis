@@ -115,6 +115,7 @@ func WithAttributes(attrs ...attribute.KeyValue) Option {
 // WithAttributesFunc takes a function that returns additional attributes to be added
 // using the context and executed command(s).
 // For single commands, cmds contains that single command; for pipelines, it contains all commands in the pipeline.
+// Built-in and static attributes take precedence if a returned attribute uses the same key.
 // This is executed only in ProcessPipelineHook and ProcessHook.
 func WithAttributesFunc(f func(ctx context.Context, cmds []redis.Cmder) []attribute.KeyValue) Option {
 	return option(func(conf *config) {

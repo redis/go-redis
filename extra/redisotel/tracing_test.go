@@ -792,6 +792,34 @@ func TestInstrumentTracingClusterNodeAttributes(t *testing.T) {
 	assertEqual(t, 2, len(hosts))
 }
 
+func TestTracingHook_CustomAttributesPrecedence(t *testing.T) {
+	imsb := tracetest.NewInMemoryExporter()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(imsb))
+	hook := newTracingHook(
+		"redis://localhost:6379",
+		WithTracerProvider(provider),
+		WithAttributesFunc(func(ctx context.Context, cmds []redis.Cmder) []attribute.KeyValue {
+			return []attribute.KeyValue{
+				semconv.DBSystemKey.String("override"),
+				semconv.DBStatementKey.String("override"),
+				attribute.String("custom", "value"),
+			}
+		}),
+	)
+
+	cmd := redis.NewCmd(context.Background(), "ping")
+	processHook := hook.ProcessHook(func(ctx context.Context, cmd redis.Cmder) error {
+		return nil
+	})
+	assertEqual(t, nil, processHook(context.Background(), cmd))
+	assertEqual(t, 1, len(imsb.GetSpans()))
+
+	spanData := imsb.GetSpans()[0]
+	assertAttributeContains(t, spanData.Attributes, semconv.DBSystemRedis)
+	assertAttributeContains(t, spanData.Attributes, semconv.DBStatementKey.String("ping"))
+	assertAttributeContains(t, spanData.Attributes, attribute.String("custom", "value"))
+}
+
 func assertEqual(t *testing.T, expected, actual interface{}) {
 	t.Helper()
 	if expected != actual {

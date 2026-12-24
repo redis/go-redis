@@ -316,6 +316,23 @@ func TestMetricsHook_CustomAttributes(t *testing.T) {
 				attribute.String("error_type", "none"),
 			},
 		},
+		{
+			name: "built-in attributes take precedence",
+			attrsFunc: func(ctx context.Context, cmds []redis.Cmder) []attribute.KeyValue {
+				return []attribute.KeyValue{
+					semconv.DBSystemKey.String("override"),
+					attribute.String("status", "override"),
+					attribute.String("custom", "value"),
+				}
+			},
+			wantAttrs: []attribute.KeyValue{
+				semconv.DBSystemRedis,
+				attribute.String("type", "command"),
+				attribute.String("status", "ok"),
+				attribute.String("error_type", "none"),
+				attribute.String("custom", "value"),
+			},
+		},
 	}
 
 	for _, tt := range tests {

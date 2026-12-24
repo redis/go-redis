@@ -38,7 +38,8 @@ for details.
 Use `WithAttributesFunc` to attach dynamic attributes to traces and metrics
 based on the request `context.Context` and the executed Redis command(s). It is
 called only in `ProcessHook` (with the single command) and `ProcessPipelineHook`
-(with all commands in the pipeline), not in `DialHook`.
+(with all commands in the pipeline), not in `DialHook`. Built-in and static
+attributes take precedence if a returned attribute uses the same key.
 
 ```go
 customAttrFn := func(ctx context.Context, cmds []redis.Cmder) []attribute.KeyValue {

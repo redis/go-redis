@@ -141,9 +141,13 @@ func (th *tracingHook) ProcessHook(hook redis.ProcessHook) redis.ProcessHook {
 			attrs = append(attrs, semconv.DBStatement(cmdString))
 		}
 
-		opts := th.spanOpts
+		var opts []trace.SpanStartOption
 		if len(customAttrs) > 0 {
+			opts = make([]trace.SpanStartOption, 0, len(th.spanOpts)+2)
 			opts = append(opts, trace.WithAttributes(customAttrs...))
+			opts = append(opts, th.spanOpts...)
+		} else {
+			opts = th.spanOpts
 		}
 		opts = append(opts, trace.WithAttributes(attrs...))
 
@@ -191,9 +195,13 @@ func (th *tracingHook) ProcessPipelineHook(
 			attrs = append(attrs, semconv.DBStatement(cmdsString))
 		}
 
-		opts := th.spanOpts
+		var opts []trace.SpanStartOption
 		if len(customAttrs) > 0 {
+			opts = make([]trace.SpanStartOption, 0, len(th.spanOpts)+2)
 			opts = append(opts, trace.WithAttributes(customAttrs...))
+			opts = append(opts, th.spanOpts...)
+		} else {
+			opts = th.spanOpts
 		}
 		opts = append(opts, trace.WithAttributes(attrs...))
 
