@@ -192,7 +192,7 @@ func (cmd *JSONCmd) Clone() Cmder {
 	return &JSONCmd{
 		baseCmd:  cmd.cloneBaseCmd(),
 		val:      cmd.val,
-		expanded: cmd.expanded, // interface{} can be shared as it should be immutable after parsing
+		expanded: cloneReply(cmd.expanded),
 	}
 }
 
@@ -272,14 +272,9 @@ func (cmd *JSONSliceCmd) readReply(rd *proto.Reader) error {
 }
 
 func (cmd *JSONSliceCmd) Clone() Cmder {
-	var val []interface{}
-	if cmd.val != nil {
-		val = make([]interface{}, len(cmd.val))
-		copy(val, cmd.val)
-	}
 	return &JSONSliceCmd{
 		baseCmd: cmd.cloneBaseCmd(),
-		val:     val,
+		val:     cloneReplySlice(cmd.val),
 	}
 }
 
