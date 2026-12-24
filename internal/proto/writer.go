@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"reflect"
 	"strconv"
 	"time"
 
@@ -207,6 +208,9 @@ func (w *Writer) WriteArg(v interface{}) error {
 		}
 		return w.int(v.Nanoseconds())
 	case encoding.BinaryMarshaler:
+		if isNilPointer(v) {
+			return w.string("")
+		}
 		b, err := v.MarshalBinary()
 		if err != nil {
 			return err
@@ -268,4 +272,12 @@ func (w *Writer) crlf() error {
 		return err
 	}
 	return w.WriteByte('\n')
+}
+
+// isNilPointer reports whether v is a nil pointer. A nil pointer whose type
+// implements encoding.BinaryMarshaler with a value receiver reaches the
+// BinaryMarshaler case in WriteArg, and calling the method on it panics.
+func isNilPointer(v interface{}) bool {
+	rv := reflect.ValueOf(v)
+	return rv.Kind() == reflect.Pointer && rv.IsNil()
 }
