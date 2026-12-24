@@ -27,6 +27,28 @@ func TestMapStringSliceInterfaceCmdRejectsUnexpectedReplyType(t *testing.T) {
 	}
 }
 
+// A server error or a null reply must be returned as it is, and consumed, so the
+// caller sees why the command failed and the connection stays usable.
+func TestMapStringSliceInterfaceCmdReturnsServerError(t *testing.T) {
+	for _, tc := range []struct {
+		reply, want string
+	}{
+		{"-ERR failed\r\n", "ERR failed"},
+		{"!10\r\nERR failed\r\n", "ERR failed"},
+		{"_\r\n", Nil.Error()},
+		{"$-1\r\n", Nil.Error()},
+	} {
+		cmd := NewMapStringSliceInterfaceCmd(context.Background())
+		rd := proto.NewReader(strings.NewReader(tc.reply + "+NEXT\r\n"))
+		if err := cmd.readReply(rd); !isRedisError(err) || err.Error() != tc.want {
+			t.Fatalf("reply %q: readReply() = %v, want %q", tc.reply, err, tc.want)
+		}
+		if next, err := rd.ReadString(); err != nil || next != "NEXT" {
+			t.Fatalf("reply %q: stream desynced: next=%q err=%v", tc.reply, next, err)
+		}
+	}
+}
+
 // An unknown field inside the FUNCTION STATS engine map must have its value
 // drained so the reader stays aligned with the following reply.
 func TestFunctionStatsCmdIgnoresUnknownEngineField(t *testing.T) {
