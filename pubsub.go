@@ -951,13 +951,22 @@ func (c *channel) initHealthCheck() {
 		timer := time.NewTimer(c.checkInterval)
 		defer timer.Stop()
 
-		// Ping only proves the write succeeded. Remember when the last reply
-		// or message was received so a peer that stops answering is detected.
-		lastRecv := time.Now()
+		// Ping only proves the write succeeded. Track how long the oldest
+		// unanswered PING has been outstanding so a peer that stops replying
+		// is detected even when writes keep succeeding.
+		var unansweredSince time.Time
+		reconnect := func(reason error) {
+			unansweredSince = time.Time{}
+			c.pubSub.mu.Lock()
+			reconnectCtx, reconnectCancel := context.WithTimeout(context.Background(), c.reconnectTimeout)
+			c.pubSub.reconnect(reconnectCtx, reason)
+			reconnectCancel()
+			c.pubSub.mu.Unlock()
+		}
 		for {
 			select {
 			case <-c.ping:
-				lastRecv = time.Now()
+				unansweredSince = time.Time{}
 				if !timer.Stop() {
 					select {
 					case <-timer.C:
@@ -970,20 +979,23 @@ func (c *channel) initHealthCheck() {
 				pingErr := c.pubSub.Ping(ctx)
 				cancel()
 
+				if pingErr != nil {
+					reconnect(pingErr)
+					timer.Reset(c.checkInterval)
+					continue
+				}
 				if c.delivering.Load() {
 					// The receiver is waiting for the consumer, not for Redis.
-					lastRecv = time.Now()
+					unansweredSince = time.Time{}
+					timer.Reset(c.checkInterval)
+					continue
 				}
-				if pingErr == nil && time.Since(lastRecv) >= c.healthCheckTimeout {
-					pingErr = fmt.Errorf("redis: pubsub ping timeout: no message received for %s", c.healthCheckTimeout)
-				}
-				if pingErr != nil {
-					lastRecv = time.Now()
-					c.pubSub.mu.Lock()
-					reconnectCtx, reconnectCancel := context.WithTimeout(context.Background(), c.reconnectTimeout)
-					c.pubSub.reconnect(reconnectCtx, pingErr)
-					reconnectCancel()
-					c.pubSub.mu.Unlock()
+				if unansweredSince.IsZero() {
+					// Give this probe a full health check window to be
+					// answered instead of counting the idle time before it.
+					unansweredSince = time.Now()
+				} else if time.Since(unansweredSince) >= c.healthCheckTimeout {
+					reconnect(fmt.Errorf("redis: pubsub ping timeout: no message received for %s", c.healthCheckTimeout))
 				}
 				timer.Reset(c.checkInterval)
 			case <-c.pubSub.exit:
@@ -1009,6 +1021,14 @@ func (c *channel) initMsgChan() {
 				if err == pool.ErrClosed {
 					close(c.msgCh)
 					return
+				}
+				if isRedisError(err) {
+					// A Redis error reply (for example NOPERM for the
+					// health-check PING) still proves the server responds.
+					select {
+					case c.ping <- struct{}{}:
+					default:
+					}
 				}
 				if errCount > 0 {
 					time.Sleep(100 * time.Millisecond)
@@ -1068,6 +1088,14 @@ func (c *channel) initAllChan() {
 				if err == pool.ErrClosed {
 					close(c.allCh)
 					return
+				}
+				if isRedisError(err) {
+					// A Redis error reply (for example NOPERM for the
+					// health-check PING) still proves the server responds.
+					select {
+					case c.ping <- struct{}{}:
+					default:
+					}
 				}
 				if errCount > 0 {
 					time.Sleep(100 * time.Millisecond)

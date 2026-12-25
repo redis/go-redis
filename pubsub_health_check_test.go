@@ -98,6 +98,72 @@ func TestPubSubChannelKeepsConnectionWhenPingsAreAnswered(t *testing.T) {
 	}
 }
 
+func TestPubSubChannelLongCheckIntervalDoesNotReconnect(t *testing.T) {
+	srv := startFakePubSubServer(t, func(int32) bool { return true }, nil)
+
+	client := NewClient(&Options{
+		Addr:            srv.ln.Addr().String(),
+		Protocol:        2,
+		DisableIdentity: true,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	ps := client.Subscribe(context.Background(), "news")
+	t.Cleanup(func() { _ = ps.Close() })
+	_ = ps.Channel(func(c *channel) {
+		// A check interval longer than the health check timeout must not
+		// turn the first probe into an immediate reconnect.
+		c.checkInterval = 200 * time.Millisecond
+		c.healthCheckTimeout = 80 * time.Millisecond
+		c.pingTimeout = time.Second
+		c.reconnectTimeout = time.Second
+	})
+
+	waitForFakePubSub(t, 2*time.Second, func() bool { return srv.pings.Load() >= 2 })
+	time.Sleep(150 * time.Millisecond)
+
+	if got := srv.conns.Load(); got != 1 {
+		t.Fatalf("connections = %d, want 1 for a connection answering pings", got)
+	}
+	if got := srv.subscribes.Load(); got != 1 {
+		t.Fatalf("subscribe commands = %d, want 1", got)
+	}
+}
+
+func TestPubSubChannelPermissionErrorRepliesKeepConnection(t *testing.T) {
+	srv := startFakePubSubServer(t, func(int32) bool { return true }, nil)
+	srv.rejectPings = func(int32) bool { return true }
+
+	client := NewClient(&Options{
+		Addr:            srv.ln.Addr().String(),
+		Protocol:        2,
+		DisableIdentity: true,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	ps := client.Subscribe(context.Background(), "news")
+	t.Cleanup(func() { _ = ps.Close() })
+	_ = ps.Channel(func(c *channel) {
+		c.checkInterval = 20 * time.Millisecond
+		// The receive loop backs off 100ms between Redis error replies,
+		// so keep the health window well above that backoff.
+		c.healthCheckTimeout = 500 * time.Millisecond
+		c.pingTimeout = time.Second
+		c.reconnectTimeout = time.Second
+	})
+
+	waitForFakePubSub(t, 2*time.Second, func() bool { return srv.pings.Load() >= 2 })
+	time.Sleep(900 * time.Millisecond)
+
+	// NOPERM for PING is still a response from a healthy server.
+	if got := srv.conns.Load(); got != 1 {
+		t.Fatalf("connections = %d, want 1 when ping is rejected with an error reply", got)
+	}
+	if got := srv.subscribes.Load(); got != 1 {
+		t.Fatalf("subscribe commands = %d, want 1", got)
+	}
+}
+
 func TestPubSubChannelSlowConsumerDoesNotTriggerHealthReconnect(t *testing.T) {
 	for _, useAll := range []bool{false, true} {
 		name := "Channel"
@@ -203,6 +269,7 @@ type fakePubSubServer struct {
 	subscribes atomic.Int32
 
 	answerPings func(connID int32) bool
+	rejectPings func(connID int32) bool
 	onSubscribe func(connID int32, conn net.Conn, channel string, subCount int)
 
 	mu     sync.Mutex
@@ -301,6 +368,12 @@ func (s *fakePubSubServer) serveConn(connID int32, conn net.Conn) {
 			}
 		case "ping":
 			s.pings.Add(1)
+			if s.rejectPings != nil && s.rejectPings(connID) {
+				if _, err := io.WriteString(conn, "-NOPERM this user has no permissions to run the 'ping' command\r\n"); err != nil {
+					return
+				}
+				continue
+			}
 			if s.answerPings == nil || s.answerPings(connID) {
 				payload := ""
 				if len(args) > 1 {
