@@ -120,15 +120,19 @@ func (c *Pipeline) Exec(ctx context.Context) ([]Cmder, error) {
 	c.cmds = nil
 
 	firstClientError := -1
-	valid := make([]Cmder, 0, len(cmds))
+	var valid []Cmder
 	for i, cmd := range cmds {
 		if cmd.isClientError() {
 			if firstClientError == -1 {
 				firstClientError = i
+				valid = make([]Cmder, 0, len(cmds)-1)
+				valid = append(valid, cmds[:i]...)
 			}
 			continue
 		}
-		valid = append(valid, cmd)
+		if firstClientError != -1 {
+			valid = append(valid, cmd)
+		}
 	}
 	if firstClientError == -1 {
 		// Public pipeline commands are uncached. Do not pass an Exec mark to

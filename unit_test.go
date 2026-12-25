@@ -13,6 +13,9 @@ type mockCmdable struct {
 }
 
 func (m *mockCmdable) call(_ context.Context, cmd Cmder) error {
+	if cmd.isClientError() {
+		return cmd.rawErr()
+	}
 	m.lastCmd = cmd
 	if m.returnErr != nil {
 		cmd.SetErr(m.returnErr)
