@@ -43,6 +43,8 @@ type JSONCmdable interface {
 	JSONType(ctx context.Context, key, path string) *JSONSliceCmd
 }
 
+// JSONSetArgs is one key-path-value triplet for JSONMSetArgs. Value is
+// marshaled to JSON as in JSONSet: a string or a []byte is sent as it is.
 type JSONSetArgs struct {
 	Key   string
 	Path  string
@@ -598,11 +600,18 @@ func (c cmdable) JSONMGet(ctx context.Context, path string, keys ...string) *JSO
 }
 
 // JSONMSetArgs sets or updates one or more JSON values according to the specified key-path-value triplets.
+// Each value is marshaled to JSON (using encoding/json) unless it is a string or a []byte, as in JSONSet.
 // For more information, see https://redis.io/commands/json.mset
 func (c cmdable) JSONMSetArgs(ctx context.Context, docs []JSONSetArgs) *StatusCmd {
 	args := []interface{}{"JSON.MSET"}
 	for _, doc := range docs {
-		args = append(args, doc.Key, doc.Path, doc.Value)
+		value, err := jsonValue(doc.Value)
+		if err != nil {
+			cmd := NewStatusCmd(ctx, args...)
+			cmd.SetErr(err)
+			return cmd
+		}
+		args = append(args, doc.Key, doc.Path, value)
 	}
 	cmd := NewStatusCmd(ctx, args...)
 	_ = c(ctx, cmd)
@@ -666,17 +675,8 @@ func (c cmdable) JSONSetMode(ctx context.Context, key, path string, value interf
 // the argument is a string or []byte when we assume that it can be passed directly as JSON.
 // For more information, see https://redis.io/commands/json.set
 func (c cmdable) JSONSetWithArgs(ctx context.Context, key, path string, value interface{}, options *JSONSetArgsOptions) *StatusCmd {
-	var bytes []byte
-	var err error
-	switch v := value.(type) {
-	case string:
-		bytes = []byte(v)
-	case []byte:
-		bytes = v
-	default:
-		bytes, err = json.Marshal(v)
-	}
-	args := []interface{}{"JSON.SET", key, path, util.BytesToString(bytes)}
+	text, err := jsonValue(value)
+	args := []interface{}{"JSON.SET", key, path, text}
 	if options != nil {
 		if options.Mode != "" {
 			switch strings.ToUpper(options.Mode) {
@@ -697,6 +697,19 @@ func (c cmdable) JSONSetWithArgs(ctx context.Context, key, path string, value in
 		_ = c(ctx, cmd)
 	}
 	return cmd
+}
+
+// jsonValue returns the JSON text to send for value. A string or a []byte is
+// already JSON text; anything else is marshaled.
+func jsonValue(value interface{}) (string, error) {
+	switch v := value.(type) {
+	case string:
+		return v, nil
+	case []byte:
+		return util.BytesToString(v), nil
+	}
+	b, err := json.Marshal(value)
+	return util.BytesToString(b), err
 }
 
 // JSONStrAppend appends the JSON-string values to the string at the specified path.
