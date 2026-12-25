@@ -41,7 +41,11 @@ func TestPubSubChannelReconnectsWhenPingsAreUnanswered(t *testing.T) {
 		c.reconnectTimeout = time.Second
 	})
 
-	waitForFakePubSub(t, 3*time.Second, func() bool { return srv.conns.Load() >= 2 })
+	// The accept loop counts connections before serveConn parses SUBSCRIBE,
+	// so wait for the resubscription itself rather than just the socket.
+	waitForFakePubSub(t, 3*time.Second, func() bool {
+		return srv.conns.Load() >= 2 && srv.subscribes.Load() >= 2
+	})
 	if got := srv.pings.Load(); got < 1 {
 		t.Fatalf("pings sent on silent connection = %d, want >= 1", got)
 	}
