@@ -751,6 +751,7 @@ func (c *MultiDBClient) Pipelined(ctx context.Context, fn func(Pipeliner) error)
 // retried on another database after a failure.
 func (c *MultiDBClient) TxPipeline() Pipeliner {
 	pipe := Pipeline{
+		tx: true,
 		exec: func(ctx context.Context, cmds []Cmder) error {
 			cmds = wrapMultiExec(ctx, cmds)
 			// Suppress the member client's own retry loop for the wrapped

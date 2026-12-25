@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"net"
 	"reflect"
 	"testing"
 )
@@ -11,8 +12,15 @@ import (
 // DelExArgs must fail without sending the command.
 func TestDigestConditionRejectsZeroDigest(t *testing.T) {
 	ctx := context.Background()
-	sent := 0
-	c := cmdable(func(_ context.Context, _ Cmder) error { sent++; return nil })
+	dials := 0
+	c := NewClient(&Options{
+		Addr: "127.0.0.1:1",
+		Dialer: func(context.Context, string, string) (net.Conn, error) {
+			dials++
+			return nil, errors.New("unexpected dial")
+		},
+	})
+	t.Cleanup(func() { _ = c.Close() })
 
 	cases := []struct {
 		name string
@@ -30,8 +38,8 @@ func TestDigestConditionRejectsZeroDigest(t *testing.T) {
 			t.Errorf("%s: err = %v, want %v", tc.name, err, errZeroMatchDigest)
 		}
 	}
-	if sent != 0 {
-		t.Errorf("sent %d commands, want 0", sent)
+	if dials != 0 {
+		t.Errorf("validation failure dialed %d times, want 0", dials)
 	}
 }
 

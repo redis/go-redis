@@ -12,6 +12,9 @@ import (
 // expected argument list.
 func captureCmdable(out *Cmder) cmdable {
 	return func(_ context.Context, cmd Cmder) error {
+		if cmd.isClientError() {
+			return cmd.rawErr()
+		}
 		*out = cmd
 		return nil
 	}

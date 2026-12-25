@@ -219,7 +219,7 @@ func (c cmdable) ClusterDelSlotsRange(ctx context.Context, min, max int) *Status
 	slots, err := slotsRange(min, max)
 	if err != nil {
 		cmd := NewStatusCmd(ctx)
-		cmd.SetErr(err)
+		c.processClientError(ctx, cmd, err)
 		return cmd
 	}
 	return c.ClusterDelSlots(ctx, slots...)
@@ -271,7 +271,7 @@ func (c cmdable) ClusterAddSlotsRange(ctx context.Context, min, max int) *Status
 	slots, err := slotsRange(min, max)
 	if err != nil {
 		cmd := NewStatusCmd(ctx)
-		cmd.SetErr(err)
+		c.processClientError(ctx, cmd, err)
 		return cmd
 	}
 	return c.ClusterAddSlots(ctx, slots...)

@@ -825,7 +825,7 @@ func (c cmdable) TSRevRangeWithArgs(ctx context.Context, key string, fromTimesta
 		aggregationArg, _, err := formatAggregationArgs(options.Aggregator, options.Aggregators)
 		if err != nil {
 			cmd := newTSTimestampValueSliceCmd(ctx, args...)
-			cmd.SetErr(err)
+			c.processClientError(ctx, cmd, err)
 			return cmd
 		}
 		if aggregationArg != "" {
@@ -887,7 +887,7 @@ func (c cmdable) TSRangeWithArgs(ctx context.Context, key string, fromTimestamp 
 		aggregationArg, _, err := formatAggregationArgs(options.Aggregator, options.Aggregators)
 		if err != nil {
 			cmd := newTSTimestampValueSliceCmd(ctx, args...)
-			cmd.SetErr(err)
+			c.processClientError(ctx, cmd, err)
 			return cmd
 		}
 		if aggregationArg != "" {
@@ -1099,7 +1099,7 @@ func (c cmdable) TSMRangeWithArgs(ctx context.Context, fromTimestamp int, toTime
 		aggregationArg, count, err := formatAggregationArgs(options.Aggregator, options.Aggregators)
 		if err != nil {
 			cmd := NewMapStringSliceInterfaceCmd(ctx, args...)
-			cmd.SetErr(err)
+			c.processClientError(ctx, cmd, err)
 			return cmd
 		}
 		multiAggregationCount = count
@@ -1126,12 +1126,12 @@ func (c cmdable) TSMRangeWithArgs(ctx context.Context, fromTimestamp int, toTime
 	if options != nil {
 		if options.ExcludeEmpty && (options.GroupByLabel != nil || options.Reducer != nil) {
 			cmd := NewMapStringSliceInterfaceCmd(ctx, args...)
-			cmd.SetErr(errTSExcludeEmptyGroupBy)
+			c.processClientError(ctx, cmd, errTSExcludeEmptyGroupBy)
 			return cmd
 		}
 		if multiAggregationCount > 1 && (options.GroupByLabel != nil || options.Reducer != nil) {
 			cmd := NewMapStringSliceInterfaceCmd(ctx, args...)
-			cmd.SetErr(errTSMultiAggregationGroupBy)
+			c.processClientError(ctx, cmd, errTSMultiAggregationGroupBy)
 			return cmd
 		}
 		if options.GroupByLabel != nil {
@@ -1196,7 +1196,7 @@ func (c cmdable) TSMRevRangeWithArgs(ctx context.Context, fromTimestamp int, toT
 		aggregationArg, count, err := formatAggregationArgs(options.Aggregator, options.Aggregators)
 		if err != nil {
 			cmd := NewMapStringSliceInterfaceCmd(ctx, args...)
-			cmd.SetErr(err)
+			c.processClientError(ctx, cmd, err)
 			return cmd
 		}
 		multiAggregationCount = count
@@ -1223,12 +1223,12 @@ func (c cmdable) TSMRevRangeWithArgs(ctx context.Context, fromTimestamp int, toT
 	if options != nil {
 		if options.ExcludeEmpty && (options.GroupByLabel != nil || options.Reducer != nil) {
 			cmd := NewMapStringSliceInterfaceCmd(ctx, args...)
-			cmd.SetErr(errTSExcludeEmptyGroupBy)
+			c.processClientError(ctx, cmd, errTSExcludeEmptyGroupBy)
 			return cmd
 		}
 		if multiAggregationCount > 1 && (options.GroupByLabel != nil || options.Reducer != nil) {
 			cmd := NewMapStringSliceInterfaceCmd(ctx, args...)
-			cmd.SetErr(errTSMultiAggregationGroupBy)
+			c.processClientError(ctx, cmd, errTSMultiAggregationGroupBy)
 			return cmd
 		}
 		if options.GroupByLabel != nil {
@@ -1502,7 +1502,7 @@ func (c cmdable) TSNRangeWithArgs(ctx context.Context, keys []string, fromTimest
 			options.BucketDuration, options.BucketTimestamp, options.Empty)
 		if err != nil {
 			cmd := newTSNRangePivotRowSliceCmd(ctx, args...)
-			cmd.SetErr(err)
+			c.processClientError(ctx, cmd, err)
 			return cmd
 		}
 	}
@@ -1548,7 +1548,7 @@ func (c cmdable) TSNRevRangeWithArgs(ctx context.Context, keys []string, fromTim
 			options.BucketDuration, options.BucketTimestamp, options.Empty)
 		if err != nil {
 			cmd := newTSNRangePivotRowSliceCmd(ctx, args...)
-			cmd.SetErr(err)
+			c.processClientError(ctx, cmd, err)
 			return cmd
 		}
 	}

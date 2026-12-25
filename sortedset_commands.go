@@ -335,7 +335,7 @@ func (c cmdable) ZPopMax(ctx context.Context, key string, count ...int64) *ZSlic
 		args = append(args, count[0])
 	default:
 		cmd := NewZSliceCmd(ctx)
-		cmd.SetErr(errors.New("too many arguments"))
+		c.processClientError(ctx, cmd, errors.New("too many arguments"))
 		return cmd
 	}
 
@@ -357,7 +357,7 @@ func (c cmdable) ZPopMin(ctx context.Context, key string, count ...int64) *ZSlic
 		args = append(args, count[0])
 	default:
 		cmd := NewZSliceCmd(ctx)
-		cmd.SetErr(errors.New("too many arguments"))
+		c.processClientError(ctx, cmd, errors.New("too many arguments"))
 		return cmd
 	}
 

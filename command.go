@@ -255,6 +255,8 @@ type Cmder interface {
 	isRawReply() bool
 	SetErr(error)
 	Err() error
+	markClientError()
+	isClientError() bool
 
 	// setReady marks a command as asynchronously pending (autopipeline async
 	// faces); await blocks the public accessors until it has executed; rawErr
@@ -556,6 +558,7 @@ type baseCmd struct {
 	_stepCount int8
 	cmdType    CmdType
 	csc        cscCommandState
+	clientErr  bool
 }
 
 func (cmd *baseCmd) clusterRoutingDecision() *clusterRoutingDecision {
@@ -611,6 +614,10 @@ func (cmd *baseCmd) await() {
 // reading errors while a batch is being executed does not deadlock on the
 // batch's own completion signal.
 func (cmd *baseCmd) rawErr() error { return cmd.err }
+
+func (cmd *baseCmd) markClientError() { cmd.clientErr = true }
+
+func (cmd *baseCmd) isClientError() bool { return cmd.clientErr }
 
 // readyBatch exposes the deferred-face batch gating this command (nil for
 // synchronous commands) to the cluster fan-out, which registers its per-node

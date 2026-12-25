@@ -2370,6 +2370,9 @@ func (ap *AutoPipeliner) Submit(ctx context.Context, cmd Cmder) AutoFuture {
 // same call shape as a normal client — only the wait is deferred to the point a
 // result is read.
 func (ap *AutoPipeliner) processAsync(ctx context.Context, cmd Cmder) error {
+	if cmd.isClientError() {
+		return cmd.rawErr()
+	}
 	// submit marks the command ready (see the finish closure there): a hook
 	// that reads the command before that store lands sees a nil ready — the
 	// non-blocking not-yet-executed view — while the caller always sees its
@@ -2399,6 +2402,9 @@ func (ap *AutoPipeliner) processAsync(ctx context.Context, cmd Cmder) error {
 // MaxConcurrentBatches: a caller cannot issue its next command until this one
 // returns, so its commands execute in submit order.
 func (ap *AutoPipeliner) processBlocking(ctx context.Context, cmd Cmder) error {
+	if cmd.isClientError() {
+		return cmd.rawErr()
+	}
 	f := ap.submit(ctx, cmd)
 	err := f.Wait()
 	// Recycle the pooled completion batch. After Wait the batch is complete and
