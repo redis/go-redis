@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9/internal"
@@ -910,22 +911,29 @@ type channel struct {
 	allCh chan interface{}
 	ping  chan struct{}
 
-	chanSize         int
-	chanSendTimeout  time.Duration
-	checkInterval    time.Duration
-	pingTimeout      time.Duration
-	reconnectTimeout time.Duration
+	chanSize           int
+	chanSendTimeout    time.Duration
+	checkInterval      time.Duration
+	pingTimeout        time.Duration
+	reconnectTimeout   time.Duration
+	healthCheckTimeout time.Duration
+
+	// delivering is set while the receiver is handing a message to the
+	// consumer. Reads from the connection are paused while that send is
+	// blocked, so a slow consumer must not count as an unresponsive server.
+	delivering atomic.Bool
 }
 
 func newChannel(pubSub *PubSub, opts ...ChannelOption) *channel {
 	c := &channel{
 		pubSub: pubSub,
 
-		chanSize:         100,
-		chanSendTimeout:  time.Minute,
-		checkInterval:    3 * time.Second,
-		pingTimeout:      5 * time.Second,
-		reconnectTimeout: 10 * time.Second,
+		chanSize:           100,
+		chanSendTimeout:    time.Minute,
+		checkInterval:      3 * time.Second,
+		pingTimeout:        5 * time.Second,
+		reconnectTimeout:   10 * time.Second,
+		healthCheckTimeout: time.Minute,
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -940,29 +948,56 @@ func (c *channel) initHealthCheck() {
 	c.ping = make(chan struct{}, 1)
 
 	go func() {
-		timer := time.NewTimer(time.Minute)
-		timer.Stop()
+		timer := time.NewTimer(c.checkInterval)
+		defer timer.Stop()
 
+		// Ping only proves the write succeeded. Track how long the oldest
+		// unanswered PING has been outstanding so a peer that stops replying
+		// is detected even when writes keep succeeding.
+		var unansweredSince time.Time
+		reconnect := func(reason error) {
+			unansweredSince = time.Time{}
+			c.pubSub.mu.Lock()
+			reconnectCtx, reconnectCancel := context.WithTimeout(context.Background(), c.reconnectTimeout)
+			c.pubSub.reconnect(reconnectCtx, reason)
+			reconnectCancel()
+			c.pubSub.mu.Unlock()
+		}
 		for {
-			timer.Reset(c.checkInterval)
 			select {
 			case <-c.ping:
-				select {
-				case <-timer.C:
-				default:
+				unansweredSince = time.Time{}
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
 				}
+				timer.Reset(c.checkInterval)
 			case <-timer.C:
 				ctx, cancel := context.WithTimeout(context.Background(), c.pingTimeout)
 				pingErr := c.pubSub.Ping(ctx)
 				cancel()
 
 				if pingErr != nil {
-					c.pubSub.mu.Lock()
-					reconnectCtx, reconnectCancel := context.WithTimeout(context.Background(), c.reconnectTimeout)
-					c.pubSub.reconnect(reconnectCtx, pingErr)
-					reconnectCancel()
-					c.pubSub.mu.Unlock()
+					reconnect(pingErr)
+					timer.Reset(c.checkInterval)
+					continue
 				}
+				if c.delivering.Load() {
+					// The receiver is waiting for the consumer, not for Redis.
+					unansweredSince = time.Time{}
+					timer.Reset(c.checkInterval)
+					continue
+				}
+				if unansweredSince.IsZero() {
+					// Give this probe a full health check window to be
+					// answered instead of counting the idle time before it.
+					unansweredSince = time.Now()
+				} else if time.Since(unansweredSince) >= c.healthCheckTimeout {
+					reconnect(fmt.Errorf("redis: pubsub ping timeout: no message received for %s", c.healthCheckTimeout))
+				}
+				timer.Reset(c.checkInterval)
 			case <-c.pubSub.exit:
 				return
 			}
@@ -987,6 +1022,14 @@ func (c *channel) initMsgChan() {
 					close(c.msgCh)
 					return
 				}
+				if isRedisError(err) {
+					// A Redis error reply (for example NOPERM for the
+					// health-check PING) still proves the server responds.
+					select {
+					case c.ping <- struct{}{}:
+					default:
+					}
+				}
 				if errCount > 0 {
 					time.Sleep(100 * time.Millisecond)
 				}
@@ -1008,6 +1051,7 @@ func (c *channel) initMsgChan() {
 			case *Pong:
 				// Ignore.
 			case *Message:
+				c.delivering.Store(true)
 				timer.Reset(c.chanSendTimeout)
 				select {
 				case c.msgCh <- msg:
@@ -1020,6 +1064,7 @@ func (c *channel) initMsgChan() {
 						c, c.chanSendTimeout,
 					)
 				}
+				c.delivering.Store(false)
 			default:
 				internal.Logger.Printf(ctx, "redis: unknown message type: %T", msg)
 			}
@@ -1044,6 +1089,14 @@ func (c *channel) initAllChan() {
 					close(c.allCh)
 					return
 				}
+				if isRedisError(err) {
+					// A Redis error reply (for example NOPERM for the
+					// health-check PING) still proves the server responds.
+					select {
+					case c.ping <- struct{}{}:
+					default:
+					}
+				}
 				if errCount > 0 {
 					time.Sleep(100 * time.Millisecond)
 				}
@@ -1063,6 +1116,7 @@ func (c *channel) initAllChan() {
 			case *Pong:
 				// Ignore.
 			case *Subscription, *Message:
+				c.delivering.Store(true)
 				timer.Reset(c.chanSendTimeout)
 				select {
 				case c.allCh <- msg:
@@ -1075,6 +1129,7 @@ func (c *channel) initAllChan() {
 						c, c.chanSendTimeout,
 					)
 				}
+				c.delivering.Store(false)
 			default:
 				internal.Logger.Printf(ctx, "redis: unknown message type: %T", msg)
 			}
