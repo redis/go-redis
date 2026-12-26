@@ -284,6 +284,23 @@ func TestJSONPipelineRetryKeepsRepliesAligned(t *testing.T) {
 	}
 }
 
+func TestJSONCmdExpanded(t *testing.T) {
+	cmd := newJSONCmd(context.Background(), "JSON.GET", "doc")
+	for _, want := range []error{Nil, errors.New("WRONGTYPE")} {
+		cmd.SetErr(want)
+		if got, err := cmd.Expanded(); got != nil || err != want {
+			t.Errorf("Expanded() = %v, %v, want nil, %v", got, err, want)
+		}
+	}
+
+	// A stored JSON null is a successful reply, unlike a missing key.
+	cmd.SetErr(nil)
+	cmd.SetVal("null")
+	if got, err := cmd.Expanded(); got != nil || err != nil {
+		t.Errorf("Expanded() for null = %v, %v, want nil, nil", got, err)
+	}
+}
+
 func TestJSONCmdSetValAfterExpanded(t *testing.T) {
 	cmd := newJSONCmd(context.Background())
 	for _, s := range []string{"first", "second"} {
