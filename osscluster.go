@@ -344,7 +344,9 @@ func (opt *ClusterOptions) init() {
 	if opt.DialerRetries == 0 {
 		opt.DialerRetries = 5
 	}
-	if opt.DialerRetryTimeout == 0 {
+	// <= 0, not == 0: documented as "Values <= 0 use the default", and a
+	// negative value would otherwise be copied into every node's options.
+	if opt.DialerRetryTimeout <= 0 {
 		opt.DialerRetryTimeout = 100 * time.Millisecond
 	}
 
@@ -408,7 +410,10 @@ func (opt *ClusterOptions) init() {
 		opt.ShardPicker = &routing.RoundRobinPicker{}
 	}
 
-	if opt.ClusterStateReloadInterval == 0 {
+	// <= 0, not == 0: there is no documented disable value, and a negative
+	// interval makes every state Get see the topology as stale and trigger
+	// a lazy reload, so it selects the default like an unset value does.
+	if opt.ClusterStateReloadInterval <= 0 {
 		opt.ClusterStateReloadInterval = 60 * time.Second
 		if opt.StandaloneFallback && opt.ClusterSlots == nil {
 			// A standalone server sends no MOVED; reload sooner to see a

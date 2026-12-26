@@ -830,7 +830,10 @@ func (opt *Options) init() {
 	if opt.DialerRetries <= 0 {
 		opt.DialerRetries = 5
 	}
-	if opt.DialerRetryTimeout == 0 {
+	// <= 0, not == 0: the field is documented as "Values <= 0 use the
+	// default" and the URL parser rejects a negative value, so a negative
+	// value set directly must select the default too.
+	if opt.DialerRetryTimeout <= 0 {
 		opt.DialerRetryTimeout = 100 * time.Millisecond
 	}
 	if opt.Dialer == nil {
