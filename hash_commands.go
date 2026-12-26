@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"strings"
 	"time"
 )
 
@@ -558,9 +559,9 @@ func (c cmdable) HGetEXWithArgs(ctx context.Context, key string, options *HGetEX
 		options = &HGetEXOptions{}
 	}
 	args := []interface{}{"HGETEX", key}
-	if options.ExpirationType != "" {
-		args = append(args, string(options.ExpirationType))
-		if options.ExpirationType != HGetEXExpirationPERSIST {
+	if expiration := string(options.ExpirationType); expiration != "" {
+		args = append(args, expiration)
+		if !strings.EqualFold(expiration, string(HGetEXExpirationPERSIST)) {
 			args = append(args, options.ExpirationVal)
 		}
 	}
@@ -617,9 +618,9 @@ func (c cmdable) HSetEXWithArgs(ctx context.Context, key string, options *HSetEX
 	if options.Condition != "" {
 		args = append(args, string(options.Condition))
 	}
-	if options.ExpirationType != "" {
-		args = append(args, string(options.ExpirationType))
-		if options.ExpirationType != HSetEXExpirationKEEPTTL {
+	if expiration := string(options.ExpirationType); expiration != "" {
+		args = append(args, expiration)
+		if !strings.EqualFold(expiration, string(HSetEXExpirationKEEPTTL)) {
 			args = append(args, options.ExpirationVal)
 		}
 	}

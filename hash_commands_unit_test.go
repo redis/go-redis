@@ -35,6 +35,11 @@ func TestHGetEXWithArgsArgs(t *testing.T) {
 			options: &HGetEXOptions{ExpirationType: HGetEXExpirationPERSIST},
 			want:    []interface{}{"HGETEX", "key", "PERSIST", "FIELDS", 2, "f1", "f2"},
 		},
+		{
+			name:    "lowercase_persist",
+			options: &HGetEXOptions{ExpirationType: "persist"},
+			want:    []interface{}{"HGETEX", "key", "persist", "FIELDS", 2, "f1", "f2"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -76,6 +81,11 @@ func TestHSetEXWithArgsArgs(t *testing.T) {
 			name:    "keepttl",
 			options: &HSetEXOptions{ExpirationType: HSetEXExpirationKEEPTTL},
 			want:    []interface{}{"HSETEX", "key", "KEEPTTL", "FIELDS", 1, "f1", "v1"},
+		},
+		{
+			name:    "mixed_case_keepttl",
+			options: &HSetEXOptions{Condition: HSetEXFXX, ExpirationType: "KeepTTL"},
+			want:    []interface{}{"HSETEX", "key", "FXX", "KeepTTL", "FIELDS", 1, "f1", "v1"},
 		},
 	}
 

@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"strings"
 	"time"
 )
 
@@ -621,9 +622,9 @@ func (c cmdable) SAddEXWithArgs(ctx context.Context, key string, options *SAddEX
 		if options.Condition != "" {
 			args = append(args, string(options.Condition))
 		}
-		if options.ExpirationType != "" {
-			args = append(args, string(options.ExpirationType))
-			if options.ExpirationType != SAddEXExpirationKEEPTTL {
+		if expiration := string(options.ExpirationType); expiration != "" {
+			args = append(args, expiration)
+			if !strings.EqualFold(expiration, string(SAddEXExpirationKEEPTTL)) {
 				args = append(args, options.ExpirationVal)
 			}
 		}
