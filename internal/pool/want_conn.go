@@ -94,7 +94,11 @@ func (q *wantConnQueue) dequeue() (*wantConn, bool) {
 	}
 
 	item := q.items[0]
+	q.items[0] = nil
 	q.items = q.items[1:]
+	if len(q.items) == 0 {
+		q.items = nil
+	}
 	return item, true
 }
 
@@ -107,8 +111,12 @@ func (q *wantConnQueue) discardDoneAtFront() int {
 			break
 		}
 
+		q.items[0] = nil
 		q.items = q.items[1:]
 		count++
+	}
+	if len(q.items) == 0 {
+		q.items = nil
 	}
 
 	return count
