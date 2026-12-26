@@ -819,6 +819,60 @@ func (cmd *baseCmd) cloneBaseCmd() baseCmd {
 	}
 }
 
+// cloneReplyValue returns a copy of a reply value. Slices, maps and big
+// integers are copied with everything nested in them, so that a command and
+// its clone never share a mutable value. Other values are returned as they are,
+// because the reply reader never puts a mutable value inside them.
+func cloneReplyValue(val interface{}) interface{} {
+	switch val := val.(type) {
+	case []interface{}:
+		return cloneReplySlice(val)
+	case map[string]interface{}:
+		if val == nil {
+			return val
+		}
+		cloned := make(map[string]interface{}, len(val))
+		for k, v := range val {
+			cloned[k] = cloneReplyValue(v)
+		}
+		return cloned
+	case map[interface{}]interface{}:
+		if val == nil {
+			return val
+		}
+		cloned := make(map[interface{}]interface{}, len(val))
+		for k, v := range val {
+			cloned[k] = cloneReplyValue(v)
+		}
+		return cloned
+	case *big.Int:
+		if val == nil {
+			return val
+		}
+		return new(big.Int).Set(val)
+	case []byte:
+		if val == nil {
+			return val
+		}
+		return slices.Clone(val)
+	default:
+		return val
+	}
+}
+
+// cloneReplySlice copies a reply slice and every nested value in it. A nil
+// slice stays nil, so that a clone does not turn a null reply into an empty one.
+func cloneReplySlice(val []interface{}) []interface{} {
+	if val == nil {
+		return nil
+	}
+	cloned := make([]interface{}, len(val))
+	for i, v := range val {
+		cloned[i] = cloneReplyValue(v)
+	}
+	return cloned
+}
+
 //------------------------------------------------------------------------------
 
 type Cmd struct {
@@ -1196,7 +1250,7 @@ func (cmd *Cmd) readReply(rd *proto.Reader) (err error) {
 func (cmd *Cmd) Clone() Cmder {
 	return &Cmd{
 		baseCmd: cmd.cloneBaseCmd(),
-		val:     cmd.val,
+		val:     cloneReplyValue(cmd.val),
 	}
 }
 
@@ -1506,14 +1560,9 @@ func (cmd *SliceCmd) readReply(rd *proto.Reader) (err error) {
 }
 
 func (cmd *SliceCmd) Clone() Cmder {
-	var val []interface{}
-	if cmd.val != nil {
-		val = make([]interface{}, len(cmd.val))
-		copy(val, cmd.val)
-	}
 	return &SliceCmd{
 		baseCmd: cmd.cloneBaseCmd(),
-		val:     val,
+		val:     cloneReplySlice(cmd.val),
 	}
 }
 
@@ -3183,11 +3232,7 @@ func (cmd *MapStringSliceInterfaceCmd) Clone() Cmder {
 	if cmd.val != nil {
 		val = make(map[string][]interface{}, len(cmd.val))
 		for k, v := range cmd.val {
-			if v != nil {
-				newSlice := make([]interface{}, len(v))
-				copy(newSlice, v)
-				val[k] = newSlice
-			}
+			val[k] = cloneReplySlice(v)
 		}
 	}
 	return &MapStringSliceInterfaceCmd{
@@ -7499,7 +7544,7 @@ func (cmd *MapStringInterfaceCmd) Clone() Cmder {
 	if cmd.val != nil {
 		val = make(map[string]interface{}, len(cmd.val))
 		for k, v := range cmd.val {
-			val[k] = v
+			val[k] = cloneReplyValue(v)
 		}
 	}
 	return &MapStringInterfaceCmd{
@@ -7682,7 +7727,7 @@ func (cmd *MapMapStringInterfaceCmd) Clone() Cmder {
 	if cmd.val != nil {
 		val = make(map[string]interface{}, len(cmd.val))
 		for k, v := range cmd.val {
-			val[k] = v
+			val[k] = cloneReplyValue(v)
 		}
 	}
 	return &MapMapStringInterfaceCmd{
@@ -7768,7 +7813,7 @@ func (cmd *MapStringInterfaceSliceCmd) Clone() Cmder {
 			if m != nil {
 				val[i] = make(map[string]interface{}, len(m))
 				for k, v := range m {
-					val[i][k] = v
+					val[i][k] = cloneReplyValue(v)
 				}
 			}
 		}
