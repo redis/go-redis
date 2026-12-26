@@ -850,6 +850,11 @@ func cloneReplyValue(val interface{}) interface{} {
 			return val
 		}
 		return new(big.Int).Set(val)
+	case []byte:
+		if val == nil {
+			return val
+		}
+		return slices.Clone(val)
 	default:
 		return val
 	}

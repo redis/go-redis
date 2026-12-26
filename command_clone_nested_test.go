@@ -22,6 +22,17 @@ func TestCloneCopiesNestedReplyValues(t *testing.T) {
 		assertNestedSliceCopy(t, cmd.Clone().(*Cmd).Val(), cmd.Val())
 	})
 
+	t.Run("Cmd []byte", func(t *testing.T) {
+		orig := []byte("abc")
+		cmd := NewCmd(ctx)
+		cmd.SetVal(orig)
+		clone := cmd.Clone().(*Cmd)
+		clone.Val().([]byte)[0] = 'z'
+		if got := string(orig); got != "abc" {
+			t.Fatalf("changing the clone changed the original: got %q, want %q", got, "abc")
+		}
+	})
+
 	t.Run("Cmd big.Int", func(t *testing.T) {
 		orig := big.NewInt(42)
 		cmd := NewCmd(ctx)
