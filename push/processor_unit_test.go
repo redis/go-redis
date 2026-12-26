@@ -457,7 +457,9 @@ func TestProcessPendingNotifications_RESP3PubSubMessageLossRegression(t *testing
 	rd := proto.NewReader(&chunkedReader3839{data: []byte(stream), chunkSize: chunkSize})
 	processor := NewProcessor()
 	ctx := context.Background()
-	handlerCtx := NotificationHandlerContext{IsBlocking: true}
+	// Models a PubSub connection: the processor leaves the frames and the
+	// PubSub reader below delivers them.
+	handlerCtx := NotificationHandlerContext{IsBlocking: true, PubSub: struct{}{}}
 
 	delivered := 0
 	for {

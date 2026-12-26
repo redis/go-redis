@@ -169,14 +169,15 @@ func TestProcessor_BufferedContinuationStopsBeforeAnotherRead(t *testing.T) {
 	}
 }
 
-// TestProcessor_LeavesClientReservedPush: a client-reserved (Pub/Sub) push whose
-// header fits the buffer must be left in the reader for the specialized reader,
-// not consumed by generic processing.
-func TestProcessor_LeavesClientReservedPush(t *testing.T) {
+// TestProcessor_LeavesPubSubPushOnPubSubConnection: a client-reserved (Pub/Sub)
+// push whose header fits the buffer must be left in the reader for the PubSub
+// reader, not consumed by generic processing.
+func TestProcessor_LeavesPubSubPushOnPubSubConnection(t *testing.T) {
 	full := ">2\r\n$7\r\nmessage\r\n$2\r\nhi\r\n"
 	rd := proto.NewReader(strings.NewReader(full))
 	p := NewProcessor()
-	if err := p.ProcessPendingNotifications(context.Background(), NotificationHandlerContext{}, rd); err != nil {
+	handlerCtx := NotificationHandlerContext{PubSub: struct{}{}}
+	if err := p.ProcessPendingNotifications(context.Background(), handlerCtx, rd); err != nil {
 		t.Fatalf("ProcessPendingNotifications: %v", err)
 	}
 	// Not consumed: the frame is still readable.
@@ -187,6 +188,47 @@ func TestProcessor_LeavesClientReservedPush(t *testing.T) {
 	if arr, ok := reply.([]interface{}); !ok || len(arr) != 2 || arr[0] != "message" {
 		t.Fatalf("unexpected reply: %#v", reply)
 	}
+}
+
+// TestProcessor_ConsumesPubSubPushOnClientConnection: on a pooled client
+// connection no PubSub reader consumes pub/sub frames. A frame left in the
+// reader is then read as the next command's reply (#4588), so it must be
+// consumed and dropped here.
+func TestProcessor_ConsumesPubSubPushOnClientConnection(t *testing.T) {
+	t.Run("message frame is consumed", func(t *testing.T) {
+		full := ">2\r\n$7\r\nmessage\r\n$2\r\nhi\r\n+OK\r\n"
+		rd := proto.NewReader(strings.NewReader(full))
+		p := NewProcessor()
+		if err := p.ProcessPendingNotifications(context.Background(), NotificationHandlerContext{}, rd); err != nil {
+			t.Fatalf("ProcessPendingNotifications: %v", err)
+		}
+		reply, err := rd.ReadReply()
+		if err != nil {
+			t.Fatalf("ReadReply: %v", err)
+		}
+		if s, ok := reply.(string); !ok || s != "OK" {
+			t.Fatalf("the push frame must be consumed, got reply %#v", reply)
+		}
+	})
+
+	// A raw SUBSCRIBE sent through the command path gets no other reply, so its
+	// acknowledgement must stay readable.
+	t.Run("subscription acknowledgement is left", func(t *testing.T) {
+		full := ">3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n"
+		rd := proto.NewReader(strings.NewReader(full))
+		p := NewProcessor()
+		if err := p.ProcessPendingNotifications(context.Background(), NotificationHandlerContext{}, rd); err != nil {
+			t.Fatalf("ProcessPendingNotifications: %v", err)
+		}
+		reply, err := rd.ReadReply()
+		if err != nil {
+			t.Fatalf("ReadReply: %v", err)
+		}
+		arr, ok := reply.([]interface{})
+		if !ok || len(arr) != 3 || arr[0] != "subscribe" {
+			t.Fatalf("the acknowledgement must stay readable, got reply %#v", reply)
+		}
+	})
 }
 
 // TestHandler implements NotificationHandler interface for testing
@@ -1137,10 +1179,11 @@ func TestProcessorWithFakeBuffer(t *testing.T) {
 		reader := createReaderWithPrimedBuffer(buf)
 
 		ctx := context.Background()
+		// A PubSub connection: its own reader consumes the pub/sub frames.
 		handlerCtx := NotificationHandlerContext{
 			Client:     nil,
 			ConnPool:   nil,
-			PubSub:     nil,
+			PubSub:     struct{}{},
 			Conn:       createMockConnection(),
 			IsBlocking: false,
 		}
