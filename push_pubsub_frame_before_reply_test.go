@@ -91,6 +91,24 @@ func stubClient(t *testing.T, verb, push, reply string) *Client {
 	})
 }
 
+// A raw SUBSCRIBE sent through the command path gets its acknowledgement as a
+// push frame, and nothing after it. The processor must leave that frame in the
+// reader, or the command blocks until the read timeout.
+func TestRawSubscribeStillGetsItsAck(t *testing.T) {
+	ack := ">3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n"
+	client := stubClient(t, "SUBSCRIBE", "subscribe", ack)
+	defer client.Close()
+
+	res, err := client.Do(context.Background(), "SUBSCRIBE", "ch").Result()
+	if err != nil {
+		t.Fatalf("Do(SUBSCRIBE) error: %v", err)
+	}
+	arr, ok := res.([]interface{})
+	if !ok || len(arr) != 3 || arr[0] != "subscribe" {
+		t.Fatalf("Do(SUBSCRIBE) = %#v, want the subscribe acknowledgement", res)
+	}
+}
+
 // A pub/sub push frame that arrives on a client connection that never
 // subscribed must not be read as the reply to the next command. Before the fix
 // it was, so a server error looked like a success (#4588).

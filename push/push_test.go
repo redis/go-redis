@@ -195,19 +195,40 @@ func TestProcessor_LeavesPubSubPushOnPubSubConnection(t *testing.T) {
 // reader is then read as the next command's reply (#4588), so it must be
 // consumed and dropped here.
 func TestProcessor_ConsumesPubSubPushOnClientConnection(t *testing.T) {
-	full := ">2\r\n$7\r\nmessage\r\n$2\r\nhi\r\n+OK\r\n"
-	rd := proto.NewReader(strings.NewReader(full))
-	p := NewProcessor()
-	if err := p.ProcessPendingNotifications(context.Background(), NotificationHandlerContext{}, rd); err != nil {
-		t.Fatalf("ProcessPendingNotifications: %v", err)
-	}
-	reply, err := rd.ReadReply()
-	if err != nil {
-		t.Fatalf("ReadReply: %v", err)
-	}
-	if s, ok := reply.(string); !ok || s != "OK" {
-		t.Fatalf("the push frame must be consumed, got reply %#v", reply)
-	}
+	t.Run("message frame is consumed", func(t *testing.T) {
+		full := ">2\r\n$7\r\nmessage\r\n$2\r\nhi\r\n+OK\r\n"
+		rd := proto.NewReader(strings.NewReader(full))
+		p := NewProcessor()
+		if err := p.ProcessPendingNotifications(context.Background(), NotificationHandlerContext{}, rd); err != nil {
+			t.Fatalf("ProcessPendingNotifications: %v", err)
+		}
+		reply, err := rd.ReadReply()
+		if err != nil {
+			t.Fatalf("ReadReply: %v", err)
+		}
+		if s, ok := reply.(string); !ok || s != "OK" {
+			t.Fatalf("the push frame must be consumed, got reply %#v", reply)
+		}
+	})
+
+	// A raw SUBSCRIBE sent through the command path gets no other reply, so its
+	// acknowledgement must stay readable.
+	t.Run("subscription acknowledgement is left", func(t *testing.T) {
+		full := ">3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n"
+		rd := proto.NewReader(strings.NewReader(full))
+		p := NewProcessor()
+		if err := p.ProcessPendingNotifications(context.Background(), NotificationHandlerContext{}, rd); err != nil {
+			t.Fatalf("ProcessPendingNotifications: %v", err)
+		}
+		reply, err := rd.ReadReply()
+		if err != nil {
+			t.Fatalf("ReadReply: %v", err)
+		}
+		arr, ok := reply.([]interface{})
+		if !ok || len(arr) != 3 || arr[0] != "subscribe" {
+			t.Fatalf("the acknowledgement must stay readable, got reply %#v", reply)
+		}
+	})
 }
 
 // TestHandler implements NotificationHandler interface for testing

@@ -151,11 +151,16 @@ func (p *Processor) processPendingNotifications(
 			// surfaces at ReadReply below (fatal → the reply-expected drain retires
 			// the conn); a non-string name is gracefully ignored (the type assertion
 			// below fails, so no handler runs).
+		} else if isSubscriptionAckName(notificationName) {
+			// A subscription acknowledgement is the only reply of a raw
+			// SUBSCRIBE or UNSUBSCRIBE sent through the command path, so it must
+			// stay in the reader on every connection.
+			break
 		} else if willHandleNotificationInClient(notificationName) && handlerCtx.PubSub != nil {
-			// Leave the frame for the PubSub reader, but only on a PubSub
-			// connection: that reader consumes pub/sub frames itself. On a pooled
-			// client connection nothing reads them, so a frame left here is read
-			// as the reply to the next command (#4588).
+			// Leave the message frame for the PubSub reader, but only on a
+			// PubSub connection: that reader consumes pub/sub frames itself. On a
+			// pooled client connection nothing reads them, so a frame left here
+			// is read as the reply to the next command (#4588).
 			break
 		}
 
@@ -278,6 +283,20 @@ func (v *VoidProcessor) ProcessPendingNotifications(ctx context.Context, handler
 		}
 	}
 	return nil
+}
+
+// isSubscriptionAckName reports whether a push frame with this name
+// acknowledges a subscription command. A raw SUBSCRIBE sent through the command
+// path has no other reply, so these frames are never consumed here.
+func isSubscriptionAckName(notificationType string) bool {
+	switch notificationType {
+	case "subscribe", "unsubscribe",
+		"psubscribe", "punsubscribe",
+		"ssubscribe", "sunsubscribe":
+		return true
+	default:
+		return false
+	}
 }
 
 // willHandleNotificationInClient checks if a notification type should be ignored by the push notification
