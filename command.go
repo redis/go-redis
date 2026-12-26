@@ -2553,6 +2553,9 @@ func (cmd *StringSliceCmd) String() string {
 
 func (cmd *StringSliceCmd) ScanSlice(container interface{}) error {
 	cmd.await()
+	if cmd.err != nil {
+		return cmd.err
+	}
 	return proto.ScanSlice(cmd.val, container)
 }
 
