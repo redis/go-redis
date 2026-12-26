@@ -130,6 +130,9 @@ func (cmd *JSONCmd) Result() (string, error) {
 // Expanded returns the result of the JSON.GET command as unmarshalled JSON.
 func (cmd *JSONCmd) Expanded() (interface{}, error) {
 	cmd.await()
+	if cmd.err != nil {
+		return nil, cmd.err
+	}
 	if len(cmd.val) != 0 && cmd.expanded == nil {
 		err := json.Unmarshal([]byte(cmd.val), &cmd.expanded)
 		if err != nil {
