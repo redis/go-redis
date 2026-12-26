@@ -40,6 +40,9 @@ func TestSetMemberExpirationArgs(t *testing.T) {
 		{pipe.SAddEXWithArgs(ctx, "s", &redis.SAddEXOptions{
 			ExpirationType: redis.SAddEXExpirationKEEPTTL,
 		}, "a"), []interface{}{"saddex", "s", "KEEPTTL", "MEMBERS", 1, "a"}},
+		{pipe.SAddEXWithArgs(ctx, "s", &redis.SAddEXOptions{
+			ExpirationType: "KeepTTL", ExpirationVal: 60,
+		}, "a"), []interface{}{"saddex", "s", "KeepTTL", "MEMBERS", 1, "a"}},
 	}
 	for _, tt := range tests {
 		if got := tt.cmd.Args(); !reflect.DeepEqual(got, tt.want) {
