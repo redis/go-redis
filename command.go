@@ -1609,6 +1609,9 @@ func (cmd *IntCmd) Result() (int64, error) {
 
 func (cmd *IntCmd) Uint64() (uint64, error) {
 	cmd.await()
+	if cmd.err == nil && cmd.val < 0 {
+		return toUint64(cmd.val)
+	}
 	return uint64(cmd.val), cmd.err
 }
 

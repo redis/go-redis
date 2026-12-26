@@ -12,6 +12,29 @@ import (
 	"github.com/redis/go-redis/v9/internal/proto"
 )
 
+func TestIntCmdUint64(t *testing.T) {
+	for _, n := range []int64{math.MinInt64, -1, 0, 42, math.MaxInt64} {
+		s := strconv.FormatInt(n, 10)
+		cmd := NewIntCmd(t.Context(), "decr", "counter")
+		if err := cmd.readReply(proto.NewReader(strings.NewReader(":" + s + "\r\n"))); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := cmd.Uint64()
+		want, wantErr := strconv.ParseUint(s, 10, 64)
+		if got != want || fmt.Sprint(err) != fmt.Sprint(wantErr) {
+			t.Errorf("Uint64() for %s = %v, %v; want %v, %v", s, got, err, want, wantErr)
+		}
+		if val, err := cmd.Result(); val != n || err != nil {
+			t.Errorf("Result() after Uint64() = %v, %v; want %v, nil", val, err, n)
+		}
+	}
+
+	if _, err := NewIntResult(-1, Nil).Uint64(); err != Nil {
+		t.Errorf("Uint64() error = %v, want %v", err, Nil)
+	}
+}
+
 // An integer reply that does not fit in an int, which happens where int is 32
 // bits, must give Cmd.Int the range error it gives for the same number in a
 // bulk string, not a truncated value.
