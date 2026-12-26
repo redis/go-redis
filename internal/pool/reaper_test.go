@@ -185,25 +185,28 @@ func TestReaperRefillsMinIdle(t *testing.T) {
 }
 
 func TestReaperGoroutineStopsOnClose(t *testing.T) {
-	p := reaperPool(t, Options{
+	p := newReaperPool(t, Options{
 		ConnMaxLifetime:             time.Hour,
-		ConnMaxLifetimeReapInterval: time.Millisecond,
+		ConnMaxLifetimeReapInterval: time.Hour,
 	})
 	if p.reaperDone == nil {
 		t.Fatal("reaper not started")
 	}
-	_ = p.Close()
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-p.reaperDone:
-	case <-time.After(2 * time.Second):
+	default:
 		t.Fatal("reaper goroutine still running after Close")
 	}
 }
 
 func TestReaperDoesNotKeepDroppedPoolAlive(t *testing.T) {
+	// Collection must wake the reaper without waiting for the next tick.
 	p := newReaperPool(t, Options{
 		ConnMaxLifetime:             time.Hour,
-		ConnMaxLifetimeReapInterval: time.Millisecond,
+		ConnMaxLifetimeReapInterval: time.Hour,
 	})
 	done := p.reaperDone
 	wp := weak.Make(p)

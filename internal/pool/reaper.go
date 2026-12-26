@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"runtime"
 	"time"
 	"weak"
 )
@@ -12,8 +13,8 @@ import (
 // set and at least one of ConnMaxLifetime or ConnMaxIdleTime is set.
 //
 // The goroutine holds the pool through a weak pointer, so a pool that is
-// dropped without Close can still be collected (see the AddCleanup in
-// NewConnPool); the goroutine then exits.
+// dropped without Close can still be collected. The cleanup wakes the
+// goroutine without waiting for the next tick.
 func (p *ConnPool) startLifetimeReaper() {
 	interval := p.cfg.ConnMaxLifetimeReapInterval
 	if interval <= 0 || (p.cfg.ConnMaxLifetime <= 0 && p.cfg.ConnMaxIdleTime <= 0) {
@@ -21,15 +22,20 @@ func (p *ConnPool) startLifetimeReaper() {
 	}
 	wp := weak.Make(p)
 	closedCh := p.closedCh
+	collectedCh := make(chan struct{})
+	cleanup := runtime.AddCleanup(p, closeCollectedCh, collectedCh)
 	done := make(chan struct{})
 	p.reaperDone = done
 	go func() {
 		defer close(done)
+		defer cleanup.Stop() // Close keeps the pool alive while it waits for done.
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
 			select {
 			case <-closedCh:
+				return
+			case <-collectedCh:
 				return
 			case <-t.C:
 				pool := wp.Value()
@@ -41,6 +47,8 @@ func (p *ConnPool) startLifetimeReaper() {
 		}
 	}()
 }
+
+func closeCollectedCh(ch chan struct{}) { close(ch) }
 
 // expiredIdle mirrors the lifetime and idle-time checks in isHealthyConn.
 func (p *ConnPool) expiredIdle(cn *Conn, nowNs int64) bool {
