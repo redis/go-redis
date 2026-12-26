@@ -135,3 +135,17 @@ func TestSliceCmdScanHMGetAnyCase(t *testing.T) {
 		}
 	}
 }
+
+func TestStringSliceCmdScanSliceReturnsCommandError(t *testing.T) {
+	want := errors.New("command failed")
+	for _, val := range [][]string{nil, {"one", "", "three"}} {
+		cmd := redis.NewStringSliceResult(val, want)
+		dst := []string{"keep"}
+		if err := cmd.ScanSlice(&dst); err != want {
+			t.Errorf("ScanSlice with reply %q returned %v, want %v", val, err, want)
+		}
+		if len(dst) != 1 || dst[0] != "keep" {
+			t.Errorf("ScanSlice with reply %q changed destination to %q", val, dst)
+		}
+	}
+}
