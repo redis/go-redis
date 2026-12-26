@@ -3,9 +3,11 @@ package pool
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
+	"weak"
 )
 
 func (q *wantConnQueue) len() int {
@@ -259,6 +261,80 @@ func TestWantConnQueue_enqueue_dequeue(t *testing.T) {
 	}
 	if item != nil {
 		t.Error("dequeue() from empty queue should return nil")
+	}
+}
+
+func TestWantConnQueue_ReleasesWaiters(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		discard bool
+		partial bool
+	}{
+		{name: "dequeue/full"},
+		{name: "dequeue/partial", partial: true},
+		{name: "discardDoneAtFront/full", discard: true},
+		{name: "discardDoneAtFront/partial", discard: true, partial: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Leave spare capacity so reslicing alone cannot reduce it to zero.
+			q := &wantConnQueue{items: make([]*wantConn, 0, 4)}
+			var removed [2]weak.Pointer[wantConn]
+			for i := range removed {
+				w := &wantConn{done: tt.discard}
+				removed[i] = weak.Make(w)
+				q.enqueue(w)
+			}
+
+			slow := &wantConn{result: make(chan wantConnResult, 1)}
+			fast := &wantConn{result: make(chan wantConnResult, 1)}
+			if tt.partial {
+				q.enqueue(slow)
+				q.enqueue(fast)
+			}
+
+			if tt.discard {
+				if n := q.discardDoneAtFront(); n != len(removed) {
+					t.Fatalf("discardDoneAtFront() = %d, want %d", n, len(removed))
+				}
+			} else {
+				for i := range removed {
+					if _, ok := q.dequeue(); !ok {
+						t.Fatalf("dequeue() failed for waiter %d", i)
+					}
+				}
+			}
+
+			runtime.GC()
+			for i, ref := range removed {
+				if ref.Value() != nil {
+					t.Errorf("removed waiter %d is still reachable", i)
+				}
+			}
+			runtime.KeepAlive(q)
+
+			if !tt.partial {
+				if got := cap(q.items); got != 0 {
+					t.Errorf("drained queue capacity = %d, want 0", got)
+				}
+				q.enqueue(slow)
+				q.enqueue(fast)
+			}
+
+			// The first waiter reads its result last but must get the first connection.
+			conns := []*Conn{{}, {}}
+			for i, want := range []*wantConn{slow, fast} {
+				w, ok := q.dequeue()
+				if !ok || w != want {
+					t.Fatalf("dequeue() did not return waiter %d in FIFO order", i)
+				}
+				if !w.tryDeliver(conns[i], nil) {
+					t.Fatalf("failed to deliver to waiter %d", i)
+				}
+			}
+			if (<-fast.result).cn != conns[1] || (<-slow.result).cn != conns[0] {
+				t.Error("connections delivered out of FIFO order")
+			}
+		})
 	}
 }
 
