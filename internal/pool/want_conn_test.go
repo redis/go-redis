@@ -3,15 +3,18 @@ package pool
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
+	"weak"
 )
 
 func (q *wantConnQueue) len() int {
-	q.mu.RLock()
-	defer q.mu.RUnlock()
-	return len(q.items)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.count
 }
 
 func TestWantConn_getCtxForDial(t *testing.T) {
@@ -913,5 +916,284 @@ func TestWantConnQueue_len_Concurrent(t *testing.T) {
 	expectedLength := numWriters * operations
 	if length := q.len(); length != expectedLength {
 		t.Errorf("final queue len() = %d, want %d", length, expectedLength)
+	}
+}
+
+func TestWantConnQueue_DifferentialOracle(t *testing.T) {
+	// Zero-value wantConnQueue works identically to newWantConnQueue.
+	var zeroQ wantConnQueue
+	if got, ok := zeroQ.dequeue(); ok || got != nil {
+		t.Fatalf("zero queue dequeue = (%v, %v), want (nil, false)", got, ok)
+	}
+	if got := zeroQ.discardDoneAtFront(); got != 0 {
+		t.Fatalf("zero queue discardDoneAtFront = %d, want 0", got)
+	}
+	w0 := &wantConn{ctx: context.Background(), result: make(chan wantConnResult, 1)}
+	zeroQ.enqueue(w0)
+	if got, ok := zeroQ.dequeue(); !ok || got != w0 {
+		t.Fatalf("zero queue dequeue = (%v, %v), want (%v, true)", got, ok, w0)
+	}
+
+	// Deterministic wrap-around grow, unwrapped shrink, wrapped shrink, and multi-step shrink.
+	q := newWantConnQueue()
+	var ref []*wantConn
+
+	checkLen := func(step string) {
+		t.Helper()
+		if q.len() != len(ref) {
+			t.Fatalf("%s: len() = %d, want %d", step, q.len(), len(ref))
+		}
+	}
+	push := func() *wantConn {
+		w := &wantConn{ctx: context.Background(), result: make(chan wantConnResult, 1)}
+		q.enqueue(w)
+		ref = append(ref, w)
+		return w
+	}
+	pop := func(step string) {
+		t.Helper()
+		got, ok := q.dequeue()
+		if len(ref) == 0 {
+			if ok || got != nil {
+				t.Fatalf("%s: dequeue on empty = (%v, %v), want (nil, false)", step, got, ok)
+			}
+			return
+		}
+		want := ref[0]
+		ref = ref[1:]
+		if !ok || got != want {
+			t.Fatalf("%s: dequeue = (%p, %v), want (%p, true)", step, got, ok, want)
+		}
+	}
+	discard := func(step string) {
+		t.Helper()
+		got := q.discardDoneAtFront()
+		want := 0
+		for len(ref) > 0 && !ref[0].isOngoing() {
+			ref = ref[1:]
+			want++
+		}
+		if got != want {
+			t.Fatalf("%s: discardDoneAtFront = %d, want %d", step, got, want)
+		}
+	}
+
+	// 1. Trigger wrapped grow (head > 0 when full).
+	for range 6 {
+		push()
+	}
+	for range 4 {
+		pop("wrap-grow-prep")
+	}
+	for range 12 {
+		push()
+	}
+	checkLen("after-wrap-grow")
+
+	// 2. Burst above 4096, drain to empty via discardDoneAtFront (multi-step shrink).
+	for range 4100 {
+		push()
+	}
+	for _, w := range ref {
+		w.done = true
+	}
+	discard("multi-step-empty-shrink")
+	checkLen("after-empty-shrink")
+
+	// 3. Burst to 2048, drain unwrapped until shrink triggers (tail <= cap).
+	for range 1500 {
+		push()
+	}
+	for range 1100 {
+		pop("unwrapped-shrink")
+	}
+	checkLen("after-unwrapped-shrink")
+	for len(ref) > 0 {
+		pop("drain-3")
+	}
+
+	// 4. Burst to 2048, advance head past wrap boundary without shrinking, then shrink while wrapped (tail > cap).
+	for range 1200 {
+		push()
+	}
+	for range 600 {
+		pop("wrap-shrink-advance-1")
+	}
+	for range 600 {
+		push()
+	}
+	for range 600 {
+		pop("wrap-shrink-advance-2")
+	}
+	for range 600 {
+		push()
+	}
+	for range 600 {
+		pop("wrap-shrink-advance-3")
+	}
+	// Now head=1800, count=600, cap=2048 (tail=2400 > 2048). Popping 88 -> head=1888, count=512 triggers wrapped shrink.
+	for range 88 {
+		pop("wrapped-shrink")
+	}
+	checkLen("after-wrapped-shrink")
+	for len(ref) > 0 {
+		pop("drain-4")
+	}
+
+	// 5. Randomized differential oracle over 10,000 mixed operations.
+	rng := rand.New(rand.NewPCG(0xfeed, 0xcafe))
+	for i := range 10000 {
+		switch rng.IntN(10) {
+		case 0, 1, 2, 3, 4:
+			push()
+		case 5, 6, 7:
+			pop("rand-pop")
+		case 8:
+			if len(ref) > 0 {
+				idx := rng.IntN(len(ref))
+				ref[idx].mu.Lock()
+				ref[idx].done = true
+				ref[idx].mu.Unlock()
+			}
+			discard("rand-discard")
+		case 9:
+			if len(ref) > 0 {
+				ref[0].mu.Lock()
+				ref[0].done = true
+				ref[0].mu.Unlock()
+			}
+			discard("rand-discard-front")
+		}
+		if i%250 == 0 {
+			checkLen("rand-check")
+		}
+	}
+	for len(ref) > 0 {
+		pop("rand-drain")
+	}
+	checkLen("final")
+}
+
+func TestWantConnQueue_EnqueueDequeueZeroAllocs(t *testing.T) {
+	// Not parallel: testing.AllocsPerRun requires sequential execution.
+	w := &wantConn{ctx: context.Background(), result: make(chan wantConnResult, 1)}
+
+	// Single-item steady-state enqueue + dequeue.
+	q1 := newWantConnQueue()
+	q1.enqueue(w)
+	q1.dequeue()
+	allocs := testing.AllocsPerRun(200, func() {
+		q1.enqueue(w)
+		if got, ok := q1.dequeue(); !ok || got != w {
+			t.Fatal("unexpected dequeue result")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("steady-state enqueue+dequeue allocated %.0f times/op, want 0", allocs)
+	}
+
+	// Steady-depth (32 items in flight) enqueue + dequeue across many wrap-arounds.
+	q32 := newWantConnQueue()
+	for range 32 {
+		q32.enqueue(w)
+	}
+	allocs = testing.AllocsPerRun(200, func() {
+		q32.enqueue(w)
+		if got, ok := q32.dequeue(); !ok || got != w {
+			t.Fatal("unexpected dequeue result")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("steady-depth enqueue+dequeue allocated %.0f times/op, want 0", allocs)
+	}
+
+	// Steady-state enqueue(done) + discardDoneAtFront.
+	wDone := &wantConn{done: true}
+	qDiscard := newWantConnQueue()
+	qDiscard.enqueue(wDone)
+	qDiscard.discardDoneAtFront()
+	allocs = testing.AllocsPerRun(200, func() {
+		qDiscard.enqueue(wDone)
+		if n := qDiscard.discardDoneAtFront(); n != 1 {
+			t.Fatalf("discardDoneAtFront() = %d, want 1", n)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("steady-state enqueue+discardDoneAtFront allocated %.0f times/op, want 0", allocs)
+	}
+}
+
+func TestWantConnQueue_DequeueAndDiscardReleasePointers(t *testing.T) {
+	q := newWantConnQueue()
+	sentinel := &wantConn{ctx: context.Background(), result: make(chan wantConnResult, 1)}
+
+	// Helper creates a wantConn in its own frame so no local variable pins it.
+	enqueueAndWeak := func(done bool) weak.Pointer[wantConn] {
+		w := &wantConn{done: done}
+		q.enqueue(w)
+		return weak.Make(w)
+	}
+
+	wpDeq := enqueueAndWeak(false)
+	q.enqueue(sentinel)
+	if _, ok := q.dequeue(); !ok {
+		t.Fatal("expected dequeue to succeed")
+	}
+
+	for range 10 {
+		runtime.GC()
+		if wpDeq.Value() == nil {
+			break
+		}
+	}
+	if wpDeq.Value() != nil {
+		t.Fatal("dequeued *wantConn is still retained by wantConnQueue backing array")
+	}
+
+	// Drain sentinel, then verify discardDoneAtFront also clears popped slots.
+	q.dequeue()
+	wpDisc := enqueueAndWeak(true)
+	q.enqueue(sentinel)
+	if n := q.discardDoneAtFront(); n != 1 {
+		t.Fatalf("discardDoneAtFront() = %d, want 1", n)
+	}
+
+	for range 10 {
+		runtime.GC()
+		if wpDisc.Value() == nil {
+			break
+		}
+	}
+	if wpDisc.Value() != nil {
+		t.Fatal("discarded *wantConn is still retained by wantConnQueue backing array")
+	}
+	runtime.KeepAlive(q)
+	runtime.KeepAlive(sentinel)
+}
+
+func BenchmarkWantConnQueue_SteadyDepth64(b *testing.B) {
+	q := newWantConnQueue()
+	w := &wantConn{ctx: context.Background(), result: make(chan wantConnResult, 1)}
+	for range 64 {
+		q.enqueue(w)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		q.enqueue(w)
+		q.dequeue()
+	}
+}
+
+func BenchmarkWantConnQueue_DiscardDoneAtFront(b *testing.B) {
+	q := newWantConnQueue()
+	wDone := &wantConn{done: true}
+	q.enqueue(wDone)
+	q.discardDoneAtFront()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		q.enqueue(wDone)
+		q.discardDoneAtFront()
 	}
 }
