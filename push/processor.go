@@ -151,7 +151,11 @@ func (p *Processor) processPendingNotifications(
 			// surfaces at ReadReply below (fatal → the reply-expected drain retires
 			// the conn); a non-string name is gracefully ignored (the type assertion
 			// below fails, so no handler runs).
-		} else if willHandleNotificationInClient(notificationName) {
+		} else if willHandleNotificationInClient(notificationName) && handlerCtx.PubSub != nil {
+			// Leave the frame for the PubSub reader, but only on a PubSub
+			// connection: that reader consumes pub/sub frames itself. On a pooled
+			// client connection nothing reads them, so a frame left here is read
+			// as the reply to the next command (#4588).
 			break
 		}
 
