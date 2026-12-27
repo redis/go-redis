@@ -2672,6 +2672,26 @@ func (c *baseClient) cmdTimeout(cmd Cmder) time.Duration {
 	return c.opt.ReadTimeout
 }
 
+// pipelineReadTimeout returns the timeout for reading the replies of cmds sent
+// as one pipeline. The server runs blocking commands one after another, so
+// their timeouts add up. Commands that block forever do not lift the limit: a
+// pipeline stays bounded.
+func pipelineReadTimeout(readTimeout time.Duration, cmds []Cmder) time.Duration {
+	if readTimeout <= 0 {
+		return readTimeout // no deadline to extend
+	}
+	var block time.Duration
+	for _, cmd := range cmds {
+		if timeout := cmd.readTimeout(); timeout != nil && *timeout > 0 {
+			block += *timeout
+		}
+	}
+	if block == 0 {
+		return readTimeout
+	}
+	return readTimeout + block + 10*time.Second
+}
+
 // context returns the context for the current connection.
 // If the context timeout is enabled, it returns the original context.
 // Otherwise, it returns a new background context.
@@ -3116,7 +3136,7 @@ func (c *baseClient) pipelineProcessCmds(
 	}
 
 	var readErr error
-	if err := cn.WithReader(c.context(ctx), c.opt.ReadTimeout, func(rd *proto.Reader) error {
+	if err := cn.WithReader(c.context(ctx), pipelineReadTimeout(c.opt.ReadTimeout, cmds), func(rd *proto.Reader) error {
 		if err := c.himportReadInjectedReplies(ctx, cn, rd, injected); err != nil {
 			// Transport error with every batch reply unreadXX: stamp the
 			// batch like a write failure. The outer retry loop stamps only

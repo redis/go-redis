@@ -3619,7 +3619,7 @@ func (c *ClusterClient) processPipelineNodeConn(
 		return err
 	}
 
-	return cn.WithReader(c.context(ctx), c.opt.ReadTimeout, func(rd *proto.Reader) error {
+	return cn.WithReader(c.context(ctx), pipelineReadTimeout(c.opt.ReadTimeout, cmds), func(rd *proto.Reader) error {
 		if err := node.Client.himportReadInjectedReplies(ctx, cn, rd, injected); err != nil {
 			// Transport error with the batch replies unread: same handling
 			// as a write error — the batch may be retried on a fresh
