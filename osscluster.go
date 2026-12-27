@@ -2401,7 +2401,17 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 		if (newPolicy || c.opt.cscCustomFactory) && node != nil {
 			c.cscCheckNode(cmd, node.Client)
 		}
-		if ask {
+		if ask && cmd.readTimeout() != nil {
+			ask = false
+			// A pipeline reads with ReadTimeout, which would cut a blocking
+			// command short. Send ASKING on the same connection instead.
+			conn := node.Client.Conn()
+			lastErr = conn.Do(ctx, "asking").Err()
+			if lastErr == nil {
+				lastErr = conn.Process(ctx, cmd)
+			}
+			_ = conn.Close()
+		} else if ask {
 			ask = false
 			pipe := node.Client.Pipeline()
 			_ = pipe.Process(ctx, NewCmd(ctx, "asking"))

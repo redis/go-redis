@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/redis/go-redis/v9/internal/pool"
 
@@ -102,6 +103,58 @@ func TestClusterRedirectEmptyHost(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A blocking command that follows an ASK redirect must wait for its own
+// timeout, not for ReadTimeout.
+func TestClusterAskBlockingCommand(t *testing.T) {
+	if ln, err := net.Listen("tcp", "127.0.0.2:0"); err != nil {
+		t.Skipf("127.0.0.2 is not available: %v", err)
+	} else {
+		_ = ln.Close()
+	}
+
+	const readTimeout = 100 * time.Millisecond
+	var asking atomic.Bool
+	target := newRedirectTestServer(t, func(args []string) string {
+		switch args[0] {
+		case "asking":
+			asking.Store(true)
+		case "blpop":
+			if !asking.Swap(false) {
+				return "-ERR ASKING was not sent\r\n"
+			}
+			time.Sleep(3 * readTimeout)
+			return "*2\r\n$5\r\nqueue\r\n$3\r\njob\r\n"
+		case "hello":
+			return "%0\r\n"
+		}
+		return "+OK\r\n"
+	})
+	source := newRedirectTestServer(t, func(args []string) string {
+		switch args[0] {
+		case "blpop":
+			return "-ASK 0 " + target + "\r\n"
+		case "hello":
+			return "%0\r\n"
+		}
+		return "+OK\r\n"
+	})
+
+	client := NewClusterClient(&ClusterOptions{
+		ClusterSlots: func(context.Context) ([]ClusterSlot, error) {
+			return []ClusterSlot{{Start: 0, End: 16383, Nodes: []ClusterNode{{Addr: source}}}}, nil
+		},
+		DisableIdentity:          true,
+		ReadTimeout:              readTimeout,
+		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	val, err := client.BLPop(context.Background(), 0, "queue").Result()
+	if err != nil || len(val) != 2 || val[1] != "job" {
+		t.Fatalf("BLPop() = %q, %v; want [queue job], nil", val, err)
 	}
 }
 
