@@ -509,17 +509,37 @@ func (c *PubSub) newMessage(ctx context.Context, cn *pool.Conn, reply interface{
 			Payload: reply,
 		}, nil
 	case []interface{}:
-		switch kind := reply[0].(string); kind {
+		if len(reply) == 0 {
+			return nil, fmt.Errorf("redis: malformed pubsub reply: %#v", reply)
+		}
+		kind, ok := reply[0].(string)
+		if !ok {
+			return nil, fmt.Errorf("redis: malformed pubsub reply: %#v", reply)
+		}
+		switch kind {
 		case "subscribe", "unsubscribe", "psubscribe", "punsubscribe", "ssubscribe", "sunsubscribe":
+			if len(reply) < 3 {
+				return nil, fmt.Errorf("redis: malformed pubsub %s reply: %#v", kind, reply)
+			}
 			// Can be nil in case of "unsubscribe".
 			channel, _ := reply[1].(string)
+			count, ok := reply[2].(int64)
+			if !ok {
+				return nil, fmt.Errorf("redis: malformed pubsub %s reply: %#v", kind, reply)
+			}
 			return &Subscription{
 				Kind:    kind,
 				Channel: channel,
-				Count:   int(reply[2].(int64)),
+				Count:   int(count),
 			}, nil
 		case "message", "smessage":
-			channel := reply[1].(string)
+			if len(reply) < 3 {
+				return nil, fmt.Errorf("redis: malformed pubsub %s reply: %#v", kind, reply)
+			}
+			channel, ok := reply[1].(string)
+			if !ok {
+				return nil, fmt.Errorf("redis: malformed pubsub %s reply: %#v", kind, reply)
+			}
 			sharded := kind == "smessage"
 			switch payload := reply[2].(type) {
 			case string:
@@ -533,7 +553,11 @@ func (c *PubSub) newMessage(ctx context.Context, cn *pool.Conn, reply interface{
 			case []interface{}:
 				ss := make([]string, len(payload))
 				for i, s := range payload {
-					ss[i] = s.(string)
+					str, ok := s.(string)
+					if !ok {
+						return nil, fmt.Errorf("redis: malformed pubsub %s reply: %#v", kind, reply)
+					}
+					ss[i] = str
 				}
 				msg := &Message{
 					Channel:      channel,
@@ -556,18 +580,33 @@ func (c *PubSub) newMessage(ctx context.Context, cn *pool.Conn, reply interface{
 				return nil, fmt.Errorf("redis: unsupported pubsub message payload: %T", payload)
 			}
 		case "pmessage":
-			channel := reply[2].(string)
+			if len(reply) < 4 {
+				return nil, fmt.Errorf("redis: malformed pubsub %s reply: %#v", kind, reply)
+			}
+			pattern, ok1 := reply[1].(string)
+			channel, ok2 := reply[2].(string)
+			payload, ok3 := reply[3].(string)
+			if !ok1 || !ok2 || !ok3 {
+				return nil, fmt.Errorf("redis: malformed pubsub %s reply: %#v", kind, reply)
+			}
 			msg := &Message{
-				Pattern: reply[1].(string),
+				Pattern: pattern,
 				Channel: channel,
-				Payload: reply[3].(string),
+				Payload: payload,
 			}
 			// Record PubSub message received (pattern message, not sharded)
 			c.recorder().RecordPubSubMessage(ctx, cn, "received", channel, false)
 			return msg, nil
 		case "pong":
+			if len(reply) < 2 {
+				return nil, fmt.Errorf("redis: malformed pubsub %s reply: %#v", kind, reply)
+			}
+			payload, ok := reply[1].(string)
+			if !ok {
+				return nil, fmt.Errorf("redis: malformed pubsub %s reply: %#v", kind, reply)
+			}
 			return &Pong{
-				Payload: reply[1].(string),
+				Payload: payload,
 			}, nil
 		default:
 			return nil, fmt.Errorf("redis: unsupported pubsub message: %q", kind)
