@@ -945,3 +945,54 @@ func TestVectorScoreSliceSliceCmdReadReply(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractVectorSetCommandValue(t *testing.T) {
+	ctx := context.Background()
+	attr := `{"id":1}`
+	tests := []struct {
+		cmd   Cmder
+		reply string
+		want  any
+	}{
+		{
+			cmd:   NewVectorScoreSliceCmd(ctx, "vsim"),
+			reply: "%1\r\n+a\r\n,0.75\r\n",
+			want:  []VectorScore{{Name: "a", Score: 0.75}},
+		},
+		{
+			cmd:   NewVectorAttribSliceCmd(ctx, "vsim"),
+			reply: "*2\r\n+a\r\n+" + attr + "\r\n",
+			want:  []VectorAttrib{{Name: "a", Attribs: &attr}},
+		},
+		{
+			cmd:   NewVectorScoreAttribSliceCmd(ctx, "vsim"),
+			reply: "%1\r\n+a\r\n*2\r\n,0.5\r\n_\r\n",
+			want:  []VectorScoreAttrib{{Name: "a", Score: 0.5}},
+		},
+		{
+			cmd:   NewStringSliceSliceCmd(ctx, "vlinks"),
+			reply: "*1\r\n*1\r\n+a\r\n",
+			want:  [][]string{{"a"}},
+		},
+		{
+			cmd:   NewVectorScoreSliceSliceCmd(ctx, "vlinks"),
+			reply: "*1\r\n*2\r\n+a\r\n+0.5\r\n",
+			want:  [][]VectorScore{{{Name: "a", Score: 0.5}}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%T", tt.cmd), func(t *testing.T) {
+			if err := tt.cmd.readReply(proto.NewReader(strings.NewReader(tt.reply))); err != nil {
+				t.Fatal(err)
+			}
+			got, err := ExtractCommandValue(tt.cmd)
+			if err != nil || !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("ExtractCommandValue = %#v, %v, want %#v, nil", got, err, tt.want)
+			}
+			tt.cmd.SetErr(context.Canceled)
+			if _, err := ExtractCommandValue(tt.cmd); err != context.Canceled {
+				t.Errorf("ExtractCommandValue error = %v, want %v", err, context.Canceled)
+			}
+		})
+	}
+}
