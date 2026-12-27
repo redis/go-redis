@@ -2,6 +2,8 @@ package redis
 
 import (
 	"context"
+	"maps"
+	"strconv"
 	"testing"
 )
 
@@ -20,6 +22,43 @@ func pairsFromArgs(t *testing.T, args []interface{}) map[string]interface{} {
 		out[k] = args[i+1]
 	}
 	return out
+}
+
+func TestPipelineHSetMapArgs(t *testing.T) {
+	client := NewClient(&Options{})
+	defer client.Close()
+	pipe := client.Pipeline()
+	fields := make(map[string]interface{})
+	for i := range 64 {
+		fields[strconv.Itoa(i)] = i
+	}
+	args := pipe.HSet(t.Context(), "key", fields).Args()
+	if len(args) != 2+2*len(fields) || args[0] != "hset" || args[1] != "key" {
+		t.Fatalf("unexpected HSET arguments: %#v", args)
+	}
+	if got := pairsFromArgs(t, args[2:]); !maps.Equal(got, fields) {
+		t.Fatalf("got %#v, want %#v", got, fields)
+	}
+}
+
+func BenchmarkPipelineHSetMap(b *testing.B) {
+	client := NewClient(&Options{})
+	defer client.Close()
+	pipe := client.Pipeline()
+	ctx := b.Context()
+	for _, size := range []int{1, 8, 64, 512} {
+		fields := make(map[string]interface{}, size)
+		for i := range size {
+			fields[strconv.Itoa(i)] = i
+		}
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				pipe.HSet(ctx, "key", fields)
+				pipe.Discard()
+			}
+		})
+	}
 }
 
 func TestMapStringIntArgsFlattening(t *testing.T) {

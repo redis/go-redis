@@ -9,6 +9,7 @@ import (
 	"net"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -92,11 +93,13 @@ func appendArg(dst []interface{}, arg interface{}) []interface{} {
 		dst = append(dst, arg...)
 		return dst
 	case map[string]interface{}:
+		dst = slices.Grow(dst, 2*len(arg))
 		for k, v := range arg {
 			dst = append(dst, k, v)
 		}
 		return dst
 	case map[string]string:
+		dst = slices.Grow(dst, 2*len(arg))
 		for k, v := range arg {
 			dst = append(dst, k, v)
 		}
@@ -119,6 +122,7 @@ func appendArg(dst []interface{}, arg interface{}) []interface{} {
 		// Flatten map[string]T the same way as map[string]string /
 		// map[string]interface{}, so HSet/HMSet accept typed numeric maps.
 		if v.Kind() == reflect.Map && v.Type().Key().Kind() == reflect.String {
+			dst = slices.Grow(dst, 2*v.Len())
 			iter := v.MapRange()
 			for iter.Next() {
 				dst = append(dst, iter.Key().Interface(), iter.Value().Interface())
