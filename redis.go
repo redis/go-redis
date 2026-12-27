@@ -3115,8 +3115,14 @@ func (c *baseClient) pipelineProcessCmds(
 		return true, err
 	}
 
+	readTimeout := c.opt.ReadTimeout
+	if len(cmds) == 2 && cmds[0].Name() == "asking" {
+		// An ASK redirect: a blocking command keeps its own timeout.
+		readTimeout = c.cmdTimeout(cmds[1])
+	}
+
 	var readErr error
-	if err := cn.WithReader(c.context(ctx), c.opt.ReadTimeout, func(rd *proto.Reader) error {
+	if err := cn.WithReader(c.context(ctx), readTimeout, func(rd *proto.Reader) error {
 		if err := c.himportReadInjectedReplies(ctx, cn, rd, injected); err != nil {
 			// Transport error with every batch reply unreadXX: stamp the
 			// batch like a write failure. The outer retry loop stamps only
