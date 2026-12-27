@@ -2404,8 +2404,9 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 		if ask && cmd.readTimeout() != nil {
 			ask = false
 			// A pipeline reads with ReadTimeout, which would cut a blocking
-			// command short. Send ASKING on the same connection instead.
-			conn := node.Client.Conn()
+			// command short. Send ASKING on the same connection instead, and
+			// do not reuse it: cmd may never be sent, which leaves ASKING set.
+			conn := node.Client.EphemeralConn()
 			lastErr = conn.Do(ctx, "asking").Err()
 			if lastErr == nil {
 				lastErr = conn.Process(ctx, cmd)

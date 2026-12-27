@@ -3,6 +3,7 @@ package redis
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -155,6 +156,82 @@ func TestClusterAskBlockingCommand(t *testing.T) {
 	val, err := client.BLPop(context.Background(), 0, "queue").Result()
 	if err != nil || len(val) != 2 || val[1] != "job" {
 		t.Fatalf("BLPop() = %q, %v; want [queue job], nil", val, err)
+	}
+}
+
+// cancelAfterAskingHook cancels the caller's context once ASKING succeeded.
+type cancelAfterAskingHook struct{ cancel context.CancelFunc }
+
+func (cancelAfterAskingHook) DialHook(next DialHook) DialHook { return next }
+
+func (cancelAfterAskingHook) ProcessPipelineHook(next ProcessPipelineHook) ProcessPipelineHook {
+	return next
+}
+
+func (h cancelAfterAskingHook) ProcessHook(next ProcessHook) ProcessHook {
+	return func(ctx context.Context, cmd Cmder) error {
+		err := next(ctx, cmd)
+		if cmd.Name() == "asking" {
+			h.cancel()
+		}
+		return err
+	}
+}
+
+// If the blocking command is not sent after ASKING, the next command on that
+// node must not run with ASKING set.
+func TestClusterAskBlockingCommandNotSent(t *testing.T) {
+	if ln, err := net.Listen("tcp", "127.0.0.2:0"); err != nil {
+		t.Skipf("127.0.0.2 is not available: %v", err)
+	} else {
+		_ = ln.Close()
+	}
+
+	var asking, getWithAsking atomic.Bool
+	target := newRedirectTestServer(t, func(args []string) string {
+		wasAsking := asking.Swap(args[0] == "asking")
+		switch args[0] {
+		case "get":
+			getWithAsking.Store(wasAsking)
+		case "hello": // a new connection starts without ASKING
+			return "%0\r\n"
+		}
+		return "+OK\r\n"
+	})
+	source := newRedirectTestServer(t, func(args []string) string {
+		switch args[0] {
+		case "blpop":
+			return "-ASK 0 " + target + "\r\n"
+		case "hello":
+			return "%0\r\n"
+		}
+		return "+OK\r\n"
+	})
+
+	client := NewClusterClient(&ClusterOptions{
+		ClusterSlots: func(context.Context) ([]ClusterSlot, error) {
+			return []ClusterSlot{{Start: 0, End: 16383, Nodes: []ClusterNode{{Addr: source}}}}, nil
+		},
+		DisableIdentity:          true,
+		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client.OnNewNode(func(node *Client) { node.AddHook(cancelAfterAskingHook{cancel}) })
+
+	if err := client.BLPop(ctx, 0, "queue").Err(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("BLPop() = %v, want context.Canceled", err)
+	}
+	node, err := client.nodes.GetOrCreate(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := node.Client.Get(context.Background(), "queue").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if getWithAsking.Load() {
+		t.Fatal("GET ran on a connection with ASKING set")
 	}
 }
 
