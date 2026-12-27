@@ -174,6 +174,11 @@ const (
 	CmdTypeClusterSlotStats
 	CmdTypeRole
 	CmdTypeLatencyHistory
+	CmdTypeStringSliceSlice
+	CmdTypeVectorScoreSlice
+	CmdTypeVectorScoreSliceSlice
+	CmdTypeVectorAttribSlice
+	CmdTypeVectorScoreAttribSlice
 )
 
 type (
@@ -2621,8 +2626,9 @@ var _ Cmder = (*StringSliceSliceCmd)(nil)
 func NewStringSliceSliceCmd(ctx context.Context, args ...any) *StringSliceSliceCmd {
 	return &StringSliceSliceCmd{
 		baseCmd: baseCmd{
-			ctx:  ctx,
-			args: args,
+			ctx:     ctx,
+			args:    args,
+			cmdType: CmdTypeStringSliceSlice,
 		},
 	}
 }
@@ -10069,8 +10075,9 @@ var _ Cmder = (*VectorScoreSliceCmd)(nil)
 func NewVectorScoreSliceCmd(ctx context.Context, args ...any) *VectorScoreSliceCmd {
 	return &VectorScoreSliceCmd{
 		baseCmd: baseCmd{
-			ctx:  ctx,
-			args: args,
+			ctx:     ctx,
+			args:    args,
+			cmdType: CmdTypeVectorScoreSlice,
 		},
 	}
 }
@@ -10161,8 +10168,9 @@ var _ Cmder = (*VectorScoreSliceSliceCmd)(nil)
 func NewVectorScoreSliceSliceCmd(ctx context.Context, args ...any) *VectorScoreSliceSliceCmd {
 	return &VectorScoreSliceSliceCmd{
 		baseCmd: baseCmd{
-			ctx:  ctx,
-			args: args,
+			ctx:     ctx,
+			args:    args,
+			cmdType: CmdTypeVectorScoreSliceSlice,
 		},
 	}
 }
@@ -10291,8 +10299,9 @@ var _ Cmder = (*VectorAttribSliceCmd)(nil)
 func NewVectorAttribSliceCmd(ctx context.Context, args ...any) *VectorAttribSliceCmd {
 	return &VectorAttribSliceCmd{
 		baseCmd: baseCmd{
-			ctx:  ctx,
-			args: args,
+			ctx:     ctx,
+			args:    args,
+			cmdType: CmdTypeVectorAttribSlice,
 		},
 	}
 }
@@ -10389,8 +10398,9 @@ var _ Cmder = (*VectorScoreAttribSliceCmd)(nil)
 func NewVectorScoreAttribSliceCmd(ctx context.Context, args ...any) *VectorScoreAttribSliceCmd {
 	return &VectorScoreAttribSliceCmd{
 		baseCmd: baseCmd{
-			ctx:  ctx,
-			args: args,
+			ctx:     ctx,
+			args:    args,
+			cmdType: CmdTypeVectorScoreAttribSlice,
 		},
 	}
 }
@@ -10982,6 +10992,41 @@ func ExtractCommandValue(cmd interface{}) (interface{}, error) {
 				Err() error
 			}); ok {
 				return stringSliceCmd.Val(), stringSliceCmd.Err()
+			}
+		case CmdTypeStringSliceSlice:
+			if stringSliceSliceCmd, ok := cmd.(interface {
+				Val() [][]string
+				Err() error
+			}); ok {
+				return stringSliceSliceCmd.Val(), stringSliceSliceCmd.Err()
+			}
+		case CmdTypeVectorScoreSlice:
+			if vectorScoreSliceCmd, ok := cmd.(interface {
+				Val() []VectorScore
+				Err() error
+			}); ok {
+				return vectorScoreSliceCmd.Val(), vectorScoreSliceCmd.Err()
+			}
+		case CmdTypeVectorScoreSliceSlice:
+			if vectorScoreSliceSliceCmd, ok := cmd.(interface {
+				Val() [][]VectorScore
+				Err() error
+			}); ok {
+				return vectorScoreSliceSliceCmd.Val(), vectorScoreSliceSliceCmd.Err()
+			}
+		case CmdTypeVectorAttribSlice:
+			if vectorAttribSliceCmd, ok := cmd.(interface {
+				Val() []VectorAttrib
+				Err() error
+			}); ok {
+				return vectorAttribSliceCmd.Val(), vectorAttribSliceCmd.Err()
+			}
+		case CmdTypeVectorScoreAttribSlice:
+			if vectorScoreAttribSliceCmd, ok := cmd.(interface {
+				Val() []VectorScoreAttrib
+				Err() error
+			}); ok {
+				return vectorScoreAttribSliceCmd.Val(), vectorScoreAttribSliceCmd.Err()
 			}
 		case CmdTypeIntSlice:
 			if intSliceCmd, ok := cmd.(interface {
