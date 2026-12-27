@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"bytes"
 	"context"
 	"encoding"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"github.com/redis/go-redis/v9/internal"
 	"github.com/redis/go-redis/v9/internal/otel"
 	"github.com/redis/go-redis/v9/internal/pool"
+	"github.com/redis/go-redis/v9/internal/proto"
 )
 
 // AutoPipelineOptions configures the autopipelining behavior.
@@ -3794,14 +3796,20 @@ func (s *apShard) bytesFull() bool {
 // argument (type marker, length line, CRLFs). Exactness doesn't matter — the
 // cap bounds burst size, it is not a protocol calculation.
 func cmdApproxBytes(cmd Cmder) int64 {
+	n, err := cmdEncodedBytes(cmd)
+	if err != nil {
+		// The size is unknown. Deliberately large so such a command isolates
+		// into its own chunk instead of undercounting (codex on #4002).
+		return 1 << 20
+	}
+	return n
+}
+
+// cmdEncodedBytes is cmdApproxBytes that returns the error proto.Writer would
+// return for an argument it cannot encode. Such a command must not join a
+// batch: the write error would fail every command written with it.
+func cmdEncodedBytes(cmd Cmder) (int64, error) {
 	const perArgOverhead = 16
-	// unknownArgBytes stands in for an arg whose encoded size cannot be
-	// determined here (a BinaryMarshaler that errored). Deliberately large so
-	// such an arg isolates into its own chunk rather than silently
-	// undercounting and letting several of them coalesce past MaxBatchBytes —
-	// the same command would fail at write time anyway, so over-counting it
-	// here is free (codex on #4002).
-	const unknownArgBytes = 1 << 20
 	n := int64(0)
 	for _, a := range cmd.Args() {
 		switch v := a.(type) {
@@ -3826,15 +3834,26 @@ func cmdApproxBytes(cmd Cmder) int64 {
 			// write/reply deadlock the cap exists to bound.
 			if b, err := v.MarshalBinary(); err == nil {
 				n += int64(len(b))
-			} else {
-				n += unknownArgBytes
+			} else if err := encodeArgErr(a); err != nil {
+				return 0, err
 			}
+		case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64,
+			float32, float64, time.Duration:
+			n += 8
 		default:
+			if err := encodeArgErr(a); err != nil {
+				return 0, err
+			}
 			n += 8
 		}
 		n += perArgOverhead
 	}
-	return n
+	return n, nil
+}
+
+// encodeArgErr reports whether proto.Writer can encode arg.
+func encodeArgErr(arg interface{}) error {
+	return proto.NewWriter(new(bytes.Buffer)).WriteArg(arg)
 }
 
 // cmdApproxBytesSafe wraps cmdApproxBytes with a recover. Sizing runs user code
@@ -3856,7 +3875,7 @@ func cmdApproxBytesSafe(cmd Cmder) (n int64, err error) {
 				"autopipeline: recovered Args() sizing panic: %v\n%s", r, debug.Stack())
 		}
 	}()
-	return cmdApproxBytes(cmd), nil
+	return cmdEncodedBytes(cmd)
 }
 
 // Len returns the current number of queued commands across all shards.

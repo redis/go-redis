@@ -3682,6 +3682,38 @@ func TestAutoPipelineMaxBatchBytesDefaultsToGuardrail(t *testing.T) {
 	}
 }
 
+// An argument that cannot be encoded must fail only its own command, not the
+// commands batched with it.
+func TestAutoPipelineBadArgumentFailsAlone(t *testing.T) {
+	for _, fullDuplex := range []bool{false, true} {
+		t.Run(fmt.Sprintf("FullDuplex=%v", fullDuplex), func(t *testing.T) {
+			ctx := context.Background()
+			c := redis.NewClient(&redis.Options{Addr: apTestAddr()})
+			defer c.Close()
+			opt := redis.DefaultAutoPipelineOptions()
+			opt.FullDuplex = fullDuplex
+			ap, err := c.AsyncAutoPipelineWithOptions(opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var good, bad []redis.Cmder
+			for i := 0; i < 50; i++ {
+				good = append(good, ap.Echo(ctx, i))
+				bad = append(bad, ap.Echo(ctx, struct{}{}))
+			}
+			for i, cmd := range good {
+				if err := cmd.Err(); err != nil {
+					t.Fatalf("good command %d: %v", i, err)
+				}
+				if err := bad[i].Err(); err == nil || !strings.Contains(err.Error(), "can't marshal") {
+					t.Fatalf("bad command %d: got %v, want a marshal error", i, err)
+				}
+			}
+		})
+	}
+}
+
 // TestAsyncAutoPipelineBlockingCommand covers the readTimeout diversion on the
 // DEFERRED face: BLPOP must bypass the batch (it would stall a whole pipeline)
 // and still deliver its result through the usual accessors.
