@@ -243,7 +243,7 @@ func (h *clusterShardHandle) Dropped() uint64 { return h.drops.Load() }
 func (h *clusterShardHandle) Channel(opt ...ChannelOption) <-chan *Message {
 	size, sendTimeout := h.m.consumerSettings()
 	cc := newChannelConfig(h, size, sendTimeout, opt)
-	logInterval := h.m.logInterval()
+	logInterval, recorder := h.m.pumpSettings()
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -260,7 +260,7 @@ func (h *clusterShardHandle) Channel(opt ...ChannelOption) <-chan *Message {
 	case pumpNone:
 		h.pump = pumpMessages
 		h.msgCh = make(chan *Message, cc.size)
-		go pump(h.events, h.done, h.msgCh, cc.sendTimeout, logInterval, &h.drops, messageFilter)
+		go pump(h.events, h.done, h.msgCh, cc.sendTimeout, logInterval, &h.drops, recorder, messageFilter)
 	}
 	return h.msgCh
 }
@@ -273,7 +273,7 @@ func (h *clusterShardHandle) Channel(opt ...ChannelOption) <-chan *Message {
 func (h *clusterShardHandle) ChannelWithSubscriptions(opt ...ChannelOption) <-chan any {
 	size, sendTimeout := h.m.consumerSettings()
 	cc := newChannelConfig(h, size, sendTimeout, opt)
-	logInterval := h.m.logInterval()
+	logInterval, recorder := h.m.pumpSettings()
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -289,7 +289,7 @@ func (h *clusterShardHandle) ChannelWithSubscriptions(opt ...ChannelOption) <-ch
 	case pumpNone:
 		h.pump = pumpAll
 		h.allCh = make(chan any, cc.size)
-		go pump(h.events, h.done, h.allCh, cc.sendTimeout, logInterval, &h.drops, allEventsFilter)
+		go pump(h.events, h.done, h.allCh, cc.sendTimeout, logInterval, &h.drops, recorder, allEventsFilter)
 	}
 	return h.allCh
 }

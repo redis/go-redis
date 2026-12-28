@@ -149,11 +149,11 @@ func (h *handle) ChannelWithSubscriptions(opt ...ChannelOption) <-chan any {
 }
 
 func (h *handle) pumpMessages(sendTimeout time.Duration) {
-	pump(h.events, h.done, h.msgCh, sendTimeout, h.m.cfg.LogInterval, h.drops, messageFilter)
+	pump(h.events, h.done, h.msgCh, sendTimeout, h.m.cfg.LogInterval, h.drops, h.m.cfg.Recorder, messageFilter)
 }
 
 func (h *handle) pumpAll(sendTimeout time.Duration) {
-	pump(h.events, h.done, h.allCh, sendTimeout, h.m.cfg.LogInterval, h.drops, allEventsFilter)
+	pump(h.events, h.done, h.allCh, sendTimeout, h.m.cfg.LogInterval, h.drops, h.m.cfg.Recorder, allEventsFilter)
 }
 
 // The connConfiger methods update the shared connection's settings,
@@ -180,17 +180,18 @@ func (h *handle) UpdateReconnectTimeout(newTimeout time.Duration) {
 // deliverLocked sends an event into the handle's stream without
 // blocking: a blocking send would stall the shared fan-out for every
 // handle. An event that does not fit goes to the backlog (see
-// handle.backlog). Callers must hold the manager lock.
-func (h *handle) deliverLocked(ev any) {
+// handle.backlog). It reports whether a message exceeded the backlog
+// limit. Callers must hold the manager lock.
+func (h *handle) deliverLocked(ev any) bool {
 	if h.closed {
-		return
+		return false
 	}
 	h.qmu.Lock()
 	defer h.qmu.Unlock()
 	if !h.forwarding {
 		select {
 		case h.events <- ev:
-			return
+			return false
 		default:
 		}
 	}
@@ -201,7 +202,7 @@ func (h *handle) deliverLocked(ev any) {
 			h.dropLog.Printf(context.TODO(),
 				"redis: pubsub: dropped a message to a slow subscriber (%d bytes queued)",
 				h.backlogBytes)
-			return
+			return true
 		}
 		h.backlogBytes += size
 	}
@@ -210,6 +211,7 @@ func (h *handle) deliverLocked(ev any) {
 		h.forwarding = true
 		go h.forward()
 	}
+	return false
 }
 
 // forward moves the backlog into events, in order, and exits once the

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9/internal"
+	"github.com/redis/go-redis/v9/internal/otel"
 	"github.com/redis/go-redis/v9/internal/pool"
 	"github.com/redis/go-redis/v9/internal/proto"
 )
@@ -148,11 +149,11 @@ func (m *ClusterManager) consumerSettings() (chanSize int, sendTimeout time.Dura
 	return m.cfg.ChanSize, m.cfg.SendTimeout
 }
 
-// logInterval snapshots the log throttling interval.
-func (m *ClusterManager) logInterval() time.Duration {
+// pumpSettings snapshots the logging and metrics settings for a channel pump.
+func (m *ClusterManager) pumpSettings() (time.Duration, otel.Recorder) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.cfg.LogInterval
+	return m.cfg.LogInterval, m.cfg.Recorder
 }
 
 // managers snapshots the broadcast and every owned node manager.

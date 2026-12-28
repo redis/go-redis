@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9/internal"
+	"github.com/redis/go-redis/v9/internal/otel"
 )
 
 // pumpMode records which consumer view was started over Events; the two
@@ -25,7 +26,8 @@ const (
 // send when the handle closes.
 func pump[T any](
 	events <-chan any, done <-chan struct{}, out chan T,
-	sendTimeout, logInterval time.Duration, drops *atomic.Uint64, filter func(any) (T, bool),
+	sendTimeout, logInterval time.Duration, drops *atomic.Uint64, recorder otel.Recorder,
+	filter func(any) (T, bool),
 ) {
 	var timer *time.Timer
 	if sendTimeout > 0 {
@@ -56,6 +58,7 @@ loop:
 		case <-timer.C:
 			if _, ok := ev.(*Message); ok {
 				drops.Add(1)
+				otel.RecordPubSubDrop(recorder, "send_timeout", 1)
 			}
 			dropLog.Printf(context.TODO(),
 				"redis: pubsub: dropped a message to a slow consumer (send timed out after %s, see WithChannelSendTimeout)",

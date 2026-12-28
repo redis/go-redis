@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9/internal/otel"
 	"github.com/redis/go-redis/v9/internal/pool"
 	"github.com/redis/go-redis/v9/internal/proto"
 )
@@ -1405,6 +1406,46 @@ func TestClusterCloseEndsSweep(t *testing.T) {
 	}
 }
 
+// Two confirmations and a message reach the same one-slot channel. Only
+// the timed-out message counts as a lost delivery.
+func TestClusterChannelDropMetric(t *testing.T) {
+	const addr = "n1:6379"
+	c := newFakeCluster(addr)
+	c.own("a", addr)
+	c.own("b", addr)
+	rec := &dropRecorder{Recorder: otel.NoopRecorder()}
+	cfg := testConfig("")
+	cfg.Recorder = rec
+	m := NewClusterManager(cfg, c)
+	t.Cleanup(func() { _ = m.Close() })
+
+	h, err := m.SSubscribe(t.Context(), "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := c.nodes[addr].waitDial(t)
+	node.expectCmd(t, "ssubscribe", "a")
+	ch := h.ChannelWithSubscriptions(func(opt PubSubConfiger) {
+		opt.UpdateChannelSize(1)
+		opt.UpdateSendTimeout(10 * time.Millisecond)
+	})
+	if _, err := h.SSubscribe(t.Context(), "b"); err != nil {
+		t.Fatal(err)
+	}
+	node.expectCmd(t, "ssubscribe", "b")
+	node.sendMessage(t, "smessage", "b", "late")
+	waitUntil(t, "message send timeout", func() bool { return rec.timeout.Load() > 0 })
+	if got := h.Dropped(); got != 1 {
+		t.Fatalf("message drops = %d, want 1", got)
+	}
+	if got := rec.timeout.Load(); got != 1 || rec.overflow.Load() != 0 {
+		t.Fatalf("drop metrics: timeout=%d overflow=%d, want 1 and 0", got, rec.overflow.Load())
+	}
+	if got := recvSubscription(t, ch).Channel; got != "a" {
+		t.Fatalf("first confirmation = %q, want a", got)
+	}
+}
+
 // TestClusterDroppedSurvivesPartRemoval checks that a shard's backlog drops
 // belong to the subscriber, not to the lifetime of a node subscription.
 func TestClusterDroppedSurvivesPartRemoval(t *testing.T) {
@@ -1416,6 +1457,8 @@ func TestClusterDroppedSurvivesPartRemoval(t *testing.T) {
 	cfg := testConfig("")
 	cfg.ChanSize = 1
 	cfg.BacklogLimit = 1 // A message cannot fit in the backlog.
+	rec := &dropRecorder{Recorder: otel.NoopRecorder()}
+	cfg.Recorder = rec
 	m := NewClusterManager(cfg, c)
 	t.Cleanup(func() { _ = m.Close() })
 
@@ -1465,5 +1508,8 @@ func TestClusterDroppedSurvivesPartRemoval(t *testing.T) {
 	}
 	if got := h.Dropped(); got != dropped {
 		t.Fatalf("drops after part removal = %d, want %d", got, dropped)
+	}
+	if got := rec.overflow.Load(); got != int64(dropped) {
+		t.Fatalf("overflow metric after part removal = %d, want %d", got, dropped)
 	}
 }

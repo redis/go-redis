@@ -228,6 +228,16 @@ func resolve(r Recorder) Recorder {
 	return r
 }
 
+// RecordPubSubDrop reports a positive delivery loss to recorders that opt in.
+// Resolve the global view at delivery time, including for a nil Pub/Sub config.
+func RecordPubSubDrop(r Recorder, reason string, count int64) {
+	if rec, ok := resolve(Scoped(r)).(interface {
+		RecordPubSubDrop(context.Context, string, int64)
+	}); ok {
+		rec.RecordPubSubDrop(context.Background(), reason, count)
+	}
+}
+
 // scopedGlobal forwards every call to the global recorder installed at call time.
 type scopedGlobal struct{}
 
