@@ -73,6 +73,56 @@ func BenchmarkReader_ParseReply_Attr(b *testing.B) {
 	benchmarkParseReply(b, "%1\r\n+key\r\n+value\r\n+hello\r\n", false)
 }
 
+func TestReaderBulkNumbers(t *testing.T) {
+	const data = "$20\r\n-9223372036854775808\r\n$20\r\n18446744073709551615\r\n$7\r\n-1.25e3\r\n+OK\r\n"
+	for _, size := range []int{16, proto.DefaultBufferSize} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			r := proto.NewReaderSize(strings.NewReader(data), size)
+			if got, err := r.ReadInt(); err != nil || got != math.MinInt64 {
+				t.Fatalf("ReadInt = %d, %v", got, err)
+			}
+			if got, err := r.ReadUint(); err != nil || got != math.MaxUint64 {
+				t.Fatalf("ReadUint = %d, %v", got, err)
+			}
+			if got, err := r.ReadFloat(); err != nil || got != -1250 {
+				t.Fatalf("ReadFloat = %g, %v", got, err)
+			}
+			if got, err := r.ReadString(); err != nil || got != "OK" {
+				t.Fatalf("next reply = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestReaderBulkNumberParseError(t *testing.T) {
+	r := proto.NewReaderSize(strings.NewReader("$3\r\nbad\r\n+0123456789\r\n"), 16)
+	_, err := r.ReadFloat()
+	if got, nextErr := r.ReadString(); nextErr != nil || got != "0123456789" {
+		t.Fatalf("next reply = %q, %v", got, nextErr)
+	}
+	// Reading the next reply refills the buffer. The error must still
+	// describe the original payload.
+	if e, ok := err.(*strconv.NumError); !ok || e.Num != "bad" {
+		t.Fatalf("expected a parse error for bad, got %v", err)
+	}
+}
+
+func BenchmarkReaderBulkNumber(b *testing.B) {
+	data := strings.Repeat("$7\r\n1234.56\r\n", 1024)
+	src := strings.NewReader(data)
+	r := proto.NewReader(src)
+	b.ReportAllocs()
+	for b.Loop() {
+		src.Reset(data)
+		r.Reset(src)
+		for range 1024 {
+			if _, err := r.ReadFloat(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+}
+
 func TestReader_ReadLine(t *testing.T) {
 	original := bytes.Repeat([]byte("a"), 8192)
 	original[len(original)-2] = '\r'
