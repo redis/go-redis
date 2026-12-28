@@ -369,18 +369,18 @@ func (c *ClusterClient) executeMultiSlotCommand(
 		}
 		ctx, dialExhausted := node.Client.captureFixedDialExhaustion(ctx)
 		c.cscCheckNode(cmd, node.Client)
+		var servingEp string
 		if ask {
 			ask = false
-			pipe := node.Client.Pipeline()
-			_ = pipe.Process(ctx, NewCmd(ctx, "asking"))
-			_ = pipe.Process(ctx, cmd)
-			_, lastErr = pipe.Exec(ctx)
+			servingEp, lastErr = node.Client.processAsk(ctx, cmd)
 		} else {
 			lastErr = node.Client.Process(ctx, cmd)
 		}
 		// Walk wrappers the same way process/Watch do so a hook-wrapped
 		// MOVED/ASK still carries the handoff host (#4233 Bugbot).
-		servingEp := servingEndpointFromErr(lastErr)
+		if servingEp == "" {
+			servingEp = servingEndpointFromErr(lastErr)
+		}
 		if e, ok := lastErr.(*errWithServingEndpoint); ok {
 			lastErr = e.err
 		} else if e, ok := lastErr.(*redirectFromNodeError); ok {

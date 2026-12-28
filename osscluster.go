@@ -1543,6 +1543,21 @@ func redirectAddr(addr string, node *clusterNode, servingEndpoint string) string
 	return replaceEmptyHost(addr, originHost)
 }
 
+type askEndpointKey struct{}
+
+// processAsk keeps the endpoint separate from the pipeline error: ASKING can
+// succeed while the second reply redirects us again without a host. Only the
+// synthetic command carries the capture, scoped to this synchronous Exec.
+func (c *Client) processAsk(ctx context.Context, cmd Cmder) (string, error) {
+	var endpoint string
+	asking := NewCmd(context.WithValue(ctx, askEndpointKey{}, &endpoint), "asking")
+	pipe := c.Pipeline()
+	_ = pipe.Process(ctx, asking)
+	_ = pipe.Process(ctx, cmd)
+	_, err := pipe.Exec(ctx)
+	return endpoint, err
+}
+
 // servingEndpointFromErr extracts a logical serving endpoint carried on a
 // redirect error (per-connection handoff target), if any.
 func servingEndpointFromErr(err error) string {
@@ -2401,12 +2416,10 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 		if (newPolicy || c.opt.cscCustomFactory) && node != nil {
 			c.cscCheckNode(cmd, node.Client)
 		}
+		var servingEp string
 		if ask {
 			ask = false
-			pipe := node.Client.Pipeline()
-			_ = pipe.Process(ctx, NewCmd(ctx, "asking"))
-			_ = pipe.Process(ctx, cmd)
-			_, lastErr = pipe.Exec(ctx)
+			servingEp, lastErr = node.Client.processAsk(ctx, cmd)
 		} else {
 			if !c.opt.DisableRoutingPolicies {
 				lastErr = c.routeAndRun(ctx, cmd, node, &decision)
@@ -2416,7 +2429,9 @@ func (c *ClusterClient) process(ctx context.Context, cmd Cmder) error {
 		}
 
 		redirectFrom := node
-		servingEp := servingEndpointFromErr(lastErr)
+		if servingEp == "" {
+			servingEp = servingEndpointFromErr(lastErr)
+		}
 		if e, ok := lastErr.(*redirectFromNodeError); ok {
 			redirectFrom, lastErr = e.node, e.err
 			if e.endpoint != "" {

@@ -2897,6 +2897,14 @@ func (c *baseClient) generalProcessPipelineFrom(
 	var lastConn *pool.Conn
 	totalAttempts := priorAttempts
 
+	// Only processAsk's two-command batch needs the serving endpoint.
+	var askEndpoint *string
+	if len(cmds) == 2 {
+		if asking, ok := cmds[0].(*Cmd); ok && asking.ctx != nil {
+			askEndpoint, _ = asking.ctx.Value(askEndpointKey{}).(*string)
+		}
+	}
+
 	var lastErr error
 	// connAcquired reports whether the latest attempt obtained a connection:
 	// the withPipelineConn callback only runs after getConn (including
@@ -2909,6 +2917,9 @@ func (c *baseClient) generalProcessPipelineFrom(
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		totalAttempts++
 		connAcquired = false
+		if askEndpoint != nil {
+			*askEndpoint = ""
+		}
 		if attempt > 0 {
 			// Continue the backoff of an operation that already ran
 			// priorAttempts times (a full-duplex attempt), as its own retries
@@ -2944,6 +2955,10 @@ func (c *baseClient) generalProcessPipelineFrom(
 			}
 			var err error
 			canRetry, err = p(ctx, cn, cmds)
+			// Snapshot before release: the next checkout may follow a handoff.
+			if askEndpoint != nil && (err == nil || isRedisError(err)) {
+				*askEndpoint = cn.ServingEndpoint()
+			}
 			return err
 		})
 		// A successful acquisition can still yield a retryable Redis reply.
@@ -3193,8 +3208,8 @@ func (c *baseClient) pipelineReadCmdsWithFlags(ctx context.Context, cn *pool.Con
 	// Retry errors like "LOADING redis is loading the dataset in memory".
 	// rawErr: this runs on the execution path; never await here (an async
 	// autopipeline command's ready channel is closed by this very batch).
-	// Wrap the batch error so hostless MOVED/ASK from a handed-off connection
-	// still carry the serving endpoint for ClusterClient (#4233 review).
+	// This is the first reply only. On an ASK retry the user command
+	// follows ASKING, so generalProcessPipelineFrom captures its endpoint.
 	return wrapServingEndpoint(cn, cmds[0].rawErr())
 }
 
