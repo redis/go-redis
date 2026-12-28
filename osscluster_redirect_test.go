@@ -165,6 +165,182 @@ func serveRedirectTestConn(conn net.Conn, reply func(args []string) string) {
 	}
 }
 
+type wrapAskRetryHook struct {
+	clusterMetadataNodeHook
+	calls int
+}
+
+func (h *wrapAskRetryHook) ProcessPipelineHook(next ProcessPipelineHook) ProcessPipelineHook {
+	return func(ctx context.Context, cmds []Cmder) error {
+		h.calls++
+		if len(cmds) != 2 || cmds[0].Name() != "asking" {
+			return fmt.Errorf("unexpected ASK pipeline: %v", cmds)
+		}
+		if _, ok := cmds[0].(*Cmd); !ok {
+			return fmt.Errorf("unexpected ASKING type %T", cmds[0])
+		}
+		err := next(ctx, cmds)
+		if _, ok := IsMovedError(err); !ok || servingEndpointFromErr(err) != "" {
+			return fmt.Errorf("expected plain MOVED in hook, got %T: %v", err, err)
+		}
+		err = fmt.Errorf("hook: %w", err)
+		cmds[1].SetErr(err)
+		return err
+	}
+}
+
+func TestClusterAskRetryEndpoint(t *testing.T) {
+	const (
+		source   = "source.example:7000"
+		importer = "old.example:7001"
+		handoff  = "new.example:7001"
+		moved    = "MOVED 0 :7002"
+	)
+	for _, tt := range []struct {
+		name, endpoint, redirect, wantAddr      string
+		slotChild, wrap, retry, reject, exhaust bool
+	}{
+		{name: "moved", endpoint: handoff, redirect: moved, wantAddr: "new.example:7002"},
+		{name: "ask", endpoint: handoff, redirect: "ASK 0 :7002", wantAddr: "new.example:7002"},
+		{name: "slot child", slotChild: true, endpoint: handoff, redirect: moved, wantAddr: "new.example:7002"},
+		{name: "slot child ask", slotChild: true, endpoint: handoff, redirect: "ASK 0 :7002", wantAddr: "new.example:7002"},
+		{name: "hook", wrap: true, endpoint: handoff, redirect: moved, wantAddr: "new.example:7002"},
+		{name: "no handoff", redirect: moved, wantAddr: "old.example:7002"},
+		{name: "absolute", endpoint: handoff, redirect: "MOVED 0 other.example:7002", wantAddr: "other.example:7002"},
+		{name: "replacement connection", retry: true, endpoint: handoff, redirect: moved, wantAddr: "old.example:7002"},
+		{name: "asking rejected", reject: true, endpoint: handoff, redirect: moved},
+		{name: "redirect limit", exhaust: true, endpoint: handoff, redirect: moved},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var trace []string
+			record := func(s string) {
+				mu.Lock()
+				defer mu.Unlock()
+				trace = append(trace, s)
+			}
+			var asks atomic.Int32
+			server := func(role string) string {
+				return "127.0.0.1" + newClusterCSCTestServer(t, func(cmd string) string {
+					switch cmd {
+					case "hello":
+						return "%0\r\n"
+					case "asking":
+						record(role + "." + cmd)
+						if tt.reject {
+							return "-NOPERM denied\r\n"
+						}
+						// READONLY forces the node pipeline to retry on a new socket.
+						if tt.retry && asks.Add(1) == 1 {
+							return "-READONLY retry\r\n"
+						}
+					case "get":
+						record(role + "." + cmd)
+						switch role {
+						case "source":
+							return "-ASK 0 " + importer + "\r\n"
+						case "importer":
+							return "-" + tt.redirect + "\r\n"
+						default:
+							return "$2\r\nok\r\n"
+						}
+					}
+					return "+OK\r\n"
+				})
+			}
+			from, via, to := server("source"), server("importer"), server("target")
+			opt := &ClusterOptions{
+				PoolSize: 1, PipelinePoolSize: 1, DisableIdentity: true, MaxRedirects: 2,
+				MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
+				ClusterSlots: func(context.Context) ([]ClusterSlot, error) {
+					return []ClusterSlot{{Start: 0, End: 16383, Nodes: []ClusterNode{{Addr: source}}}}, nil
+				},
+				Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					var d net.Dialer
+					switch addr {
+					case source:
+						addr = from
+					case importer:
+						addr = via
+					default:
+						record(addr)
+						addr = to
+					}
+					return d.DialContext(ctx, network, addr)
+				},
+			}
+			if tt.slotChild {
+				opt.PipelinePoolSize = -1
+			}
+			if tt.retry {
+				opt.MaxRetries = 1
+			}
+			if tt.exhaust {
+				opt.MaxRedirects = 1
+			}
+			c := NewClusterClient(opt)
+			defer c.Close()
+			ctx := context.Background()
+			node, err := c.nodes.GetOrCreate(importer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Model a completed handoff on the connection the ASK batch will use.
+			err = node.Client.withPipelineConn(ctx, func(_ context.Context, cn *pool.Conn) error {
+				cn.SetServingEndpoint(tt.endpoint)
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var hook wrapAskRetryHook
+			if tt.wrap {
+				node.Client.AddHook(&hook)
+			}
+			cmd := NewStringCmd(ctx, "get", "key")
+			if tt.slotChild {
+				decision := c.commandRoutingDecision(ctx, cmd)
+				err = c.executeMultiSlotCommand(ctx, cmd, decision.naturalSlot, &decision)
+			} else {
+				err = c.Process(ctx, cmd)
+			}
+			if tt.wrap && hook.calls != 1 {
+				t.Fatalf("pipeline hook ran %d times, want 1", hook.calls)
+			}
+			switch {
+			case tt.reject:
+				if err == nil || err.Error() != "NOPERM denied" || cmd.Err() != err {
+					t.Fatalf("expected ASKING error, got %v, cmd.Err() = %v", err, cmd.Err())
+				}
+			case tt.exhaust:
+				if _, ok := IsMovedError(err); !ok || servingEndpointFromErr(err) != "" || cmd.Err() != err {
+					t.Fatalf("expected plain MOVED, got %T: %v, cmd.Err() = %v", err, err, cmd.Err())
+				}
+			default:
+				if err != nil || cmd.Err() != nil || cmd.Val() != "ok" {
+					t.Fatalf("GET = %q, %v, cmd.Err() = %v", cmd.Val(), err, cmd.Err())
+				}
+			}
+			want := "source.get importer.asking importer.get"
+			if tt.retry {
+				want += " importer.asking importer.get"
+			}
+			if tt.wantAddr != "" {
+				want += " " + tt.wantAddr
+				if strings.HasPrefix(tt.redirect, "ASK ") {
+					want += " target.asking"
+				}
+				want += " target.get"
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if got := strings.Join(trace, " "); got != want {
+				t.Fatalf("route = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestRedirectAddr(t *testing.T) {
 	opt := &ClusterOptions{}
 	opt.init()
