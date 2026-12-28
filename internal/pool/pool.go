@@ -2457,6 +2457,12 @@ func (p *ConnPool) isHealthyConn(cn *Conn, nowNs int64) bool {
 			// resetting cn.rd via SetNetConn on a connection popped by Get
 			// before the OnGet state check rejects it.
 			if replyType, err := cn.PeekReplyTypeForCheck(); err == nil && replyType == proto.RespPush {
+				// The unread push hid a close by the server. The peek moved it into
+				// the reader, so check the socket again.
+				if err := connCheck(cn.getNetConn()); err != nil && err != errUnexpectedRead {
+					return false
+				}
+
 				// For RESP3 connections with push notifications, we allow some buffered data
 				// The client will process these notifications before using the connection.
 				// This is the normal healthy path for any client with server-side

@@ -114,7 +114,7 @@ Trade-offs. The reaper alone only moves the *close* off the request path; the re
 
 - 0 bytes available, no error → healthy.
 - EOF → peer closed; remove the conn.
-- Bytes available → either a push notification (RESP3, leave it) or unsolicited data (broken protocol, remove it).
+- Bytes available → either a push notification (RESP3, leave it) or unsolicited data (broken protocol, remove it). Unread bytes hide an EOF, so after peeking a push the health check looks at the socket again and removes the conn if the peer closed it.
 
 `conn_check_dummy.go` (non-Unix) is a no-op stub. Push notification handling on Windows is therefore best-effort; the `Put` peek-on-unread-data path remains correct cross-platform but is the only line of defense. If you change `conn_check`, check both files.
 
