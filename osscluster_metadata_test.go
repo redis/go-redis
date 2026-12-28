@@ -3027,6 +3027,68 @@ func TestClusterFanoutFailsBeforeDispatchForUnhealthyMaster(t *testing.T) {
 	}
 }
 
+func TestClusterShardsMasterSharesAddress(t *testing.T) {
+	for _, tc := range []struct {
+		role, health string
+	}{
+		{"replica", "loading"},
+		{"replica", "fail"},
+		{"master", "fail"},
+	} {
+		for _, first := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/%s/aliasFirst=%v", tc.role, tc.health, first), func(t *testing.T) {
+				c := newMetadataTestCluster(t, nil)
+				nodes := []Node{
+					{ID: "owner", Endpoint: "node-1", TLSPort: 6379, Role: "master", Health: "online"},
+					{ID: "replica", Endpoint: "node-2", TLSPort: 6379, Role: "replica", Health: "online"},
+					{ID: "old", Endpoint: "node-1", TLSPort: 6379, Role: tc.role, Health: tc.health},
+				}
+				if first {
+					nodes[0], nodes[2] = nodes[2], nodes[0]
+				}
+				state, err := newClusterStateFromShards(c.nodes, []ClusterShard{{
+					Slots: []SlotRange{{Start: 0, End: 16383}}, Nodes: nodes,
+				}}, "seed:6379", true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				master, err := state.slotMasterNode(15000)
+				if err != nil || master == nil || master.Client.opt.Addr != "node-1:6379" {
+					t.Fatalf("master=%v err=%v, want online node-1", master, err)
+				}
+				if len(state.slotNodes(15000)) != 2 || len(state.declaredSlaves()) != 1 {
+					t.Fatal("master address was also advertised as a replica")
+				}
+				replica, err := state.slotSlaveNode(15000)
+				if err != nil || replica == nil || replica.Client.opt.Addr != "node-2:6379" {
+					t.Fatalf("replica=%v err=%v, want node-2", replica, err)
+				}
+			})
+		}
+	}
+}
+
+func TestClusterShardsReplicaCannotReviveFailedMaster(t *testing.T) {
+	c := newMetadataTestCluster(t, nil)
+	state, err := newClusterStateFromShards(c.nodes, []ClusterShard{{
+		Slots: []SlotRange{{Start: 0, End: 16383}},
+		Nodes: []Node{
+			{ID: "owner", Endpoint: "seed.local", Port: 6379, Role: "master", Health: "fail"},
+			// Both the loopback host and the zero port resolve to the seed.
+			{ID: "old", Endpoint: "127.0.0.1", Role: "replica", Health: "online"},
+		},
+	}}, "seed.local:6379", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.slotMasterNode(15000); !errors.Is(err, ErrClusterTopologyUnhealthy) {
+		t.Fatalf("master error=%v, want unhealthy topology", err)
+	}
+	if len(state.Slaves) != 0 || len(state.slotNodes(15000)) != 1 {
+		t.Fatal("unhealthy owner was exposed as an online replica")
+	}
+}
+
 func TestClusterShardsSelectsPromotedMasterAndSkipsUnavailableReplicas(t *testing.T) {
 	for _, oldFirst := range []bool{false, true} {
 		t.Run(fmt.Sprintf("old master first=%v", oldFirst), func(t *testing.T) {

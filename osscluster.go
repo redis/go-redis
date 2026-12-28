@@ -1256,22 +1256,28 @@ func newClusterStateFromShards(
 	state.allSlaves = make([]*clusterNode, 0)
 	state.allNodes = make([]*clusterNode, 0)
 	state.health = make(map[*clusterNode]string)
-	originHost, originPort, _ := net.SplitHostPort(origin)
+	originHost, _, _ := net.SplitHostPort(origin)
 	for shardIndex, shard := range shards {
 		masterIndex, err := clusterShardMasterIndex(shard)
 		if err != nil {
 			return nil, err
 		}
+		masterAddress, err := clusterShardNodeAddr(shard.Nodes[masterIndex], origin, tlsEnabled)
+		if err != nil {
+			return nil, fmt.Errorf("redis: invalid CLUSTER SHARDS node in shard %d: %w", shardIndex, err)
+		}
+		masterAddr := clusterShardDialAddr(masterAddress, originHost)
 		for nodeIndex, shardNode := range shard.Nodes {
 			nodeAddress, addrErr := clusterShardNodeAddr(shardNode, origin, tlsEnabled)
 			if addrErr != nil {
 				return nil, fmt.Errorf("redis: invalid CLUSTER SHARDS node in shard %d: %w", shardIndex, addrErr)
 			}
-			addr := nodeAddress
-			if !isLoopback(originHost) {
-				addr = replaceLoopbackHost(addr, originHost)
+			addr := clusterShardDialAddr(nodeAddress, originHost)
+			// During replacement, a replica or former master can share the
+			// owner's endpoint. Only the owner can set that client's health.
+			if nodeIndex != masterIndex && addr == masterAddr {
+				continue
 			}
-			addr = replaceZeroPort(addr, originPort)
 			node, nodeErr := nodes.GetOrCreateWithNodeAddress(addr, nodeAddress)
 			if nodeErr != nil {
 				return nil, nodeErr
@@ -1360,6 +1366,7 @@ func clusterShardMasterIndex(shard ClusterShard) (int, error) {
 }
 
 func clusterSlotsFromShards(shards []ClusterShard, origin string, tlsEnabled bool) ([]ClusterSlot, error) {
+	originHost, _, _ := net.SplitHostPort(origin)
 	slots := make([]ClusterSlot, 0, len(shards))
 	for shardIndex, shard := range shards {
 		masterIndex, err := clusterShardMasterIndex(shard)
@@ -1393,6 +1400,11 @@ func clusterSlotsFromShards(shards []ClusterShard, origin string, tlsEnabled boo
 		if master == nil {
 			return nil, fmt.Errorf("redis: CLUSTER SHARDS shard %d has no master", shardIndex)
 		}
+		// Do not route replica reads back to a duplicate of the master.
+		masterAddr := clusterShardDialAddr(master.Addr, originHost)
+		replicas = slices.DeleteFunc(replicas, func(replica ClusterNode) bool {
+			return clusterShardDialAddr(replica.Addr, originHost) == masterAddr
+		})
 		slices.SortFunc(replicas, func(a, b ClusterNode) int {
 			if byAddr := cmp.Compare(a.Addr, b.Addr); byAddr != 0 {
 				return byAddr
@@ -1422,6 +1434,13 @@ func clusterSlotsFromShards(shards []ClusterShard, origin string, tlsEnabled boo
 		return nil, errors.New("redis: CLUSTER SHARDS returned no slot ranges")
 	}
 	return slots, nil
+}
+
+func clusterShardDialAddr(addr, originHost string) string {
+	if isLoopback(originHost) {
+		return addr
+	}
+	return replaceLoopbackHost(addr, originHost)
 }
 
 func clusterShardNodeAddr(node Node, origin string, tlsEnabled bool) (string, error) {
