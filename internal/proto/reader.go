@@ -561,6 +561,22 @@ func bulkTotal(n int) (int, bool) {
 	return n + 2, true
 }
 
+// bulkTotal returns the byte length of a bulk body (payload plus trailing
+// CRLF). When n cannot be represented, the header has already been consumed by
+// readLine so the rest of the frame cannot be located; poison the reader with
+// the error until Reset, matching replyLen.
+func (r *Reader) bulkTotal(n int) (int, error) {
+	total, ok := bulkTotal(n)
+	if !ok {
+		err := fmt.Errorf("redis: invalid bulk length %d", n)
+		if r.fatalErr == nil {
+			r.fatalErr = err
+		}
+		return 0, err
+	}
+	return total, nil
+}
+
 // bulkGrowFactor is how many times the bytes already buffered the next buffer
 // may hold. Doubling would honour the announced length too literally: a
 // 512 MiB body would grow five times, copying its own tail again right before
@@ -635,9 +651,9 @@ func growAppendBulkBuffer(b []byte, need int) []byte {
 // actually buffered. A length that cannot be represented is an error, not a
 // panic.
 func (r *Reader) readBulkBody(n int) ([]byte, error) {
-	total, ok := bulkTotal(n)
-	if !ok {
-		return nil, fmt.Errorf("redis: invalid bulk length %d", n)
+	total, err := r.bulkTotal(n)
+	if err != nil {
+		return nil, err
 	}
 	if total <= maxBulkPrealloc {
 		b := make([]byte, total)
@@ -675,9 +691,9 @@ func (r *Reader) readBulkBody(n int) ([]byte, error) {
 // CRLF to buf. Small replies keep the single allocation; larger ones grow with
 // the bytes that arrive (see readBulkBody).
 func (r *Reader) appendBulkBody(buf []byte, n int) ([]byte, error) {
-	total, ok := bulkTotal(n)
-	if !ok {
-		return buf, fmt.Errorf("redis: invalid bulk length %d", n)
+	total, err := r.bulkTotal(n)
+	if err != nil {
+		return buf, err
 	}
 	if total <= maxBulkPrealloc {
 		start := len(buf)
@@ -699,7 +715,11 @@ func (r *Reader) appendLargeBulkBody(buf []byte, total int) ([]byte, error) {
 	// accumulated can overflow the int used for the buffer length; reject that
 	// instead of wrapping around into a negative capacity.
 	if total > math.MaxInt-start {
-		return buf, fmt.Errorf("redis: bulk length %d overflows the reply buffer", total-2)
+		err := fmt.Errorf("redis: bulk length %d overflows the reply buffer", total-2)
+		if r.fatalErr == nil {
+			r.fatalErr = err
+		}
+		return buf, err
 	}
 	need := start + total
 	for len(buf)-start < total {
@@ -935,12 +955,16 @@ func (r *Reader) ReadStringInto(buf []byte) (int, error) {
 		if err != nil {
 			return 0, err
 		}
+		total, err := r.bulkTotal(n)
+		if err != nil {
+			return 0, err
+		}
 		if n > len(buf) {
 			// Drain the payload + trailing \r\n so the next read on this
 			// connection sees the start of the next reply rather than the
 			// tail of this one. Otherwise the unread bytes corrupt the
 			// stream and the bad connection gets handed back to the pool.
-			if _, derr := r.rd.Discard(n + 2); derr != nil {
+			if _, derr := r.rd.Discard(total); derr != nil {
 				return 0, derr
 			}
 			return 0, fmt.Errorf("redis: buffer too small: need %d bytes, have %d", n, len(buf))
@@ -964,8 +988,8 @@ func (r *Reader) ReadStringInto(buf []byte) (int, error) {
 		// would silently corrupt caller-owned memory outside the slice they
 		// passed. Callers who want the fast path pass len == payload+2 (the
 		// returned length is still the payload length).
-		if len(buf) >= n+2 {
-			full := buf[:n+2]
+		if len(buf) >= total {
+			full := buf[:total]
 			if _, err := io.ReadFull(r.rd, full); err != nil {
 				return 0, err
 			}
@@ -1150,7 +1174,12 @@ func (r *Reader) Discard(line []byte) (err error) {
 	switch line[0] {
 	case RespBlobError, RespString, RespVerbatim:
 		// +\r\n
-		_, err = r.rd.Discard(n + 2)
+		var total int
+		total, err = r.bulkTotal(n)
+		if err != nil {
+			return err
+		}
+		_, err = r.rd.Discard(total)
 		return err
 	case RespArray, RespSet, RespPush:
 		for i := 0; i < n; i++ {
@@ -1431,7 +1460,11 @@ func (r *Reader) readRawReplyWriteTo(w io.Writer) (int64, error) {
 			}
 			return written, err
 		}
-		copied, err := r.writeRawBulkTo(w, int64(dataLen)+2)
+		total, err := r.bulkTotal(dataLen)
+		if err != nil {
+			return written, err
+		}
+		copied, err := r.writeRawBulkTo(w, int64(total))
 		written += copied
 		return written, err
 
