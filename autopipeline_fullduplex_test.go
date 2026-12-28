@@ -7285,7 +7285,7 @@ func TestFDConnErrReroutesBeforeBackoff(t *testing.T) {
 func TestClusterFDRouterChildReroutes(t *testing.T) {
 	cc := NewClusterClient(&ClusterOptions{Addrs: []string{"127.0.0.1:1"}})
 	defer cc.Close()
-	r := newClusterFDRouter(nil, cc, &AutoPipelineOptions{FullDuplex: true}, true)
+	r := newClusterFDRouter(&AutoPipeliner{}, cc, &AutoPipelineOptions{FullDuplex: true}, true)
 	if r.childCfg.fdReroute == nil {
 		t.Fatal("cluster FD child config has no reroute")
 	}

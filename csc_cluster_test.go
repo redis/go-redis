@@ -1291,7 +1291,12 @@ func TestClusterCSCRedirectsPreserveUnrelatedNodeCaches(t *testing.T) {
 						t.Fatal(err)
 					}
 					cache := node.Client.csc.(*clusterCSCRecordingCache)
-					if cache.flushes.Load() != 0 || cache.deletes.Load() != 0 {
+					// The autopipeliner evicts the written key, once per node.
+					wantDeletes := int32(0)
+					if path == "full-duplex" {
+						wantDeletes = 1
+					}
+					if cache.flushes.Load() != 0 || cache.deletes.Load() != wantDeletes {
 						t.Fatalf("redirect invoked cache cleanup on %s: flushes=%d deletes=%d", addr, cache.flushes.Load(), cache.deletes.Load())
 					}
 				}
@@ -2317,7 +2322,7 @@ func TestClusterCSCLive(t *testing.T) {
 			t.Fatalf("want three node-local subcommand hits/entries, got %+v", stats)
 		}
 	})
-	t.Run("AutoPipeline order and marked cache reads", func(t *testing.T) {
+	t.Run("ordered AutoPipeline uses CSC without overtaking writes", func(t *testing.T) {
 		ap, err := c.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{MaxBatchSize: 1})
 		if err != nil {
 			t.Fatal(err)
@@ -2331,15 +2336,9 @@ func TestClusterCSCLive(t *testing.T) {
 		if value, err := get.Result(); err != nil || value != "ordered" {
 			t.Fatalf("queued GET overtook SET: %q %v", value, err)
 		}
-		// Cluster pipes do not serve cache hits. A WithCache read on the blocking
-		// face runs on a normal connection and does.
-		blocking, err := c.AutoPipeline()
-		if err != nil {
-			t.Fatal(err)
-		}
 		before := c.CSCStats().Hits
 		clusterCSCLiveEventually(t, func() bool {
-			return blocking.Get(WithCache(ctx), key).Val() == "ordered" && c.CSCStats().Hits > before
+			return ap.Get(ctx, key).Val() == "ordered" && c.CSCStats().Hits > before
 		})
 	})
 	t.Run("another client creates missing key via ASK without reader entry age", func(t *testing.T) {

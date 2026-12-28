@@ -266,13 +266,6 @@ even though Redis and the pools are still up. See `onCloseHooks.run` and `sentin
 
 These are documented gaps, tracked as follow-ups, not fixed in the current PR.
 
-- **CSC on the cluster and MultiDB FD paths.** A standalone FD autopipeliner
-  serves and stores cache reads at submit (see `csc-autopipeline.md`). Cluster and
-  MultiDB FD submits do not consult CSC; the cache is involved only when a
-  command runs on the normal client path (a `WithCache` read on the blocking face
-  or with `Unordered`, or a retryable reply). The half-duplex engine sent a lone
-  read there, so low-concurrency cluster reads could hit the cache.
-
 - **Terminal-failure duration metrics.** A command that terminates through
   `failReqs`/`failQueue` (lease failure, limiter denial, retry exhaustion, failed Close
   backlog) bypasses the reader and emits no `RecordOperationDuration` sample, so those

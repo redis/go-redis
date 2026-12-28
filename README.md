@@ -467,9 +467,10 @@ uncached; protocol/transport failures retire the connection. Hits send no comman
 All three fetch paths (foreground, miss coalescer, background refresh) support
 the modes. Context marks preserve AutoPipeline's normal call semantics:
 blocking calls wait; `AsyncAutoPipeline` returns immediately and result accessors
-wait for completion. Blocking and explicitly unordered faces use the normal
-cache path. On ordered `AsyncAutoPipeline`, marked typed reads remain in the ordered
-stream and execute uncached. Bypass marks also retain ordering. This does not
+wait for completion. With the built-in cache, marked reads use the cache on every
+face. With a custom `Cache`, blocking and unordered faces run a marked read on the
+normal cached path; ordered `AsyncAutoPipeline` keeps it in the ordered stream,
+uncached. Bypass marks also retain ordering. This does not
 change the existing ordering exceptions for raw `Do` calls, blocking commands
 and direct administrative helpers.
 Public batches, pipelines, transactions and scripts remain uncached, even with
@@ -506,11 +507,9 @@ Limits apply **per node**: discovering more nodes can increase total memory.
 Cluster cache hits still perform slot routing, but do not acquire a connection.
 Primary and replica reads use their selected node's cache. Replica routing and
 its replication-lag trade-off are unchanged.
-Ordinary pipelines and transactions remain uncached. Autopipelined commands on a
-Cluster client do not read or fill the cache either: to use it, mark the read
-with `WithCache` on the blocking face (or on the async face with
-`Unordered: true`), which runs it on a normal connection. On a standalone client
-autopipelined reads do use the cache. The held autopipeline connections come from
+Ordinary pipelines and transactions remain uncached. Autopipelined reads use the
+cache on standalone, Cluster and MultiDB clients. MultiDB uses the cache of the
+active member and empties a member's cache when it becomes active. The held autopipeline connections come from
 the pipeline pool. If that pool is full, acquisition waits up to
 `DefaultPipelinePoolTimeout` (or a smaller positive `PoolTimeout`) before applying
 the existing retry policy; they do not spill to the main pool.
@@ -600,8 +599,22 @@ commands are allowed without disrupting the parent cache. It does not consume a
 `MaxConcurrentDials`. Its reads always hit Redis.
 
 Invalidations are processed asynchronously. `DrainInterval` controls how often
-idle connections are checked for them, while `MaxStaleness` can provide an
-optional upper bound on an entry's lifetime.
+idle connections are checked for them. `MaxStaleness` limits how long an entry
+is served.
+
+Set `MaxStaleness` in production, for example to a few seconds. It is off by
+default. A cache hit does not use the network, so it cannot notice a connection
+that died silently. Without `MaxStaleness`, old values can be served until TCP
+keepalive closes the connection: about 45 seconds with the default dialer.
+
+To read your own writes with an autopipeliner:
+
+- Send the writes through the autopipeliner too. A write through the plain client
+  does not clear the cached value; the server's invalidation does, shortly after.
+- On the async face, wait for the write's result before a read that depends on it.
+  Some commands leave the pipe, and a later read can overtake them.
+- Read from the primary. A replica, or the new MultiDB member after a failover,
+  may not have the write yet.
 
 Until a key's invalidation arrives, a cache hit can return a value older than
 the one on the server. Reads are also not monotonic for one caller. A read that

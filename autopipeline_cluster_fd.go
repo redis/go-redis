@@ -84,14 +84,15 @@ func newClusterFDRouter(parent *AutoPipeliner, cc *ClusterClient, cfg *AutoPipel
 	// MaxRedirects). One fn serves every node: the redirect target is resolved from
 	// the reply, not the source node. startAttempt/writtenAt are unused here —
 	// cc.process owns its own MaxRedirects budget.
-	child.clusterReprocess = func(ctx context.Context, cmd Cmder, _ int, _ time.Time) error {
-		// Recovery belongs to the uncached FD batch even if a node hook
-		// replaces the context. Keep the bypass through nested dispatch.
+	child.clusterReprocess = func(ctx context.Context, cmd Cmder, _ int, _ time.Time) (err error) {
+		// The re-run is uncached, even if a node hook replaces the context.
+		// Keep the bypass through nested dispatch.
 		if cc.captureCacheIntent {
 			cscEnter(cmd)
 			defer cscLeave(cmd)
 			cmd.cacheState().set(cscForceBypass, true)
 		}
+		defer func() { parent.cscOwn.evict(err, cmd) }()
 		return cc.process(cscBypass(ctx), cmd)
 	}
 	// Connection-failure recovery budget for each child engine. A node.Client
@@ -109,7 +110,7 @@ func newClusterFDRouter(parent *AutoPipeliner, cc *ClusterClient, cfg *AutoPipel
 	// already covers this cluster: keep it. The engine passes each group's
 	// remaining budget as the redirect bound.
 	if child.fdReroute == nil {
-		child.fdReroute = cc.processPipelineRetries
+		child.fdReroute = parent.cscOwn.wrapReroute(cc.processPipelineRetries)
 	}
 	return &clusterFDRouter{
 		parent:   parent,
@@ -207,7 +208,10 @@ func (r *clusterFDRouter) submitToken(ctx context.Context, cmd Cmder, token fdOu
 	// re-run that same classification, hit its nil routing callback, and build a finish
 	// closure: pure per-command CPU on the hot path (measured ~1/3 of submit cost is
 	// this second pass). child.fd is non-nil (getOrCreateChild screened it).
-	b := child.fd.submitToken(ctx, cmd, token)
+	b, hit, divert := r.submitChild(ctx, cmd, child, token)
+	if divert {
+		return r.divertToProcess(ctx, cmd)
+	}
 	if b == completedBatch && errors.Is(cmd.Err(), ErrClosed) {
 		// Topology GC (a cluster reload dropping this node, or the node's own pool
 		// close hook) can close this child at any point up to and including while
@@ -246,7 +250,15 @@ func (r *clusterFDRouter) submitToken(ctx context.Context, cmd Cmder, token fdOu
 		// inline completion unconditionally overwrites cmd's error with the
 		// reply outcome.
 		cmd.SetErr(nil)
-		b = child.fd.submitToken(ctx, cmd, token)
+		if hit && r.cc.captureCacheIntent {
+			cscBegin(ctx, cmd) // the rejected hit reset the captured intent
+		}
+		if b, hit, divert = r.submitChild(ctx, cmd, child, token); divert {
+			return r.divertToProcess(ctx, cmd)
+		}
+	}
+	if hit {
+		return AutoFuture{cmd: cmd, batch: b} // cscServeHit completed cmd
 	}
 	if b == completedBatch {
 		cmd.setClusterRoutingDecision(nil)
@@ -255,6 +267,30 @@ func (r *clusterFDRouter) submitToken(ctx context.Context, cmd Cmder, token fdOu
 		cmd.setReady(b)
 	}
 	return AutoFuture{cmd: cmd, batch: b}
+}
+
+// submitChild runs cmd on child's pipe with child's cache: a hit completes at
+// once (hit), a miss is reserved and a write registered before cmd is queued.
+// divert reports a marked read whose node has no cache on the pipe. A rejected
+// cmd keeps nothing of child's cache, so it can go to another node.
+func (r *clusterFDRouter) submitChild(ctx context.Context, cmd Cmder, child *AutoPipeliner, token fdOutcomeToken) (b *apBatch, hit, divert bool) {
+	if r.cc.captureCacheIntent {
+		if child.cscReadPath() {
+			r.cc.cscCheckNode(cmd, child.pipeliner.(*Client))
+			if v, raw := child.cscAdmit(ctx, cmd); v == apCSCHit {
+				return child.cscServeHit(ctx, cmd, raw).batch, true, false
+			}
+		} else if cmd.cacheState().mark() != cacheUnmarked && r.parent.cscAdmitMarked(cmd) {
+			return nil, false, true
+		}
+		child.cscRegisterWrite(cmd)
+	}
+	b = child.fd.submitToken(ctx, cmd, token)
+	if b == completedBatch {
+		cancelCSCMiss(cmd)
+		releaseUnsentCSCTicket(cmd)
+	}
+	return b, false, false
 }
 
 // rejectClosed mirrors the parent AutoPipeliner's closed-submit contract: fail

@@ -7,9 +7,16 @@ before changing that code; see also `full-duplex.md` and `push.md`.
 
 ## Scope
 
-CSC serves autopipelined reads only for a standalone `*Client` with the built-in
-`LocalCache` (blocking or async face, `Unordered` or not). Cluster, ring, MultiDB
-and custom `Cache` implementations do not read the cache on the pipe.
+CSC serves autopipelined reads on every client with autopipelining, with the
+built-in `LocalCache` (blocking or async face, `Unordered` or not):
+
+- standalone `*Client`: its own cache;
+- `ClusterClient`: the cache of the node the read is routed to
+  (`clusterFDRouter.submitChild`);
+- `MultiDBClient`: the cache of the active member, or of its node when the
+  member is a cluster.
+
+A custom `Cache` is not read on the pipe.
 
 ## Design
 
@@ -36,6 +43,31 @@ and custom `Cache` implementations do not read the cache on the pipe.
 - **Invalidations in stream order.** The reader applies pushes before the next
   reply on the conn. An idle session probes every 5 ms (`cscFDIdleProbe`); idle
   pool conns are drained by the background drainer (`DrainInterval`).
+
+## Cluster and MultiDB
+
+- **One cache per pipe.** Each node or member pipe is a standalone engine with
+  its own cache, reservations and write barrier. The router resolves the pipe
+  first, then admits the read or registers the write there.
+- **Rejected by a closed pipe.** The command drops its reservation and ticket
+  before it goes to another node (`submitChild`).
+- **Writes that leave the pipe** (`cscOwnWrites`): diverted commands, `Do`,
+  redirects, reroutes, the MultiDB fallback lane, `Pipeline`, `TxPipeline` and
+  `Watch`. They can run on any node, so no single barrier covers them. After the
+  write and before its caller is woken, its keys are evicted from every node and
+  member cache, fetches in progress included. Unknown keys flush the caches. If
+  the outcome is unknown (timeout, lost connection), the keys stay uncacheable
+  there for the barrier's hold: the longest of `ReadTimeout`, the relaxed timeout
+  and 1 s.
+- **Redirected read.** The node that sent the redirect evicts the read's keys.
+  The re-run is uncached.
+- **Cluster replies** are stored only when they prove the key exists
+  (`clusterCSCReplyCacheable`), as on the normal path.
+- **Failover.** `switchActive` flushes the cache of the member that becomes
+  active. It may have lost invalidations while it was cut off.
+- **Accounting.** A hit reports nothing to the MultiDB breaker or detector.
+- **Replica reads** use the replica's cache. An own write registers only on the
+  master, so the replica's entry goes when the replica pushes the invalidation.
 
 ## Invariants
 
@@ -78,15 +110,18 @@ and custom `Cache` implementations do not read the cache on the pipe.
 
 ## Windows that remain
 
-Never stale after an own write through the autopipeliner. For foreign writes
-the cache is stale only until the push is read:
+Never stale after an own write through the autopipeliner, except for replica
+reads and reads after a MultiDB failover. For foreign writes the cache is stale
+only until the push is read:
 
 | Window | Bound |
 |---|---|
 | Pipe busy | until the reader reaches the push (before the next reply) |
 | Pipe idle | idle probe, about 5 ms |
 | Pipeline conn idle in the pool | background drainer, `DrainInterval` (5 ms default) |
-| Writes through the plain `Client`, cluster, MultiDB | not registered with the barrier; server push only |
+| Writes through the plain client, not the autopipeliner | not registered with the barrier; server push only |
+| Replica reads after an own write | replication lag plus the replica's push |
+| MultiDB reads after a failover | the new member's replication lag plus its push |
 | `MaxStaleness` | backstop when configured |
 
 ## User-visible behavior

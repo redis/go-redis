@@ -90,9 +90,10 @@ type AutoPipelineOptions struct {
 	// client. The gain comes from many concurrent callers, or from a window of
 	// commands on the async face.
 	//
-	// Client-side caching: with the built-in cache on a standalone *Client, cache
-	// hits complete at submit and misses ride the pipe. A ClusterClient or
-	// MultiDBClient pipe does not read the cache; there, use WithCache on the
+	// Client-side caching: with the built-in cache, cache hits complete at submit
+	// and misses ride the pipe. A ClusterClient uses the cache of the node the
+	// read is routed to, a MultiDBClient the cache of the active member. With a
+	// custom Cache the pipe does not read the cache; there, use WithCache on the
 	// blocking face (or with Unordered) to run a read on a normal, cached path.
 	//
 	// Ordering caveat: blocking and connection-hostile commands (BLPOP, WAIT,
@@ -246,11 +247,6 @@ type AutoPipelineOptions struct {
 	// lane: the engine leases no connection and runs its whole queue through
 	// fdReroute, in order (see newFDOwnerLane).
 	fdOwnerLane bool
-
-	// noCSCWrites is set internally for a MultiDB member child: MultiDB keeps
-	// its existing cache behavior, so the child does not register writes with
-	// the member's write barrier.
-	noCSCWrites bool
 
 	// NumShards is the 9.23.0 spelling of FullDuplexPipes. It is read only when
 	// FullDuplex is set and FullDuplexPipes is 0; Validate rejects the two set to
@@ -744,9 +740,13 @@ type AutoPipeliner struct {
 	// fd and clusterFD. See multidb_fd.go.
 	mdbFD              *multidbFDRouter
 	captureCacheIntent bool
-	// cscWrites registers own writes with the cache's write barrier. Set only
-	// for a standalone *Client with the built-in cache (no cluster, no MultiDB).
+	// cscWrites registers own writes with the cache's write barrier. Set on the
+	// autopipeliner of one client with the built-in cache: a standalone *Client,
+	// a cluster node or a MultiDB member.
 	cscWrites *cscWriteRegistrar
+	// cscOwn evicts the keys of own writes that leave the pipe. Set on a
+	// ClusterClient or MultiDBClient, whose pipes each have their own cscWrites.
+	cscOwn *cscOwnWrites
 	// cscFD enables the full-duplex cache read path (see cscFDInScope).
 	cscFD bool
 	// blocking selects how the typed command surface (Set, Get, ...) behaves:
@@ -1032,16 +1032,17 @@ func newAutoPipeliner(pipeliner cmdableClient, config *AutoPipelineOptions, bloc
 
 	switch {
 	case cluster != nil:
+		ap.cscOwn = newClusterCSCOwnWrites(cluster)
 		ap.clusterFD = newClusterFDRouter(ap, cluster, config, blocking)
 	case mdb != nil && config.fdOwnerLane:
+		// The lane's writes are evicted by its fdReroute (see newMultiDBFDRouter).
 		ap.fds = []*fdEngine{newFDOwnerLane(ap)}
 	case mdb != nil:
+		ap.cscOwn = &cscOwnWrites{mdb: mdb.core}
 		ap.mdbFD = newMultiDBFDRouter(ap, mdb, config, blocking)
 	default:
 		// Before the engines are built: they read cscFD.
-		if !config.noCSCWrites {
-			ap.cscWrites = newCSCWriteRegistrar(fdClient)
-		}
+		ap.cscWrites = newCSCWriteRegistrar(fdClient)
 		ap.cscFD = ap.cscFDInScope()
 		ap.fds = make([]*fdEngine, 0, pipes)
 		for i := 0; i < pipes; i++ {
@@ -1134,7 +1135,8 @@ func (ap *AutoPipeliner) runOutsidePipeline(ctx context.Context, cmd Cmder) *apB
 		ap.divertMu.Unlock()
 		defer ap.divertWg.Done()
 		defer ap.releaseQueued(1)
-		_ = ap.pipeliner.Process(ctx, cmd)
+		err := ap.pipeliner.Process(ctx, cmd)
+		ap.cscOwn.evict(err, cmd)
 		return completedBatch
 	}
 	// Register under divertMu with a closed re-check, so registration and the
@@ -1167,6 +1169,7 @@ func (ap *AutoPipeliner) runOutsidePipeline(ctx context.Context, cmd Cmder) *apB
 	go func() {
 		defer ap.divertWg.Done()
 		defer b.close()
+		defer ap.cscOwn.evict(nil, cmd) // cmd carries the error
 		defer resetAutoPipelineCommand(cmd)
 		defer ap.releaseQueued(1)
 		defer recoverDispatchPanic([]Cmder{cmd})
@@ -1334,6 +1337,12 @@ func (ap *AutoPipeliner) Watch(ctx context.Context, fn func(*Tx) error, keys ...
 		fn = func(tx *Tx) error {
 			// The Tx has its own hook chain; this hook is the innermost.
 			tx.AddHook(cscTxWriteHook{r: r})
+			return inner(tx)
+		}
+	} else if w := ap.cscOwn; w != nil {
+		inner := fn
+		fn = func(tx *Tx) error {
+			tx.AddHook(cscOwnWritesHook{w: w})
 			return inner(tx)
 		}
 	}
@@ -1675,14 +1684,18 @@ func (ap *AutoPipeliner) submitToken(ctx context.Context, cmd Cmder, token fdOut
 			return finish(AutoFuture{cmd: cmd, batch: completedBatch})
 		}
 	}
-	// Full-duplex cache read path (standalone, built-in cache): a read that
-	// rides the pipe is served at submit on a hit or reserved on a miss. A
-	// read that diverts anyway keeps the mark-only handling below.
-	pipeRead := ap.cscReadPath() && !diverted && cmd.readTimeout() == nil &&
+	// Full-duplex cache read path (built-in cache): a read that rides the pipe
+	// is served at submit on a hit or reserved on a miss. A cluster does this
+	// on the node's pipe (clusterFDRouter.submitChild). A read that diverts
+	// anyway keeps the mark-only handling below.
+	pipeRead := (ap.cscReadPath() || ap.clusterFD != nil && ap.captureCacheIntent) &&
+		!diverted && cmd.readTimeout() == nil &&
 		!runsOutsidePipeline(cmd.Name()) && !isBlockingCmd(cmd) && !isHImportCmd(cmd)
 	if pipeRead {
-		if v, raw := ap.cscAdmit(ctx, cmd); v == apCSCHit {
-			return ap.cscServeHit(ctx, cmd, raw)
+		if ap.clusterFD == nil {
+			if v, raw := ap.cscAdmit(ctx, cmd); v == apCSCHit {
+				return ap.cscServeHit(ctx, cmd, raw)
+			}
 		}
 	} else if cmd.cacheState().mark() != cacheUnmarked {
 		cacheDivert := ap.cscAdmitMarked(cmd)
@@ -1926,7 +1939,6 @@ func (ap *AutoPipeliner) Config() AutoPipelineOptions {
 	cfg.fdOwnerRetries = false
 	cfg.fdRetryBudget = 0
 	cfg.fdOwnerLane = false
-	cfg.noCSCWrites = false
 	return cfg
 }
 
@@ -2210,7 +2222,7 @@ func (ap *AutoPipeliner) Pipeline() Pipeliner {
 // cscWrapPipeline wraps pipe's exec with write-barrier registration when the
 // autopipeliner registers writes.
 func (ap *AutoPipeliner) cscWrapPipeline(pipe Pipeliner) Pipeliner {
-	if ap.cscWrites == nil {
+	if ap.cscWrites == nil && ap.cscOwn == nil {
 		return pipe
 	}
 	if p, ok := pipe.(*Pipeline); ok {

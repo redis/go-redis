@@ -2144,6 +2144,9 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 						// neither re-routes to the target node nor sends ASKING), so it falls
 						// through to the inline settle and surfaces the redirect, as before.
 						if fd.redirectAware && (moved || ask) {
+							if fd.cscOn {
+								fd.client.cscEvictRedirected(req.cmd)
+							}
 							fd.retryOnNormalConn(req, retryStartAttempt(moved, ask))
 							done++
 							continue

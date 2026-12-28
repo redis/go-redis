@@ -435,8 +435,8 @@ func cscWriteArgKeys(cmd Cmder, dst []string) ([]string, cscWriteClass) {
 	return dst, cscWriteByKey
 }
 
-// cscWriteRegistrar registers own writes made through an autopipeliner on a
-// standalone client with the built-in cache.
+// cscWriteRegistrar registers own writes made through an autopipeliner on one
+// client (standalone, cluster node or MultiDB member) with the built-in cache.
 type cscWriteRegistrar struct {
 	c     *baseClient
 	cache *LocalCache
@@ -445,7 +445,7 @@ type cscWriteRegistrar struct {
 
 // newCSCWriteRegistrar returns nil when the client is out of scope.
 func newCSCWriteRegistrar(c *Client) *cscWriteRegistrar {
-	if c == nil || c.opt == nil || c.opt.cscPresenceOnly {
+	if c == nil || c.opt == nil {
 		return nil
 	}
 	cache, ok := c.csc.(*LocalCache)
@@ -531,6 +531,12 @@ func (ap *AutoPipeliner) cscRegisterWrite(cmd Cmder) {
 // and releases it when exec returns. Members never carry their own ticket:
 // the FD pipeline settles per command and may re-run the whole batch.
 func (ap *AutoPipeliner) cscWrapExec(exec pipelineExecer) pipelineExecer {
+	if w := ap.cscOwn; w != nil {
+		return func(ctx context.Context, cmds []Cmder) (err error) {
+			defer func() { w.evict(err, cmds...) }()
+			return exec(ctx, cmds)
+		}
+	}
 	r := ap.cscWrites
 	if r == nil {
 		return exec

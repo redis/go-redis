@@ -2525,7 +2525,7 @@ func TestCSCPolicyOrderedAutoPipeline(t *testing.T) {
 	}
 }
 
-func TestCSCPolicyOrderedAutoPipelineUncached(t *testing.T) {
+func TestCSCPolicyOrderedAutoPipelineMarks(t *testing.T) {
 	logs := captureCSCPolicyLogs(t)
 	for _, cluster := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cluster=%t", cluster), func(t *testing.T) {
@@ -2565,12 +2565,8 @@ func TestCSCPolicyOrderedAutoPipelineUncached(t *testing.T) {
 			if err := ap.Process(WithoutCache(ctx), cmd); err != nil {
 				t.Fatal(err)
 			}
-			// A standalone read stores its WithCache miss; cluster does not.
-			wantEntries := 0
-			if !cluster {
-				wantEntries = 1
-			}
-			if err := cmd.Err(); err != nil || s.count("get") != 2 || c.CSCStats().Entries != wantEntries {
+			// The WithCache miss is stored; the WithoutCache read leaves it.
+			if err := cmd.Err(); err != nil || s.count("get") != 2 || c.CSCStats().Entries != 1 {
 				t.Fatal("uncached command could not be reused", err, c.CSCStats())
 			}
 			if (*cmd.cacheState() != (cscCommandState{}) || cmd.cacheView() != nil) || cmd.clusterRoutingDecision() != nil {
@@ -2833,11 +2829,7 @@ func TestCSCPolicyAutoPipelineRoutingLifecycle(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			getCalls := 1
-			if face == "ordered" {
-				getCalls = 2 // Ordered marks execute uncached, even for a solo batch.
-			}
-			if a.count("get") != getCalls {
+			if a.count("get") != 1 {
 				t.Fatal("marked solo call violated the face caching contract")
 			}
 			if err := ap.Close(); err != nil {
@@ -2854,11 +2846,11 @@ func TestCSCPolicyAutoPipelineRoutingLifecycle(t *testing.T) {
 
 func TestCSCPolicyAutoPipelineQueueFull(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
+	var once, enter sync.Once
 	defer once.Do(func() { close(release) })
 	a := newCSCPolicyServer(t, func(args []string) string {
-		if strings.EqualFold(args[0], "get") {
-			close(entered)
+		if strings.EqualFold(args[0], "mget") {
+			enter.Do(func() { close(entered) })
 			<-release
 		}
 		return ""
@@ -2870,9 +2862,9 @@ func TestCSCPolicyAutoPipelineQueueFull(t *testing.T) {
 	}
 	defer ap.Close()
 	first := make(chan error, 1)
-	go func() { first <- ap.Get(WithCache(context.Background()), "{bar}:first").Err() }()
+	go func() { first <- ap.MGet(WithCache(context.Background()), "{bar}:first", "{foo}:first").Err() }()
 	<-entered
-	cmd := NewStringCmd(context.Background(), "get", "{bar}:second")
+	cmd := NewSliceCmd(context.Background(), "mget", "{bar}:second", "{foo}:second")
 	if err := ap.Process(WithCache(context.Background()), cmd); !errors.Is(err, ErrAutoPipelineQueueFull) {
 		t.Fatal(err)
 	}

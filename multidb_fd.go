@@ -80,12 +80,11 @@ func newMultiDBFDRouter(parent *AutoPipeliner, c *MultiDBClient, cfg *AutoPipeli
 	child := *cfg
 	child.FullDuplex = true
 	child.FullDuplexPipes = 1 // ordered single engine per member
-	child.noCSCWrites = true  // keep MultiDB's cache behavior on the members
 	child.clusterReprocess = nil
 	child.clusterRetryBudget = 0
 	fallback := *cfg
 	fallback.fdOwnerLane = true
-	fallback.fdReroute = c.core.processPipelineRetries
+	fallback.fdReroute = parent.cscOwn.wrapReroute(c.core.processPipelineRetries)
 	fallback.fdRetryBudget = c.core.opts.CommandRetries
 	return &multidbFDRouter{
 		parent:      parent,
@@ -454,7 +453,7 @@ func (r *multidbFDRouter) newChild(db *multidbDatabase) (*AutoPipeliner, error) 
 	// The engine passes the commands' remaining budget (derived from
 	// fdRetryBudget below) as the retry bound, so a rerouted command never
 	// runs more than CommandRetries+1 times in total.
-	cfg.fdReroute = core.processPipelineRetries
+	cfg.fdReroute = r.parent.cscOwn.wrapReroute(core.processPipelineRetries)
 	// Recovery follows MultiDB's retry policy, not the member's MaxRetries
 	// (members commonly run with retries off): a dropped session's tail and a
 	// retryable reply (READONLY, LOADING, ...) get re-issued through MultiDB as

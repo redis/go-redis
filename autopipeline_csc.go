@@ -15,9 +15,9 @@ import (
 )
 
 // Client-side cache read path of the full-duplex autopipeliner (see
-// .claude/specs/csc-autopipeline.md). In scope: a standalone *Client with the
-// built-in cache. Cluster, MultiDB and custom caches keep the mark-only handling
-// (cscAdmitMarked), as on master.
+// .claude/specs/csc-autopipeline.md). It runs on the pipe of one client: a
+// standalone *Client, a cluster node or a MultiDB member, with the built-in
+// cache. Custom caches keep the mark-only handling (cscAdmitMarked).
 //
 // For a cacheable read, at submit on the caller's goroutine:
 //
@@ -246,6 +246,9 @@ func (ap *AutoPipeliner) cscApplyHit(ctx context.Context, cmd Cmder, raw []byte)
 	c := ap.cscWrites.c
 	if key, ok := cscRenderEntryKey(c.cscKeyPrefix, c.metadataView().cscFingerprint, cmd); ok {
 		c.csc.DeleteByCacheKey(key)
+	}
+	if re := ap.config.clusterReprocess; re != nil {
+		return re(ctx, cmd, 0, time.Time{}) // the node may no longer own the slot
 	}
 	return c.processCommand(ctx, cmd, nil, 0)
 }
