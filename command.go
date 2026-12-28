@@ -8874,8 +8874,8 @@ func (cmd *ClusterLinksCmd) readReply(rd *proto.Reader) error {
 			if err != nil {
 				return err
 			}
-			cmd.val = append(cmd.val, link)
 		}
+		cmd.val = append(cmd.val, link)
 	}
 
 	return nil
@@ -9733,8 +9733,8 @@ func (cmd *ACLLogCmd) readReply(rd *proto.Reader) error {
 			if err != nil {
 				return err
 			}
-			cmd.val = append(cmd.val, entry)
 		}
+		cmd.val = append(cmd.val, entry)
 	}
 
 	return nil
