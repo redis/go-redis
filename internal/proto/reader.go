@@ -83,6 +83,16 @@ const maxNestingDepth = 1000
 // arrive, so anything above the cap is grown into as elements are read.
 const maxAggregatePrealloc = 1 << 16
 
+// maxReplyLineLen caps a single reply line (a header or a scalar value)
+// at 32 MiB, excluding the trailing CRLF. Without a cap, a peer that
+// never sends CRLF makes readLine buffer the line without bound. Bulk
+// bodies are not lines and are not subject to this cap; they are read
+// by their declared length. Exceeding the cap is fatal to the stream:
+// the remainder of the line cannot be trusted as another reply.
+const maxReplyLineLen = 32 << 20
+
+var errReplyLineTooLong = errors.New("redis: reply line too long")
+
 var errMaxNestingDepth = errors.New("redis: maximum nesting depth exceeded")
 
 type Reader struct {
@@ -451,20 +461,31 @@ func (r *Reader) readLine() ([]byte, error) {
 		if err != bufio.ErrBufferFull {
 			return nil, err
 		}
-
-		full := make([]byte, len(b))
-		copy(full, b)
-
-		b, err = r.rd.ReadBytes('\n')
+		// Accumulate fragments, but stop once the line exceeds
+		// the cap instead of buffering it without bound. One
+		// extra byte allows for the CR of a CRLF split across
+		// fragments; the exact length is checked below.
+		full := make([]byte, 0, len(b))
+		for err == bufio.ErrBufferFull {
+			if len(full)+len(b) > maxReplyLineLen+1 {
+				r.fatalErr = errReplyLineTooLong
+				return nil, r.fatalErr
+			}
+			full = append(full, b...)
+			b, err = r.rd.ReadSlice('\n')
+		}
 		if err != nil {
 			return nil, err
 		}
-
 		full = append(full, b...) //nolint:makezero
 		b = full
 	}
 	if len(b) <= 2 || b[len(b)-1] != '\n' || b[len(b)-2] != '\r' {
 		return nil, fmt.Errorf("redis: invalid reply: %q", b)
+	}
+	if len(b)-2 > maxReplyLineLen {
+		r.fatalErr = errReplyLineTooLong
+		return nil, r.fatalErr
 	}
 	return b[:len(b)-2], nil
 }
