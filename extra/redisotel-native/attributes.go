@@ -36,9 +36,10 @@ const (
 	AttrRedisClientOperationRetryAttempts = "redis.client.operation.retry_attempts"
 
 	// PubSub attributes
-	AttrRedisClientPubSubDirection = "redis.client.pubsub.direction"
-	AttrRedisClientPubSubSharded   = "redis.client.pubsub.sharded"
-	AttrRedisClientPubSubChannel   = "redis.client.pubsub.channel"
+	AttrRedisClientPubSubDirection  = "redis.client.pubsub.direction"
+	AttrRedisClientPubSubSharded    = "redis.client.pubsub.sharded"
+	AttrRedisClientPubSubChannel    = "redis.client.pubsub.channel"
+	AttrRedisClientPubSubDropReason = "redis.client.pubsub.drop_reason"
 
 	// Stream attributes
 	AttrRedisClientStreamName          = "redis.client.stream.name"

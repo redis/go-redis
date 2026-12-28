@@ -130,6 +130,61 @@ func (r *countingRecorder) RecordPubSubMessage(context.Context, ConnInfo, string
 	r.bump("pubsub")
 }
 
+type pubSubDropRecorder struct{ *countingRecorder }
+
+func (r *pubSubDropRecorder) RecordPubSubDrop(_ context.Context, reason string, count int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.counts[reason] += int(count)
+}
+
+// A full channel drops the second message. The server still delivered both.
+func TestOTelPubSubSendTimeout(t *testing.T) {
+	for _, view := range []string{"Channel", "ChannelWithSubscriptions"} {
+		t.Run(view, func(t *testing.T) {
+			stub := newStubServer(func(cmd []string) string {
+				switch strings.ToLower(cmd[0]) {
+				case "hello":
+					return "-ERR unknown command 'hello'\r\n"
+				case "subscribe":
+					return "*3\r\n+subscribe\r\n+topic\r\n:1\r\n" +
+						"*3\r\n+message\r\n+topic\r\n+first\r\n" +
+						"*3\r\n+message\r\n+topic\r\n+second\r\n"
+				default:
+					return "+OK\r\n"
+				}
+			})
+			global := &pubSubDropRecorder{newCountingRecorder()}
+			want := global
+			opt := &Options{Addr: "127.0.0.1:6379", Dialer: stub.dialer(), Protocol: 2, DisableIdentity: true}
+			if view == "Channel" {
+				want = &pubSubDropRecorder{newCountingRecorder()}
+				opt.OTelRecorder = want
+			}
+			client := NewClient(opt)
+			defer client.Close()
+			SetOTelRecorder(global)
+			defer SetOTelRecorder(nil)
+			ps := client.Subscribe(t.Context(), "topic")
+			defer ps.Close()
+			if _, err := ps.ReceiveTimeout(t.Context(), time.Second); err != nil {
+				t.Fatal(err)
+			}
+			opts := []ChannelOption{WithChannelSize(1), WithChannelSendTimeout(10 * time.Millisecond)}
+			if view == "Channel" {
+				ps.Channel(opts...)
+			} else {
+				ps.ChannelWithSubscriptions(opts...)
+			}
+			waitFor(t, "two received messages", func() bool { return want.get("pubsub") == 2 })
+			waitFor(t, "send timeout metric", func() bool { return want.get("send_timeout") == 1 })
+			if want != global && global.get("send_timeout") != 0 {
+				t.Fatal("client drop also reached the global recorder")
+			}
+		})
+	}
+}
+
 func (r *countingRecorder) RecordStreamLag(context.Context, time.Duration, ConnInfo, string, string, string) {
 	r.bump("lag")
 }

@@ -929,10 +929,13 @@ func (m *Manager) flushBatch() {
 	if len(m.batch) == 0 {
 		return
 	}
+	var dropped int64
 	m.mu.RLock()
 	for i, h := range m.batch {
 		for j, msg := range h.batched {
-			h.deliverLocked(msg)
+			if h.deliverLocked(msg) {
+				dropped++
+			}
 			h.batched[j] = nil
 		}
 		h.batched = h.batched[:0]
@@ -941,6 +944,10 @@ func (m *Manager) flushBatch() {
 	m.mu.RUnlock()
 	m.batch = m.batch[:0]
 	m.batchMsgs = 0
+	// Call the client's recorder once per batch, outside both delivery locks.
+	if dropped > 0 {
+		otel.RecordPubSubDrop(m.cfg.Recorder, "backlog_overflow", dropped)
+	}
 }
 
 // noSubscribersLocked reports whether no handle is subscribed to

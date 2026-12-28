@@ -56,7 +56,8 @@ type metricsRecorder struct {
 	connectionWaitTime metric.Float64Histogram
 	connectionClosed   metric.Int64Counter
 
-	pubsubMessages metric.Int64Counter
+	pubsubMessages        metric.Int64Counter
+	pubsubDroppedMessages metric.Int64Counter
 
 	streamLag metric.Float64Histogram
 
@@ -969,6 +970,18 @@ func (r *metricsRecorder) RecordPubSubMessage(
 
 	// Record the counter
 	r.pubsubMessages.Add(ctx, 1, r.withAttrs(attrs))
+}
+
+// RecordPubSubDrop counts subscriber deliveries independently of wire messages.
+func (r *metricsRecorder) RecordPubSubDrop(ctx context.Context, reason string, count int64) {
+	if r.off() || r.pubsubDroppedMessages == nil || count <= 0 {
+		return
+	}
+	r.pubsubDroppedMessages.Add(ctx, count, r.withAttrs([]attribute.KeyValue{
+		attribute.String(AttrDBSystemName, DBSystemRedis),
+		attribute.String(AttrRedisClientPubSubDropReason, reason),
+		getLibraryVersionAttr(),
+	}))
 }
 
 // RecordStreamLag records redis.client.stream.lag metric

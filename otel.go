@@ -37,8 +37,8 @@ type PubSubPooler interface {
 // A recorder may also implement Enabled() bool. go-redis consults it before
 // metric work whose inputs are expensive to obtain and skips recording while
 // it returns false; a recorder without it is always on. The other optional
-// capabilities are OTelConnectionCounter, OTelMultiDBRecorder and
-// OTelPoolRegistrar.
+// capabilities are OTelConnectionCounter, OTelMultiDBRecorder,
+// OTelPoolRegistrar and OTelPubSubDropRecorder.
 type OTelRecorder interface {
 	// RecordOperationDuration records the total operation duration (including all retries)
 	RecordOperationDuration(ctx context.Context, duration time.Duration, cmd Cmder, attempts int, err error, cn ConnInfo, dbIndex int)
@@ -91,6 +91,13 @@ type OTelRecorder interface {
 	// consumerGroup: name of the consumer group
 	// consumerName: name of the consumer
 	RecordStreamLag(ctx context.Context, lag time.Duration, cn ConnInfo, streamName, consumerGroup, consumerName string)
+}
+
+// OTelPubSubDropRecorder optionally receives the number of messages discarded
+// for slow subscribers. Each missed delivery counts once, even when several
+// subscribers share a connection. The reason is "send_timeout" or "backlog_overflow".
+type OTelPubSubDropRecorder interface {
+	RecordPubSubDrop(ctx context.Context, reason string, count int64)
 }
 
 // OTelConnectionCounter is an optional capability interface for recording
@@ -264,6 +271,12 @@ func (a *otelRecorderAdapter) RecordConnectionClosed(ctx context.Context, cn *po
 
 func (a *otelRecorderAdapter) RecordPubSubMessage(ctx context.Context, cn *pool.Conn, direction, channel string, sharded bool) {
 	a.recorder.RecordPubSubMessage(ctx, toConnInfo(cn), direction, channel, sharded)
+}
+
+func (a *otelRecorderAdapter) RecordPubSubDrop(ctx context.Context, reason string, count int64) {
+	if r, ok := a.recorder.(OTelPubSubDropRecorder); ok {
+		r.RecordPubSubDrop(ctx, reason, count)
+	}
 }
 
 func (a *otelRecorderAdapter) RecordStreamLag(ctx context.Context, lag time.Duration, cn *pool.Conn, streamName, consumerGroup, consumerName string) {

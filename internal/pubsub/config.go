@@ -17,7 +17,7 @@ const DefaultBacklogLimit = 32 << 20
 // (Options.init) before building a Config, so every field arrives
 // resolved: the manager applies no defaults of its own.
 type Config struct {
-	// Recorder receives the received-message metrics; nil means the
+	// Recorder receives message and delivery drop metrics; nil means the
 	// global recorder. The root package passes the owning client's.
 	Recorder otel.Recorder
 

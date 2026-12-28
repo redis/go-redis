@@ -14,8 +14,24 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9/internal/hashtag"
+	"github.com/redis/go-redis/v9/internal/otel"
 	"github.com/redis/go-redis/v9/internal/pool"
 )
+
+type dropRecorder struct {
+	otel.Recorder
+	overflow atomic.Int64
+	timeout  atomic.Int64
+}
+
+func (r *dropRecorder) RecordPubSubDrop(_ context.Context, reason string, count int64) {
+	switch reason {
+	case "backlog_overflow":
+		r.overflow.Add(count)
+	case "send_timeout":
+		r.timeout.Add(count)
+	}
+}
 
 func TestManagerFanout(t *testing.T) {
 	ctx := context.Background()
@@ -1023,6 +1039,8 @@ func TestManagerBacklogLimitDropsMessagesOnly(t *testing.T) {
 	cfg := testConfig("node:6379")
 	cfg.ChanSize = 1
 	cfg.BacklogLimit = 3 * messageSize(&Message{Channel: "lim", Payload: "m1"})
+	rec := &dropRecorder{Recorder: otel.NoopRecorder()}
+	cfg.Recorder = rec
 	m := newTestManager(t, srv, cfg)
 
 	h, err := m.Subscribe(ctx, "lim")
@@ -1055,6 +1073,10 @@ func TestManagerBacklogLimitDropsMessagesOnly(t *testing.T) {
 	recvMsg(t, fenceCh)
 	if dropped := h.Dropped(); dropped != 6 {
 		t.Fatalf("dropped %d messages, want 6 (confirmations do not count)", dropped)
+	}
+	waitUntil(t, "overflow metric after fan-out", func() bool { return rec.overflow.Load() >= 6 })
+	if got := rec.overflow.Load(); got != 6 || rec.timeout.Load() != 0 {
+		t.Fatalf("drop metrics: overflow=%d timeout=%d, want 6 and 0", got, rec.timeout.Load())
 	}
 	if dropped := fence.Dropped(); dropped != 0 {
 		t.Fatalf("fence subscriber dropped %d messages, want 0", dropped)

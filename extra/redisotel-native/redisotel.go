@@ -36,7 +36,8 @@ const (
 	MetricMaintenanceNotifications = "redis.client.maintenance.notifications"
 
 	// Pub/Sub metrics
-	MetricPubSubMessages = "redis.client.pubsub.messages"
+	MetricPubSubMessages        = "redis.client.pubsub.messages"
+	MetricPubSubDroppedMessages = "redis.client.pubsub.dropped_messages"
 
 	// Stream metrics
 	MetricStreamLag = "redis.client.stream.lag"
@@ -448,7 +449,7 @@ func (o *ObservabilityInstance) createRecorder(meter metric.Meter, cfg config, s
 		}
 	}
 
-	var pubsubMessages metric.Int64Counter
+	var pubsubMessages, pubsubDroppedMessages metric.Int64Counter
 
 	if cfg.isMetricGroupEnabled(MetricGroupPubSub) {
 		pubsubMessages, err = meter.Int64Counter(
@@ -458,6 +459,14 @@ func (o *ObservabilityInstance) createRecorder(meter metric.Meter, cfg config, s
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create Pub/Sub messages metric: %w", err)
+		}
+		pubsubDroppedMessages, err = meter.Int64Counter(
+			MetricPubSubDroppedMessages,
+			metric.WithDescription("The number of Pub/Sub message deliveries dropped for slow subscribers"),
+			metric.WithUnit("{message}"),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create Pub/Sub dropped messages metric: %w", err)
 		}
 	}
 
@@ -579,6 +588,7 @@ func (o *ObservabilityInstance) createRecorder(meter metric.Meter, cfg config, s
 		connectionWaitTime:       connectionWaitTime,
 		connectionClosed:         connectionClosed,
 		pubsubMessages:           pubsubMessages,
+		pubsubDroppedMessages:    pubsubDroppedMessages,
 		streamLag:                streamLag,
 
 		multiDBFailovers:             multiDBFailovers,
