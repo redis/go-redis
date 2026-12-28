@@ -817,6 +817,29 @@ func (r *Reader) readMap(line []byte) (map[interface{}]interface{}, error) {
 
 // -------------------------------
 
+// readBulkNumber parses a buffered payload before discarding it, avoiding a
+// copy for each number (for example, every score in RESP2 ZRANGE WITHSCORES).
+// parse must not retain the input.
+func readBulkNumber[T int64 | uint64 | float64](r *Reader, line []byte, parse func([]byte) (T, error)) (T, error) {
+	n, err := r.replyLen(line)
+	if err != nil {
+		return 0, err
+	}
+	if total, ok := bulkTotal(n); ok && total <= r.rd.Buffered() {
+		b, _ := r.rd.Peek(n)
+		v, err := parse(b)
+		// Even on a parse error the next read starts at the next reply.
+		_, _ = r.rd.Discard(total)
+		return v, err
+	}
+
+	b, err := r.readBulkBody(n)
+	if err != nil {
+		return 0, err
+	}
+	return parse(b[:n])
+}
+
 func (r *Reader) ReadInt() (int64, error) {
 	line, err := r.ReadLine()
 	if err != nil {
@@ -826,11 +849,9 @@ func (r *Reader) ReadInt() (int64, error) {
 	case RespInt, RespStatus:
 		return util.ParseInt(line[1:], 10, 64)
 	case RespString:
-		s, err := r.readStringReply(line)
-		if err != nil {
-			return 0, err
-		}
-		return strconv.ParseInt(s, 10, 64)
+		return readBulkNumber(r, line, func(b []byte) (int64, error) {
+			return util.ParseInt(b, 10, 64)
+		})
 	case RespBigInt:
 		b, err := r.readBigInt(line)
 		if err != nil {
@@ -853,11 +874,9 @@ func (r *Reader) ReadUint() (uint64, error) {
 	case RespInt, RespStatus:
 		return util.ParseUint(line[1:], 10, 64)
 	case RespString:
-		s, err := r.readStringReply(line)
-		if err != nil {
-			return 0, err
-		}
-		return strconv.ParseUint(s, 10, 64)
+		return readBulkNumber(r, line, func(b []byte) (uint64, error) {
+			return util.ParseUint(b, 10, 64)
+		})
 	case RespBigInt:
 		b, err := r.readBigInt(line)
 		if err != nil {
@@ -882,11 +901,9 @@ func (r *Reader) ReadFloat() (float64, error) {
 	case RespStatus:
 		return strconv.ParseFloat(util.BytesToString(line[1:]), 64)
 	case RespString:
-		s, err := r.readStringReply(line)
-		if err != nil {
-			return 0, err
-		}
-		return strconv.ParseFloat(s, 64)
+		return readBulkNumber(r, line, func(b []byte) (float64, error) {
+			return util.ParseFloat(b, 64)
+		})
 	}
 	return 0, fmt.Errorf("redis: can't parse float reply: %.100q", line)
 }
