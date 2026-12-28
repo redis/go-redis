@@ -1808,12 +1808,12 @@ func (cmd *IntSliceCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]int64, n)
+	cmd.val = make([]int64, 0, declaredLenPreallocCap(n))
 	var elemErr error
-	for i := 0; i < len(cmd.val); i++ {
+	for i := 0; i < n; i++ {
 		switch num, err := rd.ReadInt(); {
 		case err == Nil:
-			cmd.val[i] = 0
+			cmd.val = append(cmd.val, 0)
 		case err != nil:
 			if !isRedisError(err) {
 				return err
@@ -1825,8 +1825,9 @@ func (cmd *IntSliceCmd) readReply(rd *proto.Reader) error {
 			if elemErr == nil {
 				elemErr = err
 			}
+			cmd.val = append(cmd.val, 0)
 		default:
-			cmd.val[i] = num
+			cmd.val = append(cmd.val, num)
 		}
 	}
 	return elemErr
@@ -1886,12 +1887,12 @@ func (cmd *UintSliceCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]uint64, n)
+	cmd.val = make([]uint64, 0, declaredLenPreallocCap(n))
 	var elemErr error
-	for i := range cmd.val {
+	for i := 0; i < n; i++ {
 		switch num, err := rd.ReadUint(); {
 		case err == Nil:
-			cmd.val[i] = 0
+			cmd.val = append(cmd.val, 0)
 		case err != nil:
 			if !isRedisError(err) {
 				return err
@@ -1899,8 +1900,9 @@ func (cmd *UintSliceCmd) readReply(rd *proto.Reader) error {
 			if elemErr == nil {
 				elemErr = err
 			}
+			cmd.val = append(cmd.val, 0)
 		default:
-			cmd.val[i] = num
+			cmd.val = append(cmd.val, num)
 		}
 	}
 	return elemErr
@@ -2141,9 +2143,9 @@ func (cmd *RoleCmd) readReply(rd *proto.Reader) error {
 		if err != nil {
 			return err
 		}
-		role.Replicas = make([]RoleReplica, m)
-		for i := range role.Replicas {
-			replica := &role.Replicas[i]
+		role.Replicas = make([]RoleReplica, 0, declaredLenPreallocCap(m))
+		for range m {
+			var replica RoleReplica
 			if err := rd.ReadFixedArrayLen(3); err != nil {
 				return err
 			}
@@ -2157,6 +2159,7 @@ func (cmd *RoleCmd) readReply(rd *proto.Reader) error {
 			if replica.Offset, err = rd.ReadInt(); err != nil {
 				return err
 			}
+			role.Replicas = append(role.Replicas, replica)
 		}
 	case "slave":
 		if role.MasterHost, err = rd.ReadString(); err != nil {
@@ -2480,12 +2483,12 @@ func (cmd *FloatSliceCmd) readReply(rd *proto.Reader) error {
 		return err
 	}
 
-	cmd.val = make([]float64, n)
+	cmd.val = make([]float64, 0, declaredLenPreallocCap(n))
 	var elemErr error
-	for i := 0; i < len(cmd.val); i++ {
+	for i := 0; i < n; i++ {
 		switch num, err := rd.ReadFloat(); {
 		case err == Nil:
-			cmd.val[i] = 0
+			cmd.val = append(cmd.val, 0)
 		case err != nil:
 			if !isRedisError(err) {
 				return err
@@ -2493,8 +2496,9 @@ func (cmd *FloatSliceCmd) readReply(rd *proto.Reader) error {
 			if elemErr == nil {
 				elemErr = err
 			}
+			cmd.val = append(cmd.val, 0)
 		default:
-			cmd.val[i] = num
+			cmd.val = append(cmd.val, num)
 		}
 	}
 	return elemErr
@@ -2574,12 +2578,12 @@ func (cmd *StringSliceCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]string, n)
+	cmd.val = make([]string, 0, declaredLenPreallocCap(n))
 	var elemErr error
-	for i := 0; i < len(cmd.val); i++ {
+	for i := 0; i < n; i++ {
 		switch s, err := rd.ReadString(); {
 		case err == Nil:
-			cmd.val[i] = ""
+			cmd.val = append(cmd.val, "")
 		case err != nil:
 			if !isRedisError(err) {
 				return err
@@ -2587,8 +2591,9 @@ func (cmd *StringSliceCmd) readReply(rd *proto.Reader) error {
 			if elemErr == nil {
 				elemErr = err
 			}
+			cmd.val = append(cmd.val, "")
 		default:
-			cmd.val[i] = s
+			cmd.val = append(cmd.val, s)
 		}
 	}
 	return elemErr
@@ -2651,24 +2656,25 @@ func (cmd *StringSliceSliceCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([][]string, n)
-	for i := range n {
+	cmd.val = make([][]string, 0, declaredLenPreallocCap(n))
+	for i := 0; i < n; i++ {
 		// Read inner array
 		innerN, err := rd.ReadArrayLen()
 		if err != nil {
 			return err
 		}
-		cmd.val[i] = make([]string, innerN)
-		for j := range innerN {
+		inner := make([]string, 0, declaredLenPreallocCap(innerN))
+		for j := 0; j < innerN; j++ {
 			switch s, err := rd.ReadString(); {
 			case err == Nil:
-				cmd.val[i][j] = ""
+				inner = append(inner, "")
 			case err != nil:
 				return err
 			default:
-				cmd.val[i][j] = s
+				inner = append(inner, s)
 			}
 		}
+		cmd.val = append(cmd.val, inner)
 	}
 	return nil
 }
@@ -2763,29 +2769,33 @@ func (cmd *KeyValueSliceCmd) readReply(rd *proto.Reader) error { // nolint:dupl
 	}
 	array := typ == proto.RespArray
 
+	count := n
 	if array {
-		cmd.val = make([]KeyValue, n)
+		cmd.val = make([]KeyValue, 0, declaredLenPreallocCap(n))
 	} else {
 		if n%2 != 0 {
 			return fmt.Errorf("redis: got %d elements in the key-value array, wanted a multiple of 2", n)
 		}
-		cmd.val = make([]KeyValue, n/2)
+		count = n / 2
+		cmd.val = make([]KeyValue, 0, declaredLenPreallocCap(count))
 	}
 
-	for i := 0; i < len(cmd.val); i++ {
+	for i := 0; i < count; i++ {
 		if array {
 			if err = rd.ReadFixedArrayLen(2); err != nil {
 				return err
 			}
 		}
 
-		if cmd.val[i].Key, err = rd.ReadString(); err != nil {
+		var kv KeyValue
+		if kv.Key, err = rd.ReadString(); err != nil {
 			return err
 		}
 
-		if cmd.val[i].Value, err = rd.ReadString(); err != nil {
+		if kv.Value, err = rd.ReadString(); err != nil {
 			return err
 		}
+		cmd.val = append(cmd.val, kv)
 	}
 
 	return nil
@@ -2847,12 +2857,12 @@ func (cmd *BoolSliceCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]bool, n)
+	cmd.val = make([]bool, 0, declaredLenPreallocCap(n))
 	var elemErr error
-	for i := 0; i < len(cmd.val); i++ {
+	for i := 0; i < n; i++ {
 		switch b, err := rd.ReadBool(); {
 		case err == Nil:
-			cmd.val[i] = false
+			cmd.val = append(cmd.val, false)
 		case err != nil:
 			if !isRedisError(err) {
 				return err
@@ -2860,8 +2870,9 @@ func (cmd *BoolSliceCmd) readReply(rd *proto.Reader) error {
 			if elemErr == nil {
 				elemErr = err
 			}
+			cmd.val = append(cmd.val, false)
 		default:
-			cmd.val[i] = b
+			cmd.val = append(cmd.val, b)
 		}
 	}
 	return elemErr
@@ -3128,13 +3139,13 @@ func (cmd *MapStringSliceInterfaceCmd) readReply(rd *proto.Reader) (err error) {
 			if err != nil {
 				return err
 			}
-			cmd.val[k] = make([]interface{}, nn)
+			cmd.val[k] = make([]interface{}, 0, declaredLenPreallocCap(nn))
 			for j := 0; j < nn; j++ {
 				value, err := rd.ReadReply()
 				if err != nil {
 					return err
 				}
-				cmd.val[k][j] = value
+				cmd.val[k] = append(cmd.val[k], value)
 			}
 		}
 	case proto.RespArray:
@@ -3158,7 +3169,7 @@ func (cmd *MapStringSliceInterfaceCmd) readReply(rd *proto.Reader) (err error) {
 			if err != nil {
 				return err
 			}
-			cmd.val[key] = make([]interface{}, 0, itemLen-1)
+			cmd.val[key] = make([]interface{}, 0, declaredLenPreallocCap(itemLen-1))
 			for j := 1; j < itemLen; j++ {
 				// Read the inner array for timestamp-value pairs
 				data, err := rd.ReadReply()
@@ -3339,11 +3350,13 @@ func readXMessageSlice(rd *proto.Reader) ([]XMessage, error) {
 		return nil, err
 	}
 
-	msgs := make([]XMessage, n)
-	for i := 0; i < len(msgs); i++ {
-		if msgs[i], err = readXMessage(rd); err != nil {
+	msgs := make([]XMessage, 0, declaredLenPreallocCap(n))
+	for i := 0; i < n; i++ {
+		msg, err := readXMessage(rd)
+		if err != nil {
 			return nil, err
 		}
+		msgs = append(msgs, msg)
 	}
 	return msgs, nil
 }
@@ -3473,19 +3486,21 @@ func (cmd *XStreamSliceCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]XStream, n)
-	for i := 0; i < len(cmd.val); i++ {
+	cmd.val = make([]XStream, 0, declaredLenPreallocCap(n))
+	for i := 0; i < n; i++ {
 		if typ != proto.RespMap {
 			if err = rd.ReadFixedArrayLen(2); err != nil {
 				return err
 			}
 		}
-		if cmd.val[i].Stream, err = rd.ReadString(); err != nil {
+		var stream XStream
+		if stream.Stream, err = rd.ReadString(); err != nil {
 			return err
 		}
-		if cmd.val[i].Messages, err = readXMessageSlice(rd); err != nil {
+		if stream.Messages, err = readXMessageSlice(rd); err != nil {
 			return err
 		}
+		cmd.val = append(cmd.val, stream)
 	}
 	return nil
 }
@@ -3671,18 +3686,20 @@ func (cmd *XPendingExtCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]XPendingExt, n)
+	cmd.val = make([]XPendingExt, 0, declaredLenPreallocCap(n))
 
-	for i := 0; i < len(cmd.val); i++ {
+	for i := 0; i < n; i++ {
 		if err = rd.ReadFixedArrayLen(4); err != nil {
 			return err
 		}
 
-		if cmd.val[i].ID, err = rd.ReadString(); err != nil {
+		var ext XPendingExt
+
+		if ext.ID, err = rd.ReadString(); err != nil {
 			return err
 		}
 
-		if cmd.val[i].Consumer, err = rd.ReadString(); err != nil && err != Nil {
+		if ext.Consumer, err = rd.ReadString(); err != nil && err != Nil {
 			return err
 		}
 
@@ -3690,11 +3707,13 @@ func (cmd *XPendingExtCmd) readReply(rd *proto.Reader) error {
 		if err != nil && err != Nil {
 			return err
 		}
-		cmd.val[i].Idle = time.Duration(idle) * time.Millisecond
+		ext.Idle = time.Duration(idle) * time.Millisecond
 
-		if cmd.val[i].RetryCount, err = rd.ReadInt(); err != nil && err != Nil {
+		if ext.RetryCount, err = rd.ReadInt(); err != nil && err != Nil {
 			return err
 		}
+
+		cmd.val = append(cmd.val, ext)
 	}
 
 	return nil
@@ -3883,12 +3902,13 @@ func (cmd *XAutoClaimWithDeletedCmd) readReply(rd *proto.Reader) error {
 		return err
 	}
 
-	cmd.deletedIDs = make([]string, nn)
+	cmd.deletedIDs = make([]string, 0, declaredLenPreallocCap(nn))
 	for i := 0; i < nn; i++ {
-		cmd.deletedIDs[i], err = rd.ReadString()
+		id, err := rd.ReadString()
 		if err != nil {
 			return err
 		}
+		cmd.deletedIDs = append(cmd.deletedIDs, id)
 	}
 
 	return nil
@@ -3988,12 +4008,13 @@ func (cmd *XAutoClaimJustIDCmd) readReply(rd *proto.Reader) error {
 		return err
 	}
 
-	cmd.val = make([]string, nn)
+	cmd.val = make([]string, 0, declaredLenPreallocCap(nn))
 	for i := 0; i < nn; i++ {
-		cmd.val[i], err = rd.ReadString()
+		s, err := rd.ReadString()
 		if err != nil {
 			return err
 		}
+		cmd.val = append(cmd.val, s)
 	}
 
 	if n >= 3 {
@@ -4068,13 +4089,15 @@ func (cmd *XInfoConsumersCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]XInfoConsumer, n)
+	cmd.val = make([]XInfoConsumer, 0, declaredLenPreallocCap(n))
 
-	for i := 0; i < len(cmd.val); i++ {
+	for i := 0; i < n; i++ {
 		nn, err := rd.ReadMapLen()
 		if err != nil {
 			return err
 		}
+
+		var consumer XInfoConsumer
 
 		var key string
 		for f := 0; f < nn; f++ {
@@ -4085,17 +4108,17 @@ func (cmd *XInfoConsumersCmd) readReply(rd *proto.Reader) error {
 
 			switch key {
 			case "name":
-				cmd.val[i].Name, err = rd.ReadString()
+				consumer.Name, err = rd.ReadString()
 			case "pending":
-				cmd.val[i].Pending, err = rd.ReadInt()
+				consumer.Pending, err = rd.ReadInt()
 			case "idle":
 				var idle int64
 				idle, err = rd.ReadInt()
-				cmd.val[i].Idle = time.Duration(idle) * time.Millisecond
+				consumer.Idle = time.Duration(idle) * time.Millisecond
 			case "inactive":
 				var inactive int64
 				inactive, err = rd.ReadInt()
-				cmd.val[i].Inactive = time.Duration(inactive) * time.Millisecond
+				consumer.Inactive = time.Duration(inactive) * time.Millisecond
 			default:
 				// skip unknown fields
 				if err = rd.DiscardNext(); err != nil {
@@ -4106,6 +4129,8 @@ func (cmd *XInfoConsumersCmd) readReply(rd *proto.Reader) error {
 				return err
 			}
 		}
+
+		cmd.val = append(cmd.val, consumer)
 	}
 
 	return nil
@@ -4177,10 +4202,11 @@ func (cmd *XInfoGroupsCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]XInfoGroup, n)
+	cmd.val = make([]XInfoGroup, 0, declaredLenPreallocCap(n))
 
-	for i := 0; i < len(cmd.val); i++ {
-		group := &cmd.val[i]
+	for i := 0; i < n; i++ {
+		cmd.val = append(cmd.val, XInfoGroup{})
+		group := &cmd.val[len(cmd.val)-1]
 
 		nn, err := rd.ReadMapLen()
 		if err != nil {
@@ -4623,7 +4649,7 @@ func readStreamGroups(rd *proto.Reader) ([]XInfoStreamGroup, error) {
 	if err != nil {
 		return nil, err
 	}
-	groups := make([]XInfoStreamGroup, 0, n)
+	groups := make([]XInfoStreamGroup, 0, declaredLenPreallocCap(n))
 	for i := 0; i < n; i++ {
 		nn, err := rd.ReadMapLen()
 		if err != nil {
@@ -4704,7 +4730,7 @@ func readXInfoStreamGroupPending(rd *proto.Reader) ([]XInfoStreamGroupPending, e
 		return nil, err
 	}
 
-	pending := make([]XInfoStreamGroupPending, 0, n)
+	pending := make([]XInfoStreamGroupPending, 0, declaredLenPreallocCap(n))
 
 	for i := 0; i < n; i++ {
 		if err = rd.ReadFixedArrayLen(4); err != nil {
@@ -4746,7 +4772,7 @@ func readXInfoStreamConsumers(rd *proto.Reader) ([]XInfoStreamConsumer, error) {
 		return nil, err
 	}
 
-	consumers := make([]XInfoStreamConsumer, 0, n)
+	consumers := make([]XInfoStreamConsumer, 0, declaredLenPreallocCap(n))
 
 	for i := 0; i < n; i++ {
 		nn, err := rd.ReadMapLen()
@@ -4788,7 +4814,7 @@ func readXInfoStreamConsumers(rd *proto.Reader) ([]XInfoStreamConsumer, error) {
 					return nil, err
 				}
 
-				c.Pending = make([]XInfoStreamConsumerPending, 0, pendingNumber)
+				c.Pending = make([]XInfoStreamConsumerPending, 0, declaredLenPreallocCap(pendingNumber))
 
 				for pn := 0; pn < pendingNumber; pn++ {
 					if err = rd.ReadFixedArrayLen(3); err != nil {
@@ -4932,29 +4958,34 @@ func (cmd *ZSliceCmd) readReply(rd *proto.Reader) error { // nolint:dupl
 	}
 	array := typ == proto.RespArray
 
+	count := n
 	if array {
-		cmd.val = make([]Z, n)
+		cmd.val = make([]Z, 0, declaredLenPreallocCap(n))
 	} else {
 		if n%2 != 0 {
 			return fmt.Errorf("redis: got %d elements in the sorted set array, wanted a multiple of 2", n)
 		}
-		cmd.val = make([]Z, n/2)
+		count = n / 2
+		cmd.val = make([]Z, 0, declaredLenPreallocCap(count))
 	}
 
-	for i := 0; i < len(cmd.val); i++ {
+	for i := 0; i < count; i++ {
 		if array {
 			if err = rd.ReadFixedArrayLen(2); err != nil {
 				return err
 			}
 		}
 
-		if cmd.val[i].Member, err = rd.ReadString(); err != nil {
+		var z Z
+		if z.Member, err = rd.ReadString(); err != nil {
 			return err
 		}
 
-		if cmd.val[i].Score, err = rd.ReadFloat(); err != nil {
+		if z.Score, err = rd.ReadFloat(); err != nil {
 			return err
 		}
+
+		cmd.val = append(cmd.val, z)
 	}
 
 	return nil
@@ -5118,12 +5149,14 @@ func (cmd *ScanCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.page = make([]string, n)
+	cmd.page = make([]string, 0, declaredLenPreallocCap(n))
 
-	for i := 0; i < len(cmd.page); i++ {
-		if cmd.page[i], err = rd.ReadString(); err != nil {
+	for i := 0; i < n; i++ {
+		var elem string
+		if elem, err = rd.ReadString(); err != nil {
 			return err
 		}
+		cmd.page = append(cmd.page, elem)
 	}
 	return nil
 }
@@ -5207,9 +5240,10 @@ func (cmd *ClusterSlotsCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]ClusterSlot, n)
+	cmd.val = make([]ClusterSlot, 0, declaredLenPreallocCap(n))
+	count := n
 
-	for i := 0; i < len(cmd.val); i++ {
+	for i := 0; i < count; i++ {
 		n, err = rd.ReadArrayLen()
 		if err != nil {
 			return err
@@ -5229,9 +5263,9 @@ func (cmd *ClusterSlotsCmd) readReply(rd *proto.Reader) error {
 		}
 
 		// subtract start and end.
-		nodes := make([]ClusterNode, n-2)
+		nodes := make([]ClusterNode, 0, declaredLenPreallocCap(n-2))
 
-		for j := 0; j < len(nodes); j++ {
+		for j := 0; j < n-2; j++ {
 			nn, err := rd.ReadArrayLen()
 			if err != nil {
 				return err
@@ -5252,14 +5286,16 @@ func (cmd *ClusterSlotsCmd) readReply(rd *proto.Reader) error {
 				return err
 			}
 
-			nodes[j].Addr = net.JoinHostPort(ip, port)
+			node := ClusterNode{
+				Addr: net.JoinHostPort(ip, port),
+			}
 
 			if nn >= 3 {
 				id, err := rd.ReadString()
 				if err != nil {
 					return err
 				}
-				nodes[j].ID = id
+				node.ID = id
 			}
 
 			if nn >= 4 {
@@ -5268,7 +5304,7 @@ func (cmd *ClusterSlotsCmd) readReply(rd *proto.Reader) error {
 					return err
 				}
 
-				networkingMetadata := make(map[string]string, metadataLength)
+				networkingMetadata := make(map[string]string, declaredLenPreallocCap(metadataLength))
 
 				for i := 0; i < metadataLength; i++ {
 					key, err := rd.ReadString()
@@ -5282,15 +5318,17 @@ func (cmd *ClusterSlotsCmd) readReply(rd *proto.Reader) error {
 					networkingMetadata[key] = value
 				}
 
-				nodes[j].NetworkingMetadata = networkingMetadata
+				node.NetworkingMetadata = networkingMetadata
 			}
+
+			nodes = append(nodes, node)
 		}
 
-		cmd.val[i] = ClusterSlot{
+		cmd.val = append(cmd.val, ClusterSlot{
 			Start: int(start),
 			End:   int(end),
 			Nodes: nodes,
-		}
+		})
 	}
 
 	return nil
@@ -5434,7 +5472,7 @@ func (cmd *GeoLocationCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.locations = make([]GeoLocation, n)
+	cmd.locations = make([]GeoLocation, 0, declaredLenPreallocCap(n))
 
 	// Count the WITH flags of the query this command was built with.
 	withLen := 0
@@ -5448,12 +5486,14 @@ func (cmd *GeoLocationCmd) readReply(rd *proto.Reader) error {
 		withLen++
 	}
 
-	for i := 0; i < len(cmd.locations); i++ {
+	for i := 0; i < n; i++ {
+		var loc GeoLocation
 		// only name
 		if withLen == 0 {
-			if cmd.locations[i].Name, err = rd.ReadString(); err != nil {
+			if loc.Name, err = rd.ReadString(); err != nil {
 				return err
 			}
+			cmd.locations = append(cmd.locations, loc)
 			continue
 		}
 
@@ -5462,16 +5502,16 @@ func (cmd *GeoLocationCmd) readReply(rd *proto.Reader) error {
 			return err
 		}
 
-		if cmd.locations[i].Name, err = rd.ReadString(); err != nil {
+		if loc.Name, err = rd.ReadString(); err != nil {
 			return err
 		}
 		if cmd.q.WithDist {
-			if cmd.locations[i].Dist, err = rd.ReadFloat(); err != nil {
+			if loc.Dist, err = rd.ReadFloat(); err != nil {
 				return err
 			}
 		}
 		if cmd.q.WithGeoHash {
-			if cmd.locations[i].GeoHash, err = rd.ReadInt(); err != nil {
+			if loc.GeoHash, err = rd.ReadInt(); err != nil {
 				return err
 			}
 		}
@@ -5479,13 +5519,14 @@ func (cmd *GeoLocationCmd) readReply(rd *proto.Reader) error {
 			if err = rd.ReadFixedArrayLen(2); err != nil {
 				return err
 			}
-			if cmd.locations[i].Longitude, err = rd.ReadFloat(); err != nil {
+			if loc.Longitude, err = rd.ReadFloat(); err != nil {
 				return err
 			}
-			if cmd.locations[i].Latitude, err = rd.ReadFloat(); err != nil {
+			if loc.Latitude, err = rd.ReadFloat(); err != nil {
 				return err
 			}
 		}
+		cmd.locations = append(cmd.locations, loc)
 	}
 
 	return nil
@@ -5649,7 +5690,7 @@ func (cmd *GeoSearchLocationCmd) readReply(rd *proto.Reader) error {
 		return err
 	}
 
-	cmd.val = make([]GeoLocation, n)
+	cmd.val = make([]GeoLocation, 0, declaredLenPreallocCap(n))
 	// Each element is an array of [name, ...] whose minimum length is set by
 	// the requested WITH flags. Entries shorter than that would make the
 	// parser read into the next reply; extra elements are drained below so a
@@ -5667,9 +5708,11 @@ func (cmd *GeoSearchLocationCmd) readReply(rd *proto.Reader) error {
 	for i := 0; i < n; i++ {
 		// Without WITH flags the reply is a flat array of names.
 		if withLen == 1 {
-			if cmd.val[i].Name, err = rd.ReadString(); err != nil {
+			name, err := rd.ReadString()
+			if err != nil {
 				return err
 			}
+			cmd.val = append(cmd.val, GeoLocation{Name: name})
 			continue
 		}
 
@@ -5718,7 +5761,7 @@ func (cmd *GeoSearchLocationCmd) readReply(rd *proto.Reader) error {
 			}
 		}
 
-		cmd.val[i] = loc
+		cmd.val = append(cmd.val, loc)
 	}
 
 	return nil
@@ -5785,13 +5828,13 @@ func (cmd *GeoPosCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]*GeoPos, n)
+	cmd.val = make([]*GeoPos, 0, declaredLenPreallocCap(n))
 
-	for i := 0; i < len(cmd.val); i++ {
+	for i := 0; i < n; i++ {
 		err = rd.ReadFixedArrayLen(2)
 		if err != nil {
 			if err == Nil {
-				cmd.val[i] = nil
+				cmd.val = append(cmd.val, nil)
 				continue
 			}
 			return err
@@ -5806,10 +5849,10 @@ func (cmd *GeoPosCmd) readReply(rd *proto.Reader) error {
 			return err
 		}
 
-		cmd.val[i] = &GeoPos{
+		cmd.val = append(cmd.val, &GeoPos{
 			Longitude: longitude,
 			Latitude:  latitude,
-		}
+		})
 	}
 
 	return nil
@@ -6898,9 +6941,9 @@ func (cmd *SlowLogCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]SlowLog, n)
+	cmd.val = make([]SlowLog, 0, declaredLenPreallocCap(n))
 
-	for i := 0; i < len(cmd.val); i++ {
+	for i := 0; i < n; i++ {
 		nn, err := rd.ReadArrayLen()
 		if err != nil {
 			return err
@@ -6909,7 +6952,8 @@ func (cmd *SlowLogCmd) readReply(rd *proto.Reader) error {
 			return fmt.Errorf("redis: got %d elements in slowlog get, expected at least 4", nn)
 		}
 
-		if cmd.val[i].ID, err = rd.ReadInt(); err != nil {
+		var entry SlowLog
+		if entry.ID, err = rd.ReadInt(); err != nil {
 			return err
 		}
 
@@ -6917,13 +6961,13 @@ func (cmd *SlowLogCmd) readReply(rd *proto.Reader) error {
 		if err != nil {
 			return err
 		}
-		cmd.val[i].Time = time.Unix(createdAt, 0)
+		entry.Time = time.Unix(createdAt, 0)
 
 		costs, err := rd.ReadInt()
 		if err != nil {
 			return err
 		}
-		cmd.val[i].Duration = time.Duration(costs) * time.Microsecond
+		entry.Duration = time.Duration(costs) * time.Microsecond
 
 		cmdLen, err := rd.ReadArrayLen()
 		if err != nil {
@@ -6933,29 +6977,30 @@ func (cmd *SlowLogCmd) readReply(rd *proto.Reader) error {
 			return fmt.Errorf("redis: got %d elements commands reply in slowlog get, expected at least 1", cmdLen)
 		}
 
-		cmd.val[i].Args = make([]string, cmdLen)
-		for f := 0; f < len(cmd.val[i].Args); f++ {
-			cmd.val[i].Args[f], err = rd.ReadString()
+		entry.Args = make([]string, 0, declaredLenPreallocCap(cmdLen))
+		for f := 0; f < cmdLen; f++ {
+			arg, err := rd.ReadString()
 			if err != nil {
 				return err
 			}
+			entry.Args = append(entry.Args, arg)
 		}
 
 		if nn >= 5 {
-			if cmd.val[i].ClientAddr, err = rd.ReadString(); err != nil {
+			if entry.ClientAddr, err = rd.ReadString(); err != nil {
 				return err
 			}
 		}
 
 		if nn >= 6 {
-			if cmd.val[i].ClientName, err = rd.ReadString(); err != nil {
+			if entry.ClientName, err = rd.ReadString(); err != nil {
 				return err
 			}
 		}
 
 		// Redis 8.10+ appends a 7th field: the command's total argument count.
 		if nn >= 7 {
-			if cmd.val[i].CommandArgc, err = rd.ReadInt(); err != nil {
+			if entry.CommandArgc, err = rd.ReadInt(); err != nil {
 				return err
 			}
 		}
@@ -6967,6 +7012,8 @@ func (cmd *SlowLogCmd) readReply(rd *proto.Reader) error {
 				return err
 			}
 		}
+
+		cmd.val = append(cmd.val, entry)
 	}
 
 	return nil
@@ -7046,8 +7093,8 @@ func (cmd *LatencyCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]Latency, n)
-	for i := 0; i < len(cmd.val); i++ {
+	cmd.val = make([]Latency, 0, declaredLenPreallocCap(n))
+	for i := 0; i < n; i++ {
 		nn, err := rd.ReadArrayLen()
 		if err != nil {
 			return err
@@ -7055,24 +7102,25 @@ func (cmd *LatencyCmd) readReply(rd *proto.Reader) error {
 		if nn < 4 {
 			return fmt.Errorf("redis: got %d elements in latency get, expected at least 4", nn)
 		}
-		if cmd.val[i].Name, err = rd.ReadString(); err != nil {
+		var entry Latency
+		if entry.Name, err = rd.ReadString(); err != nil {
 			return err
 		}
 		createdAt, err := rd.ReadInt()
 		if err != nil {
 			return err
 		}
-		cmd.val[i].Time = time.Unix(createdAt, 0)
+		entry.Time = time.Unix(createdAt, 0)
 		latest, err := rd.ReadInt()
 		if err != nil {
 			return err
 		}
-		cmd.val[i].Latest = time.Duration(latest) * time.Millisecond
+		entry.Latest = time.Duration(latest) * time.Millisecond
 		maximum, err := rd.ReadInt()
 		if err != nil {
 			return err
 		}
-		cmd.val[i].Max = time.Duration(maximum) * time.Millisecond
+		entry.Max = time.Duration(maximum) * time.Millisecond
 		// Drain any elements beyond the 4 this parser reads so a server that
 		// declares a longer entry array can't leave frames on the wire.
 		for j := 4; j < nn; j++ {
@@ -7080,6 +7128,7 @@ func (cmd *LatencyCmd) readReply(rd *proto.Reader) error {
 				return err
 			}
 		}
+		cmd.val = append(cmd.val, entry)
 	}
 	return nil
 }
@@ -7147,9 +7196,9 @@ func (cmd *LatencyHistoryCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]LatencySample, n)
+	cmd.val = make([]LatencySample, 0, declaredLenPreallocCap(n))
 
-	for i := range cmd.val {
+	for i := 0; i < n; i++ {
 		if err := rd.ReadFixedArrayLen(2); err != nil {
 			return err
 		}
@@ -7161,10 +7210,10 @@ func (cmd *LatencyHistoryCmd) readReply(rd *proto.Reader) error {
 		if err != nil {
 			return err
 		}
-		cmd.val[i] = LatencySample{
+		cmd.val = append(cmd.val, LatencySample{
 			Time:    time.Unix(sec, 0),
 			Latency: time.Duration(ms) * time.Millisecond,
-		}
+		})
 	}
 
 	return nil
@@ -7553,13 +7602,13 @@ func (cmd *MapStringStringSliceCmd) readReply(rd *proto.Reader) error {
 		return err
 	}
 
-	cmd.val = make([]map[string]string, n)
+	cmd.val = make([]map[string]string, 0, declaredLenPreallocCap(n))
 	for i := 0; i < n; i++ {
 		nn, err := rd.ReadMapLen()
 		if err != nil {
 			return err
 		}
-		cmd.val[i] = make(map[string]string, nn)
+		m := make(map[string]string, declaredLenPreallocCap(nn))
 		for f := 0; f < nn; f++ {
 			k, err := rd.ReadString()
 			if err != nil {
@@ -7570,8 +7619,9 @@ func (cmd *MapStringStringSliceCmd) readReply(rd *proto.Reader) error {
 			if err != nil {
 				return err
 			}
-			cmd.val[i][k] = v
+			m[k] = v
 		}
+		cmd.val = append(cmd.val, m)
 	}
 	return nil
 }
@@ -7736,13 +7786,13 @@ func (cmd *MapStringInterfaceSliceCmd) readReply(rd *proto.Reader) error {
 		return err
 	}
 
-	cmd.val = make([]map[string]interface{}, n)
+	cmd.val = make([]map[string]interface{}, 0, declaredLenPreallocCap(n))
 	for i := 0; i < n; i++ {
 		nn, err := rd.ReadMapLen()
 		if err != nil {
 			return err
 		}
-		cmd.val[i] = make(map[string]interface{}, nn)
+		m := make(map[string]interface{}, declaredLenPreallocCap(nn))
 		for f := 0; f < nn; f++ {
 			k, err := rd.ReadString()
 			if err != nil {
@@ -7754,8 +7804,9 @@ func (cmd *MapStringInterfaceSliceCmd) readReply(rd *proto.Reader) error {
 					return err
 				}
 			}
-			cmd.val[i][k] = v
+			m[k] = v
 		}
+		cmd.val = append(cmd.val, m)
 	}
 	return nil
 }
@@ -7834,12 +7885,13 @@ func (cmd *KeyValuesCmd) readReply(rd *proto.Reader) (err error) {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]string, n)
+	cmd.val = make([]string, 0, declaredLenPreallocCap(n))
 	for i := 0; i < n; i++ {
-		cmd.val[i], err = rd.ReadString()
+		elem, err := rd.ReadString()
 		if err != nil {
 			return err
 		}
+		cmd.val = append(cmd.val, elem)
 	}
 
 	return nil
@@ -7920,29 +7972,34 @@ func (cmd *ZSliceWithKeyCmd) readReply(rd *proto.Reader) (err error) {
 	}
 	array := typ == proto.RespArray
 
+	count := n
 	if array {
-		cmd.val = make([]Z, n)
+		cmd.val = make([]Z, 0, declaredLenPreallocCap(n))
 	} else {
 		if n%2 != 0 {
 			return fmt.Errorf("redis: got %d elements in the sorted set array, wanted a multiple of 2", n)
 		}
-		cmd.val = make([]Z, n/2)
+		count = n / 2
+		cmd.val = make([]Z, 0, declaredLenPreallocCap(count))
 	}
 
-	for i := 0; i < len(cmd.val); i++ {
+	for i := 0; i < count; i++ {
 		if array {
 			if err = rd.ReadFixedArrayLen(2); err != nil {
 				return err
 			}
 		}
 
-		if cmd.val[i].Member, err = rd.ReadString(); err != nil {
+		var z Z
+		if z.Member, err = rd.ReadString(); err != nil {
 			return err
 		}
 
-		if cmd.val[i].Score, err = rd.ReadFloat(); err != nil {
+		if z.Score, err = rd.ReadFloat(); err != nil {
 			return err
 		}
+
+		cmd.val = append(cmd.val, z)
 	}
 
 	return nil
@@ -8028,7 +8085,7 @@ func (cmd *FunctionListCmd) readReply(rd *proto.Reader) (err error) {
 		return err
 	}
 
-	libraries := make([]Library, n)
+	libraries := make([]Library, 0, declaredLenPreallocCap(n))
 	for i := 0; i < n; i++ {
 		nn, err := rd.ReadMapLen()
 		if err != nil {
@@ -8060,7 +8117,7 @@ func (cmd *FunctionListCmd) readReply(rd *proto.Reader) (err error) {
 			}
 		}
 
-		libraries[i] = library
+		libraries = append(libraries, library)
 	}
 	cmd.val = libraries
 	return nil
@@ -8072,7 +8129,7 @@ func (cmd *FunctionListCmd) readFunctions(rd *proto.Reader) ([]Function, error) 
 		return nil, err
 	}
 
-	functions := make([]Function, n)
+	functions := make([]Function, 0, declaredLenPreallocCap(n))
 	for i := 0; i < n; i++ {
 		nn, err := rd.ReadMapLen()
 		if err != nil {
@@ -8102,18 +8159,20 @@ func (cmd *FunctionListCmd) readFunctions(rd *proto.Reader) ([]Function, error) 
 					return nil, err
 				}
 
-				function.Flags = make([]string, nx)
+				function.Flags = make([]string, 0, declaredLenPreallocCap(nx))
 				for j := 0; j < nx; j++ {
-					if function.Flags[j], err = rd.ReadString(); err != nil {
+					flagStr, err := rd.ReadString()
+					if err != nil {
 						return nil, err
 					}
+					function.Flags = append(function.Flags, flagStr)
 				}
 			default:
 				return nil, fmt.Errorf("redis: function list unexpected key %s", key)
 			}
 		}
 
-		functions[i] = function
+		functions = append(functions, function)
 	}
 	return functions, nil
 }
@@ -8303,7 +8362,7 @@ func (cmd *FunctionStatsCmd) readEngines(rd *proto.Reader) ([]Engine, error) {
 		return nil, err
 	}
 
-	engines := make([]Engine, 0, n)
+	engines := make([]Engine, 0, declaredLenPreallocCap(n))
 	for i := 0; i < n; i++ {
 		engine := Engine{}
 		engine.Language, err = rd.ReadString()
@@ -8355,7 +8414,7 @@ func (cmd *FunctionStatsCmd) readCommand(rd *proto.Reader) ([]string, error) {
 		return nil, err
 	}
 
-	command := make([]string, 0, n)
+	command := make([]string, 0, declaredLenPreallocCap(n))
 	for i := 0; i < n; i++ {
 		x, err := rd.ReadString()
 		if err != nil {
@@ -8373,7 +8432,7 @@ func (cmd *FunctionStatsCmd) readRunningScripts(rd *proto.Reader) ([]RunningScri
 		return nil, false, err
 	}
 
-	runningScripts := make([]RunningScript, 0, n)
+	runningScripts := make([]RunningScript, 0, declaredLenPreallocCap(n))
 	for i := 0; i < n; i++ {
 		rs, _, err := cmd.readRunningScript(rd)
 		if err != nil {
@@ -8561,26 +8620,28 @@ func (cmd *LCSCmd) readMatchedPositions(rd *proto.Reader) ([]LCSMatchedPosition,
 		return nil, err
 	}
 
-	positions := make([]LCSMatchedPosition, n)
+	positions := make([]LCSMatchedPosition, 0, declaredLenPreallocCap(n))
 	for i := 0; i < n; i++ {
 		pn, err := rd.ReadArrayLen()
 		if err != nil {
 			return nil, err
 		}
 
-		if positions[i].Key1, err = cmd.readPosition(rd); err != nil {
+		var pos LCSMatchedPosition
+		if pos.Key1, err = cmd.readPosition(rd); err != nil {
 			return nil, err
 		}
-		if positions[i].Key2, err = cmd.readPosition(rd); err != nil {
+		if pos.Key2, err = cmd.readPosition(rd); err != nil {
 			return nil, err
 		}
 
 		// read match length if WithMatchLen is true
 		if pn > 2 {
-			if positions[i].MatchLen, err = rd.ReadInt(); err != nil {
+			if pos.MatchLen, err = rd.ReadInt(); err != nil {
 				return nil, err
 			}
 		}
+		positions = append(positions, pos)
 	}
 
 	return positions, nil
@@ -8674,28 +8735,32 @@ func (cmd *KeyFlagsCmd) readReply(rd *proto.Reader) error {
 		return nil
 	}
 
-	cmd.val = make([]KeyFlags, n)
+	cmd.val = make([]KeyFlags, 0, declaredLenPreallocCap(n))
 
-	for i := 0; i < len(cmd.val); i++ {
+	for i := 0; i < n; i++ {
+		var item KeyFlags
 
 		if err = rd.ReadFixedArrayLen(2); err != nil {
 			return err
 		}
 
-		if cmd.val[i].Key, err = rd.ReadString(); err != nil {
+		if item.Key, err = rd.ReadString(); err != nil {
 			return err
 		}
 		flagsLen, err := rd.ReadArrayLen()
 		if err != nil {
 			return err
 		}
-		cmd.val[i].Flags = make([]string, flagsLen)
+		item.Flags = make([]string, 0, declaredLenPreallocCap(flagsLen))
 
 		for j := 0; j < flagsLen; j++ {
-			if cmd.val[i].Flags[j], err = rd.ReadString(); err != nil {
+			flag, err := rd.ReadString()
+			if err != nil {
 				return err
 			}
+			item.Flags = append(item.Flags, flag)
 		}
+		cmd.val = append(cmd.val, item)
 	}
 
 	return nil
@@ -8774,9 +8839,10 @@ func (cmd *ClusterLinksCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]ClusterLink, n)
+	cmd.val = make([]ClusterLink, 0, declaredLenPreallocCap(n))
 
-	for i := 0; i < len(cmd.val); i++ {
+	for i := 0; i < n; i++ {
+		var link ClusterLink
 		m, err := rd.ReadMapLen()
 		if err != nil {
 			return err
@@ -8790,17 +8856,17 @@ func (cmd *ClusterLinksCmd) readReply(rd *proto.Reader) error {
 
 			switch key {
 			case "direction":
-				cmd.val[i].Direction, err = rd.ReadString()
+				link.Direction, err = rd.ReadString()
 			case "node":
-				cmd.val[i].Node, err = rd.ReadString()
+				link.Node, err = rd.ReadString()
 			case "create-time":
-				cmd.val[i].CreateTime, err = rd.ReadInt()
+				link.CreateTime, err = rd.ReadInt()
 			case "events":
-				cmd.val[i].Events, err = rd.ReadString()
+				link.Events, err = rd.ReadString()
 			case "send-buffer-allocated":
-				cmd.val[i].SendBufferAllocated, err = rd.ReadInt()
+				link.SendBufferAllocated, err = rd.ReadInt()
 			case "send-buffer-used":
-				cmd.val[i].SendBufferUsed, err = rd.ReadInt()
+				link.SendBufferUsed, err = rd.ReadInt()
 			default:
 				return fmt.Errorf("redis: unexpected key %q in CLUSTER LINKS reply", key)
 			}
@@ -8809,6 +8875,7 @@ func (cmd *ClusterLinksCmd) readReply(rd *proto.Reader) error {
 				return err
 			}
 		}
+		cmd.val = append(cmd.val, link)
 	}
 
 	return nil
@@ -8881,10 +8948,11 @@ func (cmd *ClusterSlotStatsCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]ClusterSlotStat, n)
+	cmd.val = make([]ClusterSlotStat, 0, declaredLenPreallocCap(n))
 
-	for i := range cmd.val {
-		stat := &cmd.val[i]
+	for i := 0; i < n; i++ {
+		cmd.val = append(cmd.val, ClusterSlotStat{})
+		stat := &cmd.val[len(cmd.val)-1]
 		if err := rd.ReadFixedArrayLen(2); err != nil {
 			return err
 		}
@@ -9005,9 +9073,10 @@ func (cmd *ClusterShardsCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]ClusterShard, n)
+	cmd.val = make([]ClusterShard, 0, declaredLenPreallocCap(n))
 
 	for i := 0; i < n; i++ {
+		var shard ClusterShard
 		m, err := rd.ReadMapLen()
 		if err != nil {
 			return err
@@ -9039,15 +9108,16 @@ func (cmd *ClusterShardsCmd) readReply(rd *proto.Reader) error {
 						return err
 					}
 
-					cmd.val[i].Slots = append(cmd.val[i].Slots, SlotRange{Start: start, End: end})
+					shard.Slots = append(shard.Slots, SlotRange{Start: start, End: end})
 				}
 			case "nodes":
 				nodesLen, err := rd.ReadArrayLen()
 				if err != nil {
 					return err
 				}
-				cmd.val[i].Nodes = make([]Node, nodesLen)
+				shard.Nodes = make([]Node, 0, declaredLenPreallocCap(nodesLen))
 				for k := 0; k < nodesLen; k++ {
+					var node Node
 					nodeMapLen, err := rd.ReadMapLen()
 					if err != nil {
 						return err
@@ -9061,28 +9131,28 @@ func (cmd *ClusterShardsCmd) readReply(rd *proto.Reader) error {
 
 						switch nodeKey {
 						case "id":
-							cmd.val[i].Nodes[k].ID, err = rd.ReadString()
+							node.ID, err = rd.ReadString()
 						case "endpoint":
-							cmd.val[i].Nodes[k].Endpoint, err = rd.ReadString()
+							node.Endpoint, err = rd.ReadString()
 							if err == Nil {
 								// Null means reuse the connection's endpoint.
-								cmd.val[i].Nodes[k].Endpoint = ""
+								node.Endpoint = ""
 								err = nil
 							}
 						case "ip":
-							cmd.val[i].Nodes[k].IP, err = rd.ReadString()
+							node.IP, err = rd.ReadString()
 						case "hostname":
-							cmd.val[i].Nodes[k].Hostname, err = rd.ReadString()
+							node.Hostname, err = rd.ReadString()
 						case "port":
-							cmd.val[i].Nodes[k].Port, err = rd.ReadInt()
+							node.Port, err = rd.ReadInt()
 						case "tls-port":
-							cmd.val[i].Nodes[k].TLSPort, err = rd.ReadInt()
+							node.TLSPort, err = rd.ReadInt()
 						case "role":
-							cmd.val[i].Nodes[k].Role, err = rd.ReadString()
+							node.Role, err = rd.ReadString()
 						case "replication-offset":
-							cmd.val[i].Nodes[k].ReplicationOffset, err = rd.ReadInt()
+							node.ReplicationOffset, err = rd.ReadInt()
 						case "health":
-							cmd.val[i].Nodes[k].Health, err = rd.ReadString()
+							node.Health, err = rd.ReadString()
 						default:
 							if err = rd.DiscardNext(); err != nil {
 								return err
@@ -9093,6 +9163,7 @@ func (cmd *ClusterShardsCmd) readReply(rd *proto.Reader) error {
 							return err
 						}
 					}
+					shard.Nodes = append(shard.Nodes, node)
 				}
 			default:
 				if err = rd.DiscardNext(); err != nil {
@@ -9100,6 +9171,7 @@ func (cmd *ClusterShardsCmd) readReply(rd *proto.Reader) error {
 				}
 			}
 		}
+		cmd.val = append(cmd.val, shard)
 	}
 
 	return nil
@@ -9610,10 +9682,9 @@ func (cmd *ACLLogCmd) readReply(rd *proto.Reader) error {
 		return err
 	}
 
-	cmd.val = make([]*ACLLogEntry, n)
+	cmd.val = make([]*ACLLogEntry, 0, declaredLenPreallocCap(n))
 	for i := 0; i < n; i++ {
-		cmd.val[i] = &ACLLogEntry{}
-		entry := cmd.val[i]
+		entry := &ACLLogEntry{}
 		respLen, err := rd.ReadMapLen()
 		if err != nil {
 			return err
@@ -9663,6 +9734,7 @@ func (cmd *ACLLogCmd) readReply(rd *proto.Reader) error {
 				return err
 			}
 		}
+		cmd.val = append(cmd.val, entry)
 	}
 
 	return nil
@@ -9780,8 +9852,9 @@ func (cmd *ACLUserCmd) readReply(rd *proto.Reader) error {
 			if m, err = rd.ReadArrayLen(); err != nil {
 				return err
 			}
-			user.Selectors = make([]ACLSelector, m)
+			user.Selectors = make([]ACLSelector, 0, declaredLenPreallocCap(m))
 			for j := 0; j < m; j++ {
+				var sel ACLSelector
 				var fields int
 				if fields, err = rd.ReadMapLen(); err != nil {
 					return err
@@ -9790,10 +9863,11 @@ func (cmd *ACLUserCmd) readReply(rd *proto.Reader) error {
 					if key, err = rd.ReadString(); err != nil {
 						return err
 					}
-					if err = user.Selectors[j].readField(rd, key); err != nil {
+					if err = sel.readField(rd, key); err != nil {
 						return err
 					}
 				}
+				user.Selectors = append(user.Selectors, sel)
 			}
 		default:
 			err = user.readField(rd, key)
@@ -9827,11 +9901,13 @@ func readStringSlice(rd *proto.Reader) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	ss := make([]string, n)
-	for i := range ss {
-		if ss[i], err = rd.ReadString(); err != nil {
+	ss := make([]string, 0, declaredLenPreallocCap(n))
+	for i := 0; i < n; i++ {
+		elem, err := rd.ReadString()
+		if err != nil {
 			return nil, err
 		}
+		ss = append(ss, elem)
 	}
 	return ss, nil
 }
@@ -10123,19 +10199,18 @@ func (cmd *VectorScoreSliceCmd) readReply(rd *proto.Reader) error {
 		n /= 2
 	}
 
-	cmd.val = make([]VectorScore, n)
+	cmd.val = make([]VectorScore, 0, declaredLenPreallocCap(n))
 	for i := 0; i < n; i++ {
 		name, err := rd.ReadString()
 		if err != nil {
 			return err
 		}
-		cmd.val[i].Name = name
 
 		score, err := rd.ReadFloat()
 		if err != nil {
 			return err
 		}
-		cmd.val[i].Score = score
+		cmd.val = append(cmd.val, VectorScore{Name: name, Score: score})
 	}
 
 	return nil
@@ -10192,14 +10267,15 @@ func (cmd *VectorScoreSliceSliceCmd) readReply(rd *proto.Reader) error {
 		return err
 	}
 
-	cmd.val = make([][]VectorScore, n)
-	for i := range n {
+	cmd.val = make([][]VectorScore, 0, declaredLenPreallocCap(n))
+	for range n {
 		// Each level can be either a map (RESP3) or an array (RESP2)
 		levelTyp, err := rd.PeekReplyType()
 		if err != nil {
 			return err
 		}
 
+		var level []VectorScore
 		if levelTyp == proto.RespMap {
 			// RESP3 format: each level is a map {element: score, element: score, ...}
 			mapLen, err := rd.ReadMapLen()
@@ -10207,8 +10283,8 @@ func (cmd *VectorScoreSliceSliceCmd) readReply(rd *proto.Reader) error {
 				return err
 			}
 
-			cmd.val[i] = make([]VectorScore, mapLen)
-			for j := range mapLen {
+			level = make([]VectorScore, 0, declaredLenPreallocCap(mapLen))
+			for range mapLen {
 				name, err := rd.ReadString()
 				if err != nil {
 					return err
@@ -10217,7 +10293,7 @@ func (cmd *VectorScoreSliceSliceCmd) readReply(rd *proto.Reader) error {
 				if err != nil {
 					return err
 				}
-				cmd.val[i][j] = VectorScore{Name: name, Score: score}
+				level = append(level, VectorScore{Name: name, Score: score})
 			}
 		} else {
 			// RESP2 format: each level is an array of [element, score, element, score, ...] pairs
@@ -10230,7 +10306,7 @@ func (cmd *VectorScoreSliceSliceCmd) readReply(rd *proto.Reader) error {
 				return fmt.Errorf("redis: got %d elements in the VLINKS array, wanted a multiple of 2", innerLen)
 			}
 
-			cmd.val[i] = make([]VectorScore, innerLen/2)
+			level = make([]VectorScore, 0, declaredLenPreallocCap(innerLen/2))
 			for j := 0; j < innerLen; j += 2 {
 				name, err := rd.ReadString()
 				if err != nil {
@@ -10240,9 +10316,10 @@ func (cmd *VectorScoreSliceSliceCmd) readReply(rd *proto.Reader) error {
 				if err != nil {
 					return err
 				}
-				cmd.val[i][j/2] = VectorScore{Name: name, Score: score}
+				level = append(level, VectorScore{Name: name, Score: score})
 			}
 		}
+		cmd.val = append(cmd.val, level)
 	}
 
 	return nil
@@ -10327,7 +10404,7 @@ func (cmd *VectorAttribSliceCmd) readReply(rd *proto.Reader) error {
 		if err != nil {
 			return err
 		}
-		cmd.val = make([]VectorAttrib, n)
+		cmd.val = make([]VectorAttrib, 0, declaredLenPreallocCap(n))
 		for i := 0; i < n; i++ {
 			name, err := rd.ReadString()
 			if err != nil {
@@ -10337,7 +10414,7 @@ func (cmd *VectorAttribSliceCmd) readReply(rd *proto.Reader) error {
 			if err != nil {
 				return err
 			}
-			cmd.val[i] = VectorAttrib{Name: name, Attribs: attrib}
+			cmd.val = append(cmd.val, VectorAttrib{Name: name, Attribs: attrib})
 		}
 		return nil
 	}
@@ -10349,8 +10426,8 @@ func (cmd *VectorAttribSliceCmd) readReply(rd *proto.Reader) error {
 	if n%2 != 0 {
 		return fmt.Errorf("redis: got %d elements in the VSIM array, wanted a multiple of 2", n)
 	}
-	cmd.val = make([]VectorAttrib, n/2)
-	for i := range cmd.val {
+	cmd.val = make([]VectorAttrib, 0, declaredLenPreallocCap(n/2))
+	for i := 0; i < n/2; i++ {
 		name, err := rd.ReadString()
 		if err != nil {
 			return err
@@ -10359,7 +10436,7 @@ func (cmd *VectorAttribSliceCmd) readReply(rd *proto.Reader) error {
 		if err != nil {
 			return err
 		}
-		cmd.val[i] = VectorAttrib{Name: name, Attribs: attrib}
+		cmd.val = append(cmd.val, VectorAttrib{Name: name, Attribs: attrib})
 	}
 	return nil
 }
@@ -10425,7 +10502,7 @@ func (cmd *VectorScoreAttribSliceCmd) readReply(rd *proto.Reader) error {
 		if err != nil {
 			return err
 		}
-		cmd.val = make([]VectorScoreAttrib, n)
+		cmd.val = make([]VectorScoreAttrib, 0, declaredLenPreallocCap(n))
 		for i := 0; i < n; i++ {
 			name, err := rd.ReadString()
 			if err != nil {
@@ -10442,7 +10519,7 @@ func (cmd *VectorScoreAttribSliceCmd) readReply(rd *proto.Reader) error {
 			if err != nil {
 				return err
 			}
-			cmd.val[i] = VectorScoreAttrib{Name: name, Score: score, Attribs: attrib}
+			cmd.val = append(cmd.val, VectorScoreAttrib{Name: name, Score: score, Attribs: attrib})
 		}
 		return nil
 	}
@@ -10454,8 +10531,8 @@ func (cmd *VectorScoreAttribSliceCmd) readReply(rd *proto.Reader) error {
 	if n%3 != 0 {
 		return fmt.Errorf("redis: got %d elements in the VSIM array, wanted a multiple of 3", n)
 	}
-	cmd.val = make([]VectorScoreAttrib, n/3)
-	for i := range cmd.val {
+	cmd.val = make([]VectorScoreAttrib, 0, declaredLenPreallocCap(n/3))
+	for i := 0; i < n/3; i++ {
 		name, err := rd.ReadString()
 		if err != nil {
 			return err
@@ -10468,7 +10545,7 @@ func (cmd *VectorScoreAttribSliceCmd) readReply(rd *proto.Reader) error {
 		if err != nil {
 			return err
 		}
-		cmd.val[i] = VectorScoreAttrib{Name: name, Score: score, Attribs: attrib}
+		cmd.val = append(cmd.val, VectorScoreAttrib{Name: name, Score: score, Attribs: attrib})
 	}
 	return nil
 }
@@ -11271,21 +11348,23 @@ func (cmd *AREntrySliceCmd) readReply(rd *proto.Reader) error {
 		return nil
 	}
 
-	cmd.val = make([]AREntry, n)
-	for i := range n {
+	cmd.val = make([]AREntry, 0, declaredLenPreallocCap(n))
+	for range n {
 		if err = rd.ReadFixedArrayLen(2); err != nil {
 			return err
 		}
 
-		cmd.val[i].Index, err = rd.ReadUint()
+		var entry AREntry
+		entry.Index, err = rd.ReadUint()
 		if err != nil {
 			return err
 		}
 
-		cmd.val[i].Value, err = rd.ReadString()
+		entry.Value, err = rd.ReadString()
 		if err != nil {
 			return err
 		}
+		cmd.val = append(cmd.val, entry)
 	}
 	return nil
 }

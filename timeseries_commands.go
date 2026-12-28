@@ -988,7 +988,7 @@ func (cmd *TSTimestampValueSliceCmd) readReply(rd *proto.Reader) (err error) {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]TSTimestampValue, n)
+	cmd.val = make([]TSTimestampValue, 0, declaredLenPreallocCap(n))
 	for i := 0; i < n; i++ {
 		itemLen, err := rd.ReadArrayLen()
 		if err != nil {
@@ -1002,30 +1002,33 @@ func (cmd *TSTimestampValueSliceCmd) readReply(rd *proto.Reader) (err error) {
 		if err != nil {
 			return err
 		}
-		cmd.val[i].Timestamp = timestamp
+		item := TSTimestampValue{Timestamp: timestamp}
 		if itemLen == 2 {
 			value, err := rd.ReadString()
 			if err != nil {
 				return err
 			}
-			cmd.val[i].Value, err = util.ParseStringToFloat(value)
+			item.Value, err = util.ParseStringToFloat(value)
 			if err != nil {
 				return err
 			}
+			cmd.val = append(cmd.val, item)
 			continue
 		}
 
-		cmd.val[i].Values = make([]float64, itemLen-1)
+		item.Values = make([]float64, 0, declaredLenPreallocCap(itemLen-1))
 		for j := 0; j < itemLen-1; j++ {
 			value, err := rd.ReadString()
 			if err != nil {
 				return err
 			}
-			cmd.val[i].Values[j], err = util.ParseStringToFloat(value)
+			parsed, err := util.ParseStringToFloat(value)
 			if err != nil {
 				return err
 			}
+			item.Values = append(item.Values, parsed)
 		}
+		cmd.val = append(cmd.val, item)
 	}
 
 	return nil
@@ -1331,7 +1334,7 @@ func (cmd *TSNRangePivotRowSliceCmd) readReply(rd *proto.Reader) error {
 	if err != nil {
 		return err
 	}
-	cmd.val = make([]TSNRangePivotRow, n)
+	cmd.val = make([]TSNRangePivotRow, 0, declaredLenPreallocCap(n))
 	for i := 0; i < n; i++ {
 		// Each row is a 2-element array: [timestamp, [value_0, value_1, ...]]
 		if _, err = rd.ReadArrayLen(); err != nil {
@@ -1341,23 +1344,25 @@ func (cmd *TSNRangePivotRowSliceCmd) readReply(rd *proto.Reader) error {
 		if err != nil {
 			return err
 		}
-		cmd.val[i].Timestamp = timestamp
+		row := TSNRangePivotRow{Timestamp: timestamp}
 
 		valCount, err := rd.ReadArrayLen()
 		if err != nil {
 			return err
 		}
-		cmd.val[i].Values = make([]float64, valCount)
+		row.Values = make([]float64, 0, declaredLenPreallocCap(valCount))
 		for j := 0; j < valCount; j++ {
 			s, err := rd.ReadString()
 			if err != nil {
 				return err
 			}
-			cmd.val[i].Values[j], err = util.ParseStringToFloat(s)
+			parsed, err := util.ParseStringToFloat(s)
 			if err != nil {
 				return err
 			}
+			row.Values = append(row.Values, parsed)
 		}
+		cmd.val = append(cmd.val, row)
 	}
 	return nil
 }
