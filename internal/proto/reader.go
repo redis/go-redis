@@ -403,40 +403,48 @@ func skipDigitsThenCRLF(buf []byte, start int) (int, bool, error) {
 	return len(buf), false, nil
 }
 
-// ReadLine Return a valid reply, it will check the protocol or redis error,
-// and discard the attribute type.
-func (r *Reader) ReadLine() ([]byte, error) {
+func (r *Reader) readLineWithNil() ([]byte, bool, error) {
 	for {
 		line, err := r.readLine()
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		switch line[0] {
 		case RespError:
-			return nil, ParseErrorReply(line)
+			return nil, false, ParseErrorReply(line)
 		case RespNil:
-			return nil, Nil
+			return nil, true, Nil
 		case RespBlobError:
 			var blobErr string
 			blobErr, err = r.readStringReply(line)
+			if err == Nil {
+				return nil, true, Nil
+			}
 			if err == nil {
 				err = parseTypedRedisError(blobErr)
 			}
-			return nil, err
+			return nil, false, err
 		case RespAttr:
 			if err = r.Discard(line); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			continue
 		}
 
 		// Compatible with RESP2
 		if IsNilReply(line) {
-			return nil, Nil
+			return nil, true, Nil
 		}
 
-		return line, nil
+		return line, false, nil
 	}
+}
+
+// ReadLine Return a valid reply, it will check the protocol or redis error,
+// and discard the attribute type.
+func (r *Reader) ReadLine() ([]byte, error) {
+	line, _, err := r.readLineWithNil()
+	return line, err
 }
 
 // readLine returns an error if:
@@ -469,35 +477,45 @@ func (r *Reader) readLine() ([]byte, error) {
 	return b[:len(b)-2], nil
 }
 
-func (r *Reader) ReadReply() (interface{}, error) {
-	line, err := r.ReadLine()
+func (r *Reader) readReply() (interface{}, bool, error) {
+	line, isNil, err := r.readLineWithNil()
 	if err != nil {
-		return nil, err
+		return nil, isNil, err
 	}
 
+	var v interface{}
 	switch line[0] {
 	case RespStatus:
-		return string(line[1:]), nil
+		return string(line[1:]), false, nil
 	case RespInt:
-		return util.ParseInt(line[1:], 10, 64)
+		v, err = util.ParseInt(line[1:], 10, 64)
 	case RespFloat:
-		return r.readFloat(line)
+		v, err = r.readFloat(line)
 	case RespBool:
-		return r.readBool(line)
+		v, err = r.readBool(line)
 	case RespBigInt:
-		return r.readBigInt(line)
+		v, err = r.readBigInt(line)
 
 	case RespString:
-		return r.readStringReply(line)
+		v, err = r.readStringReply(line)
 	case RespVerbatim:
-		return r.readVerb(line)
+		v, err = r.readVerb(line)
 
 	case RespArray, RespSet, RespPush:
-		return r.readSlice(line)
+		v, err = r.readSlice(line)
 	case RespMap:
-		return r.readMap(line)
+		v, err = r.readMap(line)
+	default:
+		return nil, false, fmt.Errorf("redis: can't parse %.100q", line)
 	}
-	return nil, fmt.Errorf("redis: can't parse %.100q", line)
+	// Server errors returned above already carry their wire classification.
+	// Preserve the decoder's zero value for top-level -1 lengths.
+	return v, err == Nil, err
+}
+
+func (r *Reader) ReadReply() (interface{}, error) {
+	v, _, err := r.readReply()
+	return v, err
 }
 
 func (r *Reader) readFloat(line []byte) (float64, error) {
@@ -752,9 +770,9 @@ func (r *Reader) readSlice(line []byte) ([]interface{}, error) {
 	// capacity hint is capped; append doubles it as real elements arrive.
 	val := make([]interface{}, 0, min(n, maxAggregatePrealloc))
 	for i := 0; i < n; i++ {
-		v, err := r.ReadReply()
+		v, isNil, err := r.readReply()
 		if err != nil {
-			if err == Nil {
+			if isNil {
 				val = append(val, nil)
 				continue
 			}
@@ -783,9 +801,15 @@ func (r *Reader) readMap(line []byte) (map[interface{}]interface{}, error) {
 	// initial capacity hint; the map grows with the pairs actually read.
 	m := make(map[interface{}]interface{}, min(n, maxAggregatePrealloc))
 	for i := 0; i < n; i++ {
-		k, err := r.ReadReply()
+		k, isNil, err := r.readReply()
 		if err != nil {
-			return nil, err
+			if isNil {
+				k = nil
+			} else if isServerError(err) {
+				k = err
+			} else {
+				return nil, err
+			}
 		}
 
 		// Reject unhashable keys (arrays/maps) before they are used as a map
@@ -794,12 +818,16 @@ func (r *Reader) readMap(line []byte) (map[interface{}]interface{}, error) {
 		// which write the key into the map and continue.
 		switch k.(type) {
 		case []interface{}, map[interface{}]interface{}:
-			return nil, fmt.Errorf("redis: RESP3 map key must be a scalar type, got %T", k)
+			err := fmt.Errorf("redis: RESP3 map key must be a scalar type, got %T", k)
+			if r.fatalErr == nil {
+				r.fatalErr = err
+			}
+			return nil, err
 		}
 
-		v, err := r.ReadReply()
+		v, isNil, err := r.readReply()
 		if err != nil {
-			if err == Nil {
+			if isNil {
 				m[k] = nil
 				continue
 			}
