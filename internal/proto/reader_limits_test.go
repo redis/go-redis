@@ -2,6 +2,7 @@ package proto_test
 
 import (
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -97,5 +98,52 @@ func TestReader_CommandReplyAfterFailedPushDrain(t *testing.T) {
 	reply, err := r.ReadString()
 	if err != drainErr {
 		t.Fatalf("command reply read = %q, %v; want the drain error %v (frame body decoded as a reply)", reply, err, drainErr)
+	}
+}
+
+// TestReader_ReplyLineTooLong covers reply lines over the 32 MiB cap: a
+// header, scalar values, and a line that never terminates. The error is
+// fatal to the stream until Reset, because the rest of the line cannot
+// be trusted as another reply.
+func TestReader_ReplyLineTooLong(t *testing.T) {
+	const maxReplyLineLen = 32 << 20
+	for _, tc := range []struct{ name, reply string }{
+		{"header", string(proto.RespString) + strings.Repeat("9", maxReplyLineLen) + "\r\n"},
+		{"simple string", "+" + strings.Repeat("a", maxReplyLineLen) + "\r\n"},
+		{"error", "-" + strings.Repeat("a", maxReplyLineLen) + "\r\n"},
+		{"unterminated", "+" + strings.Repeat("a", maxReplyLineLen+(1<<20))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := proto.NewReader(strings.NewReader(tc.reply + "+PONG\r\n"))
+			_, err := r.ReadReply()
+			if err == nil || !strings.Contains(err.Error(), "reply line too long") {
+				t.Fatalf("ReadReply error = %v, want reply line too long", err)
+			}
+			if _, err2 := r.ReadReply(); err2 != err {
+				t.Fatalf("second ReadReply error = %v, want fatal error %v", err2, err)
+			}
+			r.Reset(strings.NewReader("+OK\r\n"))
+			if got, err := r.ReadReply(); err != nil || got != "OK" {
+				t.Fatalf("ReadReply after Reset = %q, %v; want OK, nil", got, err)
+			}
+		})
+	}
+}
+
+func TestReader_ReplyLineAtCapAndLargeBulkBody(t *testing.T) {
+	const maxReplyLineLen = 32 << 20
+	r := proto.NewReader(strings.NewReader("+" + strings.Repeat("a", maxReplyLineLen-1) + "\r\n"))
+	got, err := r.ReadString()
+	if err != nil || len(got) != maxReplyLineLen-1 {
+		t.Fatalf("ReadString at cap = %d bytes, %v; want %d bytes, nil", len(got), err, maxReplyLineLen-1)
+	}
+
+	// Bulk bodies are read by declared length, not as lines, so a body
+	// larger than the line cap and containing CRLF remains valid.
+	body := strings.Repeat("a\r\n", maxReplyLineLen/3+1)
+	r.Reset(strings.NewReader(string(proto.RespString) + strconv.Itoa(len(body)) + "\r\n" + body + "\r\n"))
+	got, err = r.ReadString()
+	if err != nil || got != body {
+		t.Fatalf("ReadString large bulk body = %d bytes, %v; want %d bytes, nil", len(got), err, len(body))
 	}
 }
