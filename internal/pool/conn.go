@@ -144,12 +144,14 @@ type Conn struct {
 	// redirects reuse this host after a maintenance-notification handoff.
 	servingEndpoint atomic.Value // stores string
 
-	pooled    bool
-	pubsub    bool
-	createdAt time.Time
-	expiresAt time.Time
-	poolName  string           // Name of the pool this connection belongs to (for metrics)
-	metrics   *MetricCallbacks // the dialing pool's Options.Metrics; nil means the global table
+	pooled        bool
+	pubsub        bool
+	dialedReplica bool
+	followMaster  bool
+	createdAt     time.Time
+	expiresAt     time.Time
+	poolName      string           // Name of the pool this connection belongs to (for metrics)
+	metrics       *MetricCallbacks // the dialing pool's Options.Metrics; nil means the global table
 
 	// preparedFieldsets tracks HIMPORT fieldsets prepared on this
 	// connection's current server session: fieldset name -> client-side
@@ -583,6 +585,17 @@ func (cn *Conn) CloseOnPutReason() string {
 	}
 	return ""
 }
+
+// DialedReplica reports the role selected at dial time. Replica-only
+// routing can fall back to a master when no replicas are available.
+func (cn *Conn) DialedReplica() bool { return cn.dialedReplica }
+
+// FollowMaster marks a cluster-routed subscription before MarkDialing
+// publishes it. Direct subscriptions to the same node share its pool.
+func (cn *Conn) FollowMaster() { cn.followMaster = true }
+
+// FollowsMaster reports whether a Sentinel topology change moves this subscription.
+func (cn *Conn) FollowsMaster() bool { return cn.followMaster }
 
 // IsPubSub returns true if the connection is used for PubSub.
 func (cn *Conn) IsPubSub() bool {

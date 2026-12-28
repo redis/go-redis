@@ -95,6 +95,11 @@ func shouldRetry(err error, retryTimeout bool) bool {
 		return false
 	}
 
+	// A failover discarded the connection before a command could use it.
+	if errors.Is(err, errMasterSwitched) {
+		return true
+	}
+
 	// Check for EOF errors (works with wrapped errors)
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true

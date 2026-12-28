@@ -725,6 +725,16 @@ func NewFailoverClient(failoverOpt *FailoverOptions) *Client {
 
 	opt := failoverOpt.clientOptions()
 	opt.Dialer = masterReplicaDialer(failover, opt)
+	opt.validateDialEndpoint = func(cn *pool.Conn) error {
+		// A switch may have walked the command or pipeline pool before
+		// this dial returned. Read the snapshot without taking failover.mu.
+		if endpoint := cn.ServingEndpoint(); endpoint != "" && !cn.DialedReplica() {
+			if _, master := failover.masterState(); master != endpoint {
+				return errMasterSwitched
+			}
+		}
+		return nil
+	}
 	opt.init()
 
 	rdb := &Client{
@@ -737,6 +747,9 @@ func NewFailoverClient(failoverOpt *FailoverOptions) *Client {
 		},
 	}
 	rdb.selfRef = &clientRef{c: rdb}
+	// Even ReplicaOnly falls back to the master when no replicas are
+	// available. Decide which connections follow a switch per dial.
+	rdb.masterState = failover.masterState
 	rdb.rec, rdb.poolMetrics = clientRecorder(opt.OTelRecorder)
 	rdb.init()
 
@@ -818,20 +831,14 @@ func NewFailoverClient(failoverOpt *FailoverOptions) *Client {
 	otel.RegisterPools(rdb.recorder(), rdb.connPool, rdb.pubSubPool, rdb.getPipelinePool())
 
 	failover.mu.Lock()
-	failover.onFailover = func(ctx context.Context, addr string) {
-		if connPool, ok := rdb.connPool.(*pool.ConnPool); ok {
-			_ = connPool.Filter(func(cn *pool.Conn) bool {
-				return cn.RemoteAddr().String() != addr
-			})
-		}
-		// Drop stale pipeline-pool connections dialed to the demoted master too;
-		// otherwise pipelined traffic keeps using the old address after failover.
-		// The pipeline pool is created at construction (before this callback can
-		// fire), so the ref is simply read here.
+	failover.onFailover = func(_ context.Context, addr string) {
+		stale := func(cn *pool.Conn) bool { return !cn.DialedReplica() && sentinelConnAddr(cn) != addr }
+		_ = connPool.Filter(stale)
+		// A demoted master may vanish without closing its sockets. Break
+		// blocked reads and handshakes so subscribers reconnect.
+		pubSubPool.Filter(stale)
 		if ref := rdb.loadPipelinePool(); ref != nil {
-			_ = ref.pool.Filter(func(cn *pool.Conn) bool {
-				return cn.RemoteAddr().String() != addr
-			})
+			_ = ref.pool.Filter(stale)
 		}
 	}
 	failover.mu.Unlock()
@@ -840,25 +847,36 @@ func NewFailoverClient(failoverOpt *FailoverOptions) *Client {
 	return rdb
 }
 
+// sentinelConnAddr prefers the endpoint Sentinel selected for this dial.
+// A hook that bypassed the dialer may only have a transport address.
+func sentinelConnAddr(cn *pool.Conn) string {
+	if addr := cn.ServingEndpoint(); addr != "" {
+		return addr
+	}
+	if peer := cn.RemoteAddr(); peer != nil {
+		return peer.String()
+	}
+	return ""
+}
+
 func masterReplicaDialer(
 	failover *sentinelFailover,
 	opt *Options,
 ) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, _ string) (net.Conn, error) {
 		var addr string
+		var replica bool
 		var err error
 
 		if failover.opt.ReplicaOnly {
-			addr, err = failover.RandomReplicaAddr(ctx)
+			addr, replica, err = failover.randomReplicaAddr(ctx)
 		} else {
-			addr, err = failover.MasterAddr(ctx)
-			if err == nil {
-				failover.trySwitchMaster(ctx, addr)
-			}
+			addr, err = failover.masterAddrForDial(ctx)
 		}
 		if err != nil {
 			return nil, err
 		}
+		pool.SetDialEndpoint(ctx, addr, replica)
 		if failover.opt.Dialer != nil {
 			return failover.opt.Dialer(ctx, network, addr)
 		}
@@ -1109,6 +1127,11 @@ type sentinelFailover struct {
 	masterAddr string
 	sentinel   *SentinelClient
 	pubsub     *PubSub
+	// master mirrors masterAddr with a count of switches away from a known
+	// master. trySwitchMaster stores it under mu, before onFailover walks the
+	// pools; readers load it without mu, which masterAddrOnce holds across
+	// Sentinel I/O.
+	master atomic.Pointer[masterSnapshot]
 	// masterAddrFlight / replicaAddrsFlight coalesce concurrent lookups so a
 	// burst of dials shares one SENTINEL query (#4146). Waiters keep their own
 	// context: a cancelled waiter returns early without aborting the shared call.
@@ -1148,36 +1171,71 @@ func (c *sentinelFailover) closeSentinel() error {
 }
 
 func (c *sentinelFailover) RandomReplicaAddr(ctx context.Context) (string, error) {
+	addr, _, err := c.randomReplicaAddr(ctx)
+	return addr, err
+}
+
+// randomReplicaAddr also reports whether the selected endpoint really is a replica.
+func (c *sentinelFailover) randomReplicaAddr(ctx context.Context) (string, bool, error) {
 	if c.opt == nil {
-		return "", errors.New("opt is nil")
+		return "", false, errors.New("opt is nil")
 	}
 
 	addresses, err := c.replicaAddrs(ctx, false)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 
 	if len(addresses) == 0 && c.opt.UseDisconnectedReplicas {
 		addresses, err = c.replicaAddrs(ctx, true)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 	}
 
 	if len(addresses) == 0 {
-		return c.MasterAddr(ctx)
+		addr, err := c.masterAddrForDial(ctx)
+		return addr, false, err
 	}
-	return addresses[rand.Intn(len(addresses))], nil
+	return addresses[rand.Intn(len(addresses))], true, nil
 }
 
 func (c *sentinelFailover) MasterAddr(ctx context.Context) (string, error) {
+	addr, _, err := c.masterAddrSeen(ctx)
+	return addr, err
+}
+
+// masterLookup is a master lookup's answer and the master snapshot when the
+// lookup started.
+type masterLookup struct {
+	addr string
+	seen *masterSnapshot
+}
+
+// masterAddrSeen is MasterAddr that also returns the master snapshot loaded
+// when the shared lookup started. A caller that joins a lookup already in
+// flight gets that snapshot, not the one current when it joined, so it can
+// tell whether the answer may predate a switch.
+func (c *sentinelFailover) masterAddrSeen(ctx context.Context) (string, *masterSnapshot, error) {
 	v, err := c.masterAddrFlight.Do(ctx, "master", func(shared context.Context) (interface{}, error) {
-		return c.masterAddrOnce(shared)
+		seen := c.master.Load()
+		addr, err := c.masterAddrOnce(shared)
+		return masterLookup{addr: addr, seen: seen}, err
 	})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return v.(string), nil
+	l := v.(masterLookup)
+	return l.addr, l.seen, nil
+}
+
+// A candidate is private until setSentinel adopts it. The shared lookup
+// context ends when all waiters leave or another Sentinel wins. Close the
+// candidate then: cancellation alone cannot interrupt an unbounded read
+// while discovery holds mu. Disarm this callback before sharing the client.
+func (c *sentinelFailover) probeSentinel(ctx context.Context, addr string) (*SentinelClient, func() bool) {
+	sentinel := NewSentinelClient(c.opt.sentinelOptions(addr))
+	return sentinel, context.AfterFunc(ctx, func() { _ = sentinel.Close() })
 }
 
 func (c *sentinelFailover) masterAddrOnce(ctx context.Context) (string, error) {
@@ -1245,26 +1303,39 @@ func (c *sentinelFailover) masterAddrOnce(ctx context.Context) (string, error) {
 		wg.Add(1)
 		go func(i int, addr string) {
 			defer wg.Done()
-			sentinelCli := NewSentinelClient(c.opt.sentinelOptions(addr))
-			addrVal, err := sentinelCli.GetMasterAddrByName(ctx, c.opt.MasterName).Result()
+			sentinelCli, stop := c.probeSentinel(ctx, addr)
+			_, err := c.getMasterAddr(ctx, sentinelCli)
 			if err != nil {
 				internal.Logger.Printf(ctx, "sentinel: GetMasterAddrByName addr=%s, master=%q failed: %s",
 					addr, c.opt.MasterName, err)
-				_ = sentinelCli.Close()
+				if stop() {
+					_ = sentinelCli.Close()
+				}
 				errCh <- err
 				return
 			}
 
 			once.Do(func() {
-				masterAddr = net.JoinHostPort(addrVal[0], addrVal[1])
+				defer cancel()
+				// A promotion between the probe and the subscription has no
+				// listener. Read again after subscribing, while cancellation
+				// can still close the candidate and interrupt that read.
+				var fresh string
+				if err := c.setSentinel(ctx, sentinelCli, stop, func() error {
+					var err error
+					fresh, err = c.getMasterAddr(ctx, sentinelCli)
+					return err
+				}); err != nil {
+					errCh <- err
+					return
+				}
+				masterAddr = fresh
 				// Push working sentinel to the top
 				c.sentinelAddrs[0], c.sentinelAddrs[i] = c.sentinelAddrs[i], c.sentinelAddrs[0]
-				c.setSentinel(ctx, sentinelCli)
 				internal.Logger.Printf(ctx, "sentinel: selected addr=%s masterAddr=%s", addr, masterAddr)
-				cancel()
 			})
 
-			if sentinelCli != c.sentinel {
+			if sentinelCli != c.sentinel && stop() {
 				_ = sentinelCli.Close()
 			}
 		}(i, sentinelAddr)
@@ -1354,11 +1425,13 @@ func (c *sentinelFailover) replicaAddrsOnce(ctx context.Context, useDisconnected
 	var sentinelReachable bool
 
 	for i, sentinelAddr := range c.sentinelAddrs {
-		sentinel := NewSentinelClient(c.opt.sentinelOptions(sentinelAddr))
+		sentinel, stop := c.probeSentinel(ctx, sentinelAddr)
 
 		replicas, err := sentinel.Replicas(ctx, c.opt.MasterName).Result()
 		if err != nil {
-			_ = sentinel.Close()
+			if stop() {
+				_ = sentinel.Close()
+			}
 			if isContextError(ctx.Err()) {
 				return nil, err
 			}
@@ -1369,12 +1442,16 @@ func (c *sentinelFailover) replicaAddrsOnce(ctx context.Context, useDisconnected
 		sentinelReachable = true
 		addrs := parseReplicaAddrs(replicas, useDisconnected)
 		if len(addrs) == 0 {
-			_ = sentinel.Close()
+			if stop() {
+				_ = sentinel.Close()
+			}
 			continue
+		}
+		if err := c.setSentinel(ctx, sentinel, stop, nil); err != nil {
+			return nil, err
 		}
 		// Push working sentinel to the top.
 		c.sentinelAddrs[0], c.sentinelAddrs[i] = c.sentinelAddrs[i], c.sentinelAddrs[0]
-		c.setSentinel(ctx, sentinel)
 
 		return addrs, nil
 	}
@@ -1427,6 +1504,30 @@ func parseReplicaAddrs(addrs []map[string]string, keepDisconnected bool) []strin
 	return nodes
 }
 
+// errMasterSwitched rejects a dial to a demoted master before any command
+// was sent. Commands can retry and PubSub stays open for its next use.
+var errMasterSwitched = errors.New("redis: master switched while the connection was dialing")
+
+// masterSnapshot is a master address and the number of switches away from a
+// known master that led to it.
+type masterSnapshot struct {
+	gen  uint64
+	addr string
+}
+
+// maxMasterLookups bounds the lookups one dial makes while switches keep
+// landing during them; see masterAddrForDial.
+const maxMasterLookups = 3
+
+// masterState returns the master generation and address. It does not take mu,
+// so a PubSub dial never waits for another caller's Sentinel lookup.
+func (c *sentinelFailover) masterState() (gen uint64, addr string) {
+	if m := c.master.Load(); m != nil {
+		return m.gen, m.addr
+	}
+	return 0, ""
+}
+
 func (c *sentinelFailover) trySwitchMaster(ctx context.Context, addr string) {
 	c.mu.RLock()
 	currentAddr := c.masterAddr //nolint:ifshort
@@ -1438,11 +1539,65 @@ func (c *sentinelFailover) trySwitchMaster(ctx context.Context, addr string) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.switchMasterLocked(ctx, addr)
+}
 
+// masterAddrForDial looks up the master for a dial, applies the answer, and
+// returns the address to dial.
+//
+// If no switch was handled while the lookup ran, the client switches to the
+// answer. If one was and the answer is the master it set, the dial goes there.
+// Otherwise one answer cannot tell whether Sentinel gave it before the switch
+// (following it would undo the switch) or after a later failover the client
+// has not heard of (ignoring it could leave the client on a dead master), so
+// the dial looks up again, in a lookup that starts after the switch. After
+// maxMasterLookups lookups that each overlapped a switch, it goes to the
+// master the latest switch set.
+func (c *sentinelFailover) masterAddrForDial(ctx context.Context) (string, error) {
+	for n := 1; ; n++ {
+		addr, seen, err := c.masterAddrSeen(ctx)
+		if err != nil {
+			return "", err
+		}
+		if seen != nil && seen.addr == addr && c.master.Load() == seen {
+			return addr, nil
+		}
+		if dial, ok := c.applyMasterLookup(ctx, addr, seen, n == maxMasterLookups); ok {
+			return dial, nil
+		}
+	}
+}
+
+// applyMasterLookup applies addr, the answer of a lookup that started at
+// snapshot seen, as masterAddrForDial describes. It reports false if the dial
+// should look up again; with last set it never does.
+func (c *sentinelFailover) applyMasterLookup(ctx context.Context, addr string, seen *masterSnapshot, last bool) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cur := c.master.Load()
+	switch {
+	case cur == seen:
+		c.switchMasterLocked(ctx, addr)
+		return addr, true
+	case cur.addr == addr:
+		return addr, true
+	case last:
+		return cur.addr, true
+	}
+	return "", false
+}
+
+// switchMasterLocked makes addr the master. The caller holds mu.
+func (c *sentinelFailover) switchMasterLocked(ctx context.Context, addr string) {
 	if addr == c.masterAddr {
 		return
 	}
+	next := &masterSnapshot{addr: addr}
+	if prev := c.master.Load(); prev != nil {
+		next.gen = prev.gen + 1
+	}
 	c.masterAddr = addr
+	c.master.Store(next)
 
 	internal.Logger.Printf(ctx, "sentinel: new master=%q addr=%q",
 		c.opt.MasterName, addr)
@@ -1451,19 +1606,41 @@ func (c *sentinelFailover) trySwitchMaster(ctx context.Context, addr string) {
 	}
 }
 
-func (c *sentinelFailover) setSentinel(ctx context.Context, sentinel *SentinelClient) {
+func (c *sentinelFailover) setSentinel(ctx context.Context, sentinel *SentinelClient, stop func() bool, recheck func() error) error {
 	if c.sentinel != nil {
 		panic("not reached")
 	}
+	c.discoverSentinels(ctx, sentinel)
+	pubsub := sentinel.Subscribe(ctx)
+	ackTimeout := sentinel.opt.DialTimeout
+	if ackTimeout <= 0 {
+		ackTimeout = 5 * time.Second
+	}
+	if err := pubsub.Subscribe(ctx, "+switch-master", "+slave-reconf-done"); err != nil {
+		internal.Logger.Printf(ctx, "sentinel: subscribe to failover notifications: %s", err)
+	} else if _, err := pubsub.ReceiveTimeout(ctx, ackTimeout); err != nil {
+		// Keep command routing available when notification subscription fails.
+		// The listener can recover the subscription on its next read.
+		internal.Logger.Printf(ctx, "sentinel: waiting for failover subscription: %s", err)
+	}
+	if recheck != nil {
+		if err := recheck(); err != nil {
+			_ = pubsub.Close()
+			return err
+		}
+	}
+	if !stop() {
+		_ = pubsub.Close()
+		return ctx.Err()
+	}
 	c.sentinel = sentinel
-	c.discoverSentinels(ctx)
-
-	c.pubsub = sentinel.Subscribe(ctx, "+switch-master", "+slave-reconf-done")
-	go c.listen(c.pubsub)
+	c.pubsub = pubsub
+	go c.listen(pubsub)
+	return nil
 }
 
-func (c *sentinelFailover) discoverSentinels(ctx context.Context) {
-	sentinels, err := c.sentinel.Sentinels(ctx, c.opt.MasterName).Result()
+func (c *sentinelFailover) discoverSentinels(ctx context.Context, client *SentinelClient) {
+	sentinels, err := client.Sentinels(ctx, c.opt.MasterName).Result()
 	if err != nil {
 		internal.Logger.Printf(ctx, "sentinel: Sentinels master=%q failed: %s", c.opt.MasterName, err)
 		return
@@ -1516,7 +1693,9 @@ func (c *sentinelFailover) listen(pubsub *PubSub) {
 //------------------------------------------------------------------------------
 
 // NewFailoverClusterClient returns a client that supports routing read-only commands
-// to a replica node.
+// to a replica node. By default, channel subscriptions follow the master
+// when the new topology is published. Replica-enabled routing also permits
+// subscriptions on replicas, which can stay connected across a failover.
 //
 // It is safe to use with a non-cluster Sentinel setup: the client handles
 // master/replica role changes on Sentinel-triggered failover (via the
@@ -1592,12 +1771,13 @@ func NewFailoverClusterClient(failoverOpt *FailoverOptions) *ClusterClient {
 	}
 
 	c := NewClusterClient(opt)
+	c.state.followSentinelMaster = !c.opt.ReadOnly
 
 	c.onClose.register(onCloseHookIDSentinelFailover, failover.Close)
 
 	failover.mu.Lock()
-	failover.onUpdate = func(ctx context.Context) {
-		c.ReloadState(ctx)
+	failover.onUpdate = func(context.Context) {
+		c.state.lazyReload(true)
 	}
 	failover.mu.Unlock()
 

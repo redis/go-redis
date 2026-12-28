@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9/internal"
@@ -38,8 +39,12 @@ type PubSub struct {
 	patterns  map[string]struct{}
 	schannels map[string]struct{}
 
-	closed bool
-	exit   chan struct{}
+	// conn holds mu through dialing, initialization and resubscription.
+	// Close must be able to interrupt that work before acquiring mu.
+	closed     atomic.Bool
+	cancelInit atomic.Pointer[context.CancelFunc]
+	inFlight   atomic.Pointer[pool.Conn]
+	exit       chan struct{}
 
 	// stickyErr is set when PubSub is constructed in a failed state (e.g. Ring
 	// shard lookup failure). Subsequent operations return this error instead of
@@ -117,7 +122,7 @@ func (c *PubSub) connWithLock(ctx context.Context) (*pool.Conn, error) {
 }
 
 func (c *PubSub) conn(ctx context.Context, newChannels []string) (*pool.Conn, error) {
-	if c.closed {
+	if c.closed.Load() {
 		return nil, pool.ErrClosed
 	}
 	if c.stickyErr != nil {
@@ -147,19 +152,40 @@ func (c *PubSub) conn(ctx context.Context, newChannels []string) (*pool.Conn, er
 	channels = append(channels, slices.Collect(maps.Keys(c.schannels))...)
 	channels = append(channels, newChannels...)
 
+	// Publish each interruption point before checking closed: Close may
+	// have just missed the dial or the socket it returned.
+	ctx, cancel := context.WithCancel(ctx)
+	c.cancelInit.Store(&cancel)
+	defer func() {
+		c.inFlight.Store(nil)
+		c.cancelInit.Store(nil)
+		cancel()
+	}()
+	if c.closed.Load() {
+		return nil, pool.ErrClosed
+	}
 	cn, err := c.newConn(ctx, c.opt.Addr, channels, func(cn *pool.Conn) {
+		c.inFlight.Store(cn)
+		if c.closed.Load() {
+			_ = cn.Close()
+			return
+		}
 		// Bind the callback to this connection so a re-auth scheduled for it
 		// never reaches a replacement connection (see PubSub.reauth).
 		cn.SetPubSubReAuth(func(username, password string) error {
 			return c.reauth(cn, username, password)
 		})
 	})
-	if err != nil {
-		return nil, err
+	if err == nil {
+		err = c.resubscribe(ctx, cn)
 	}
-
-	if err := c.resubscribe(ctx, cn); err != nil {
-		_ = c.closeConn(cn)
+	if c.closed.Load() {
+		err = pool.ErrClosed
+	}
+	if err != nil {
+		if cn != nil {
+			_ = c.closeConn(cn)
+		}
 		return nil, err
 	}
 
@@ -168,6 +194,13 @@ func (c *PubSub) conn(ctx context.Context, newChannels []string) (*pool.Conn, er
 }
 
 func (c *PubSub) writeCmd(ctx context.Context, cn *pool.Conn, cmd Cmder) error {
+	// The first SUBSCRIBE is written after conn returns, still under mu.
+	// With no write timeout Close must be able to interrupt it too.
+	c.inFlight.Store(cn)
+	defer c.inFlight.Store(nil)
+	if c.closed.Load() {
+		return pool.ErrClosed
+	}
 	return cn.WithWriter(ctx, c.opt.WriteTimeout, func(wr *proto.Writer) error {
 		return writeCmd(wr, cmd)
 	})
@@ -242,7 +275,7 @@ func (c *PubSub) releaseConn(ctx context.Context, cn *pool.Conn, err error, allo
 func (c *PubSub) forceReconnect(ctx context.Context, reason error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
+	if c.closed.Load() {
 		return
 	}
 	// A canceled ctx means a newer switch superseded this one; its own
@@ -293,14 +326,19 @@ func (c *PubSub) closeTheCn(reason error) error {
 }
 
 func (c *PubSub) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.closed {
+	if c.closed.Swap(true) {
 		return pool.ErrClosed
 	}
-	c.closed = true
 	close(c.exit)
+	if cancel := c.cancelInit.Load(); cancel != nil {
+		(*cancel)()
+	}
+	if cn := c.inFlight.Load(); cn != nil {
+		_ = cn.Close()
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	// Call cleanup callback if set
 	if c.onClose != nil {
@@ -738,7 +776,7 @@ func (c *PubSub) getContext() context.Context {
 // and re-subscribes if ping can not received for 1 minute.
 func (c *PubSub) Channel(opts ...ChannelOption) <-chan *Message {
 	c.mu.Lock()
-	if c.stickyErr != nil && !c.closed {
+	if c.stickyErr != nil && !c.closed.Load() {
 		err := c.stickyErr
 		c.mu.Unlock()
 		internal.Logger.Printf(context.Background(),
@@ -787,7 +825,7 @@ func (c *PubSub) ChannelSize(size int) <-chan *Message {
 // ChannelWithSubscriptions can not be used together with Channel or ChannelSize.
 func (c *PubSub) ChannelWithSubscriptions(opts ...ChannelOption) <-chan interface{} {
 	c.mu.Lock()
-	if c.stickyErr != nil && !c.closed {
+	if c.stickyErr != nil && !c.closed.Load() {
 		err := c.stickyErr
 		c.mu.Unlock()
 		internal.Logger.Printf(context.Background(),
@@ -1101,7 +1139,7 @@ func (c *PubSub) reauthLocked(target *pool.Conn, username, password string) (rot
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.closed {
+	if c.closed.Load() {
 		return false, pool.ErrClosed
 	}
 	if c.cn == nil {
@@ -1149,7 +1187,7 @@ func (c *PubSub) reauthLocked(target *pool.Conn, username, password string) (rot
 // connection is unsubscribed and drained by the reader; see ReceiveTimeout.
 func (c *PubSub) rotateRESP2(target *pool.Conn) error {
 	c.mu.Lock()
-	if c.closed || c.cn != target {
+	if c.closed.Load() || c.cn != target {
 		c.mu.Unlock()
 		return nil
 	}
@@ -1194,7 +1232,7 @@ func (c *PubSub) rotateRESP2(target *pool.Conn) error {
 		c.rotateAgain = false
 		return fmt.Errorf("redis: pubsub credentials rotation: %w", err)
 	}
-	if c.closed || c.cn != target {
+	if c.closed.Load() || c.cn != target {
 		_ = c.closeConn(newCn)
 		return nil
 	}
@@ -1264,7 +1302,7 @@ func (c *PubSub) rotationErrReply(err error) bool {
 func (c *PubSub) endDrain() {
 	c.closeRotatedFrom()
 	c.rotationUnsubs = nil
-	if c.rotateAgain && c.cn != nil && !c.closed {
+	if c.rotateAgain && c.cn != nil && !c.closed.Load() {
 		c.rotateAgain = false
 		cn := c.cn
 		go func() {

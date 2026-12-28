@@ -452,6 +452,9 @@ type baseClient struct {
 	optLock    sync.RWMutex
 	connPool   pool.Pooler
 	pubSubPool *pool.PubSubPool
+	// masterState, set only by NewFailoverClient, returns the failover's master
+	// generation and address; see newPubSubConn.
+	masterState func() (gen uint64, addr string)
 	// pipelinePool is the dedicated connection pool for pipelining
 	// operations (Pipeline, TxPipeline and autopipeline batches), created
 	// unconditionally at NewClient/NewFailoverClient — like pubSubPool — with
@@ -592,6 +595,7 @@ func (c *baseClient) clone() *baseClient {
 		// pipeline pool over the one shared pool set, rather than building its own.
 		pipelinePool:                c.pipelinePool,
 		pubSubPool:                  c.pubSubPool,
+		masterState:                 c.masterState,
 		onClose:                     c.onClose,
 		pushProcessor:               c.pushProcessor,
 		maintNotificationsManager:   maintNotificationsManager,
@@ -714,11 +718,41 @@ func admitted(limiter Limiter, denied func(error), fn func() error) error {
 // newPubSubConn dials, initializes, and tracks a PubSub connection as one
 // admitted operation against Options.Limiter.
 func (c *baseClient) newPubSubConn(ctx context.Context, addr string, channels []string, onInit ...func(*pool.Conn)) (*pool.Conn, error) {
+	return c.newRoutedPubSubConn(ctx, addr, channels, nil, onInit...)
+}
+
+// isMaster is set only when a Sentinel-backed cluster routed this dial to
+// its master. A node client can also have subscriptions of its own.
+func (c *baseClient) newRoutedPubSubConn(ctx context.Context, addr string, channels []string, isMaster func() bool, onInit ...func(*pool.Conn)) (*pool.Conn, error) {
+	var gen uint64
+	if c.masterState != nil {
+		gen, _ = c.masterState()
+	}
 	var cn *pool.Conn
 	err := admitted(c.limiter(), nil, func() error {
+		ctx, cancel := c.pubSubPool.InitContext(ctx)
+		defer cancel()
 		var err error
 		cn, err = c.pubSubPool.NewConn(ctx, c.opt.Network, addr, channels)
+		masterDial := c.masterState != nil && (cn == nil || !cn.DialedReplica())
 		if err == nil {
+			if isMaster != nil {
+				cn.FollowMaster()
+			}
+			// Close must see every pending handshake. On a failover client
+			// also check for a switch whose walk preceded the mark.
+			err = c.pubSubPool.MarkDialing(cn, func() error {
+				if isMaster != nil && !isMaster() {
+					return errMasterSwitched
+				}
+				if masterDial && c.leftBehindBySwitch(cn, gen) {
+					return errMasterSwitched
+				}
+				return nil
+			})
+		}
+		if err == nil {
+			defer c.pubSubPool.UnmarkDialing(cn)
 			for _, fn := range onInit {
 				if fn != nil {
 					fn(cn)
@@ -727,16 +761,37 @@ func (c *baseClient) newPubSubConn(ctx context.Context, addr string, channels []
 			err = c.initConn(ctx, cn)
 		}
 		if err == nil {
-			err = c.pubSubPool.TrackConn(cn)
+			err = c.pubSubPool.TrackDialing(cn)
 		}
 		if err != nil && cn != nil {
 			_ = cn.Close()
 			c.removeStreamingCredentialsState(cn)
 			cn = nil
 		}
+		if err != nil && c.pubSubPool.Closed() {
+			// A canceled dial and an interrupted socket read are both
+			// terminal when the pool itself closed.
+			return pool.ErrClosed
+		}
+		// A master switch's walk closed the connection during initialization.
+		// Initialization reports that as pool.ErrClosed, which PubSub would
+		// take for its own Close and stop for good; nothing closed the PubSub
+		// or the pool, so report an error it retries.
+		if errors.Is(err, pool.ErrClosed) && (masterDial || isMaster != nil) {
+			err = errMasterSwitched
+		}
 		return err
 	})
 	return cn, err
+}
+
+// leftBehindBySwitch reports whether a master switch since generation gen may
+// have missed cn while it walked the pools: the generation has moved and cn is
+// not on the current master. A connection the dial's own lookup sent to the
+// new master is kept; a later switch's walk sees it.
+func (c *baseClient) leftBehindBySwitch(cn *pool.Conn, gen uint64) bool {
+	cur, addr := c.masterState()
+	return cur != gen && sentinelConnAddr(cn) != addr
 }
 
 func (c *baseClient) getConn(ctx context.Context) (*pool.Conn, error) {
@@ -2777,6 +2832,16 @@ func (c *baseClient) closeResources() error {
 		firstErr = err
 	}
 
+	// A pending PubSub may be the last waiter on cold Sentinel discovery.
+	// Cancel it before the failover close hook waits for the discovery lock.
+	var pubSubPool otel.PubSubPooler
+	if c.pubSubPool != nil {
+		if err := c.pubSubPool.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		pubSubPool = c.pubSubPool
+	}
+
 	if err := c.onClose.run(); err != nil && firstErr == nil {
 		firstErr = err
 	}
@@ -2790,13 +2855,6 @@ func (c *baseClient) closeResources() error {
 		if err := pp.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
-	}
-	var pubSubPool otel.PubSubPooler
-	if c.pubSubPool != nil {
-		if err := c.pubSubPool.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		pubSubPool = c.pubSubPool
 	}
 	// After closing, so a recorder installed meanwhile is not handed a closing pool.
 	otel.UnregisterPools(c.recorder(), c.connPool, pubSubPool, c.getPipelinePool())
