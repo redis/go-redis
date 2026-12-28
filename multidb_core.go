@@ -1691,6 +1691,13 @@ func (c *multidbCore) recordFailedFailoverLocked() error {
 // and the CAS now fails only on a genuine concurrent switch (a RemoveDatabase of
 // another member no longer moves `active`).
 func (c *multidbCore) switchActive(ctx context.Context, from, to int, reason string, took time.Duration) (announce func()) {
+	// A member that was not active may have lost invalidations without its
+	// connections failing (a partition). Start from an empty cache.
+	if db := c.dbByID(to); db != nil {
+		for _, client := range db.appendCSCClients(nil) {
+			client.csc.Flush()
+		}
+	}
 	if !c.active.CompareAndSwap(int64(from), int64(to)) {
 		return nil
 	}

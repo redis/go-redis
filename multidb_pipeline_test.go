@@ -294,11 +294,21 @@ func TestMultiDBAutoPipelineRoutesAndFailsOver(t *testing.T) {
 		t.Error("active db1 saw no autopipelined commands")
 	}
 
-	// Kill the active member: autopipelined commands must fail over and
-	// still succeed.
+	// Fail the active member from its hook. A hook's error is that command's
+	// final result, but it counts against the member, so later commands move to
+	// db2. (TestMultiDBFullDuplexSurvivesMemberDeath covers a dead connection,
+	// where the command itself fails over.)
 	db1.hook.fail.Store(true)
-	if err := ap.Set(ctx, "k2", "v2", 0).Err(); err != nil {
-		t.Fatalf("autopipelined Set after active failure: %v", err)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err := ap.Set(ctx, "k2", "v2", 0).Err()
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no failover after active failure: %v", err)
+		}
+		time.Sleep(time.Millisecond)
 	}
 	if got := mdb.ActiveDatabaseID(); got != 1 {
 		t.Fatalf("active index = %d after autopipeline failover, want 1", got)

@@ -200,13 +200,7 @@ func cscInvocationMeta(view *commandMetadataView, cmd Cmder) (cscCommandMeta, bo
 	if !eligible || !commandArgsRepeatable(cmd) {
 		return meta, false
 	}
-	first, step, count := cscRedisKeyLayout(meta, cmd)
-	for i, pos := 0, first; i < count; i, pos = i+1, pos+step {
-		if !keyArgOK(cmd, pos) {
-			return meta, false
-		}
-	}
-	return meta, count > 0
+	return meta, cscCanExtractRedisKeys(meta, cmd)
 }
 
 func cscResolveIntent(cmd Cmder, view *commandMetadataView, meta cscCommandMeta, policy cscPolicy) {

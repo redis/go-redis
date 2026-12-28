@@ -2503,47 +2503,45 @@ var _ = Describe("Command Tips tests", func() {
 			})
 
 			It("enforces fan-out ordering across AutoPipeline modes", func() {
-				for _, fullDuplex := range []bool{false, true} {
-					opt := *client.Options()
-					apClient := redis.NewClusterClient(&opt)
-					configure(apClient)
-					defer apClient.Close()
-					cfg := &redis.AutoPipelineOptions{FullDuplex: fullDuplex}
-					blocking, err := apClient.AutoPipelineWithOptions(cfg)
-					Expect(err).NotTo(HaveOccurred())
-					async, err := apClient.AsyncAutoPipelineWithOptions(cfg)
-					Expect(err).NotTo(HaveOccurred())
-					for i, ap := range []*redis.AutoPipeliner{blocking, async} {
-						By(fmt.Sprintf("full duplex=%v, async=%v", fullDuplex, i == 1))
-						ping := ap.Ping(ctx)
-						values := ap.MGet(ctx, secondKey, firstKey)
-						sameSlot := ap.MGet(ctx, firstKey, firstKey)
-						value := ap.Get(ctx, firstKey)
-						size := ap.DBSize(ctx)
-						if metadataPolicies && i == 1 {
-							Expect(ping.Err()).To(MatchError(ContainSubstring("ordered AsyncAutoPipeline")))
+				opt := *client.Options()
+				apClient := redis.NewClusterClient(&opt)
+				configure(apClient)
+				defer apClient.Close()
+				cfg := &redis.AutoPipelineOptions{}
+				blocking, err := apClient.AutoPipelineWithOptions(cfg)
+				Expect(err).NotTo(HaveOccurred())
+				async, err := apClient.AsyncAutoPipelineWithOptions(cfg)
+				Expect(err).NotTo(HaveOccurred())
+				for i, ap := range []*redis.AutoPipeliner{blocking, async} {
+					By(fmt.Sprintf("async=%v", i == 1))
+					ping := ap.Ping(ctx)
+					values := ap.MGet(ctx, secondKey, firstKey)
+					sameSlot := ap.MGet(ctx, firstKey, firstKey)
+					value := ap.Get(ctx, firstKey)
+					size := ap.DBSize(ctx)
+					if metadataPolicies && i == 1 {
+						Expect(ping.Err()).To(MatchError(ContainSubstring("ordered AsyncAutoPipeline")))
+					} else {
+						Expect(ping.Err()).NotTo(HaveOccurred())
+						Expect(ping.Val()).To(Equal("PONG"))
+					}
+					Expect(sameSlot.Err()).NotTo(HaveOccurred())
+					Expect(sameSlot.Val()).To(Equal([]interface{}{"one", "one"}))
+					Expect(value.Err()).NotTo(HaveOccurred())
+					Expect(value.Val()).To(Equal("one"))
+					Expect(size.Err()).NotTo(HaveOccurred())
+					Expect(size.Val()).To(BeNumerically(">=", 0))
+					if metadataPolicies {
+						Expect(size.Val()).To(BeNumerically(">=", 2))
+						if i == 1 {
+							Expect(values.Err()).To(MatchError(ContainSubstring("ordered AsyncAutoPipeline")))
 						} else {
-							Expect(ping.Err()).NotTo(HaveOccurred())
-							Expect(ping.Val()).To(Equal("PONG"))
+							Expect(values.Err()).NotTo(HaveOccurred())
+							Expect(values.Val()).To(Equal([]interface{}{"two", "one"}))
 						}
-						Expect(sameSlot.Err()).NotTo(HaveOccurred())
-						Expect(sameSlot.Val()).To(Equal([]interface{}{"one", "one"}))
-						Expect(value.Err()).NotTo(HaveOccurred())
-						Expect(value.Val()).To(Equal("one"))
-						Expect(size.Err()).NotTo(HaveOccurred())
-						Expect(size.Val()).To(BeNumerically(">=", 0))
-						if metadataPolicies {
-							Expect(size.Val()).To(BeNumerically(">=", 2))
-							if i == 1 {
-								Expect(values.Err()).To(MatchError(ContainSubstring("ordered AsyncAutoPipeline")))
-							} else {
-								Expect(values.Err()).NotTo(HaveOccurred())
-								Expect(values.Val()).To(Equal([]interface{}{"two", "one"}))
-							}
-						} else {
-							Expect(values.Err()).To(HaveOccurred())
-							Expect(values.Err().Error()).To(ContainSubstring("CROSSSLOT"))
-						}
+					} else {
+						Expect(values.Err()).To(HaveOccurred())
+						Expect(values.Err().Error()).To(ContainSubstring("CROSSSLOT"))
 					}
 				}
 			})

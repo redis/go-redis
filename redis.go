@@ -315,7 +315,7 @@ const (
 	// the SHARED pools close through any sharer (e.g. a WithTimeout clone falling
 	// through to baseClient.Close). The wrapper's own Close cancels its aps
 	// directly, but a clone shares only the pools + onCloseHooks, so without this
-	// the original wrapper's flusher/full-duplex goroutines would park on ap.ctx
+	// the original wrapper's engine goroutines would park on ap.ctx
 	// forever. Two ids because one Client caches at most a blocking and an async
 	// instance.
 	onCloseHookIDAutoPipeline      = "autopipeline"
@@ -1320,8 +1320,8 @@ func (c *baseClient) initConn(ctx context.Context, cn *pool.Conn) error {
 	// pushes into the cache anymore.
 	// Pipeline-pool connections track in OPTIN mode whatever the client's
 	// mode: the server tracks only reads preceded by CLIENT CACHING YES, so
-	// plain pipelines, half-duplex batches and full-duplex reads that hold no
-	// cache reservation arm nothing. The full-duplex read path is the only
+	// plain pipelines and autopipelined reads that hold no
+	// cache reservation arm nothing. The autopipeline read path is the only
 	// sender of that prefix on these conns.
 	pipeOptIn := c.isPipelinePoolConn(cn)
 	trackingEnabled := !helloFallbackToRESP2 && !cn.IsPubSub() && c.cscTrackingRequested()
@@ -2023,19 +2023,9 @@ func (c *baseClient) cscTrackingRequested() bool {
 }
 
 // autopipelineCSCActive reports whether client-side caching can currently serve
-// this client. AutoPipeline checks it before command eligibility at dispatch
-// time because CSC can disable itself after client construction.
+// this client. CSC can disable itself after client construction.
 func (c *baseClient) autopipelineCSCActive() bool {
 	return c.csc != nil && c.cscActive != nil && c.cscActive.Load()
-}
-
-// autopipelineCSCEligible reports whether cmd must take AutoPipeliner's
-// cache-honoring Process path under the client's current metadata view. The
-// view is resolved per dispatch so live metadata upgrades and application
-// overrides take effect without rebuilding the AutoPipeliner.
-func (c *baseClient) autopipelineCSCEligible(cmd Cmder) bool {
-	meta, ok := cscEligibleMeta(c.metadataView(), cmd)
-	return ok && commandArgsRepeatable(cmd) && cscCanExtractRedisKeys(meta, cmd)
 }
 
 func (c *baseClient) process(ctx context.Context, cmd Cmder) error {
@@ -2736,7 +2726,7 @@ func (c *baseClient) disableMaintNotificationsUpgrades() error {
 func (c *baseClient) Close() error {
 	// The pools this baseClient owns are shared with every WithTimeout/
 	// WithReadTimeout clone. Once ANY sharer closes them, no wrapper may
-	// build a fresh autopipeliner against them — its flushers would run
+	// build a fresh autopipeliner against them — its goroutines would run
 	// against closed pools forever. The atomic is checked by the
 	// AutoPipeline getters of every wrapper sharing this base.
 	if c.apClosed != nil {
@@ -3513,7 +3503,7 @@ func (c *Client) init() {
 // from the parent's: an AutoPipeline()/AsyncAutoPipeline() created on the clone
 // registers a close hook on the shared pool. Closing any pool-sharing wrapper
 // (the parent or another clone) drains and stops every registered engine's
-// background flusher before the shared pools are torn down, so no flusher
+// engine goroutines before the shared pools are torn down, so no goroutine
 // outlives the pool. That shared-pool drain does not mark the clone's
 // autopipeliner closed, so an explicit Close on the clone still fully tears it
 // (and its autopipeliners) down; Close is idempotent.
@@ -3547,7 +3537,7 @@ func (c *Client) WithTimeout(timeout time.Duration) *Client {
 
 // Close closes the client, stopping both cached autopipeliners (the blocking
 // AutoPipeline instance and the async AsyncAutoPipeline instance, if created)
-// before releasing the underlying resources, so their background flusher
+// before releasing the underlying resources, so their engine
 // goroutines don't outlive the client. AutoPipeliner.Close is idempotent and
 // safe to call here even if autopipelining was never used.
 // WithTimeout clones delegate shared-resource teardown to their owner.
@@ -3557,7 +3547,7 @@ func (c *Client) Close() error {
 	c.autopipeliner, c.asyncAutopipeliner = nil, nil
 	// A later AutoPipeline()/AsyncAutoPipeline() call must not build a fresh
 	// pipeliner against the closed pools: nothing would ever close it and its
-	// flusher goroutines would leak. The getters check this flag.
+	// engine goroutines would leak. The getters check this flag.
 	c.autopipelinerClosed = true
 	c.autopipelinerMu.Unlock()
 	var firstErr error
@@ -3570,7 +3560,7 @@ func (c *Client) Close() error {
 	}
 	if c.lifecycleOwner != nil {
 		// Delegate through the OWNER's *Client.Close, not its baseClient:
-		// the owner may hold cached autopipeliners of its own whose flusher
+		// the owner may hold cached autopipeliners of its own whose engine
 		// goroutines must stop with the shared pools, and its
 		// autopipelinerClosed flag must flip so later owner getters cannot
 		// resurrect a pipeliner against closed pools. Client.Close is
@@ -3768,14 +3758,12 @@ func (c *Client) Pipeline() Pipeliner {
 // far higher (measured locally over loopback: ~1M+ SET/sec vs ~100k; indicative, not a guarantee). Commands keep per-goroutine order.
 //
 // By default, Options.AutoPipelineOptions is used if set,
-// otherwise DefaultBlockingAutoPipelineOptions (a single ordered batch stream,
-// which maximizes throughput and minimizes latency for the blocking face — see
-// its doc). The instance is cached and shared; the first
+// otherwise DefaultBlockingAutoPipelineOptions. The instance is cached and shared; the first
 // call's config wins and later calls return the same instance until it is closed.
 // It must be closed (or close the client) to release its goroutines.
 //
-// It returns an error if the supplied config is invalid (e.g. MaxConcurrentBatches>1
-// without Unordered, or a negative size); on error no instance is cached.
+// It returns an error if the supplied config is invalid (e.g. a negative
+// size) or the client has no pipeline pool (PipelinePoolSize < 0); on error no instance is cached.
 //
 // EXPERIMENTAL: this API is subject to change, use with caution.
 func (c *Client) AutoPipeline() (*AutoPipeliner, error) {
@@ -3810,14 +3798,14 @@ var apCloseHookSeq atomic.Uint64
 // keep each pipeline deep and reach the highest throughput (measured locally over loopback: ~2-3M SET/sec; indicative).
 //
 // By default, Options.AutoPipelineOptions is used if set,
-// otherwise DefaultAutoPipelineOptions (ordered, MaxConcurrentBatches: 1) — a
+// otherwise DefaultAutoPipelineOptions — a
 // single goroutine's deferred commands execute in submit order. Use AsyncAutoPipelineWithOptions
-// to override (and, for parallel batches, set Unordered). The instance is
+// to override. The instance is
 // cached and shared; the first call's config wins. Close it (or the client) to
 // release its goroutines.
 //
-// It returns an error if the supplied config is invalid (e.g. MaxConcurrentBatches>1
-// without Unordered, or a negative size); on error no instance is cached.
+// It returns an error if the supplied config is invalid (e.g. a negative
+// size) or the client has no pipeline pool (PipelinePoolSize < 0); on error no instance is cached.
 //
 // EXPERIMENTAL: this API is subject to change, use with caution.
 func (c *Client) AsyncAutoPipeline() (*AutoPipeliner, error) {

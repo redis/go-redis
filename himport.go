@@ -351,8 +351,8 @@ func (c *baseClient) himportAfterCmd(cn *pool.Conn, hc himportCmder) {
 // user-issued HIMPORT commands that succeeded in the batch.
 // rawErr throughout: this runs on the execution path, before an async
 // autopipeline batch completes (its ready channel closes only after the
-// pipeline hook chain returns) — Err() on a user command would await and
-// self-deadlock the dispatcher.
+// pipeline hook chain returns) — Err() on a user command would await its
+// own batch and never return.
 func (c *baseClient) himportAfterBatch(cn *pool.Conn, injected []Cmder, cmds []Cmder) {
 	var failed map[string]error
 	var refreshed map[string]struct{}

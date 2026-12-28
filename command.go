@@ -605,8 +605,8 @@ func (cmd *baseCmd) await() {
 	default:
 	}
 	if b.isExecutorGoroutine() {
-		// A hook on one of the batch's own executor goroutines (the
-		// dispatcher, or a cluster per-node executor) is reading this
+		// A hook on one of the batch's own executor goroutines (its
+		// hook host, or a cluster per-node executor) is reading this
 		// command's result BEFORE next() has executed it. Blocking would
 		// self-deadlock (the batch completes only after that goroutine
 		// returns); return the not-yet-executed state instead — the same

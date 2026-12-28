@@ -55,7 +55,7 @@ func assertPipeUnarmed(t *testing.T, s *cscFaultServer, pipeID int, keys ...stri
 	}
 }
 
-// TestFDCSC_PipelineMembersUntracked: plain pipelines, transactions, HD
+// TestFDCSC_PipelineMembersUntracked: plain pipelines, transactions, pipelined
 // batches and FD reads on a pipeline conn arm nothing on the server, send no
 // CLIENT CACHING, and return the server's values.
 func TestFDCSC_PipelineMembersUntracked(t *testing.T) {
@@ -90,23 +90,9 @@ func TestFDCSC_PipelineMembersUntracked(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			hd, err := c.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer hd.Close()
-			var hdCmds []*StringCmd
-			for i := 0; i < 8; i++ {
-				hdCmds = append(hdCmds, hd.Get(WithoutCache(ctx), "c"))
-			}
-			for _, g := range hdCmds {
-				if g.Val() != "vc" {
-					t.Fatal("HD GET", g)
-				}
-			}
-
 			for _, async := range []bool{false, true} {
 				var fd *AutoPipeliner
+				var err error
 				if async {
 					fd, err = c.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{FullDuplex: true})
 				} else {

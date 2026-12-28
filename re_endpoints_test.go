@@ -327,39 +327,37 @@ func TestEnterpriseClusterRouting(t *testing.T) {
 				if mode != "metadata" {
 					return
 				}
-				for _, fullDuplex := range []bool{false, true} {
-					for _, async := range []bool{false, true} {
-						t.Run(fmt.Sprintf("AutoPipeline/fullDuplex=%v/async=%v", fullDuplex, async), func(t *testing.T) {
-							apOpt := *opt
-							apClient := redis.NewClusterClient(&apOpt)
-							defer apClient.Close()
-							apClient.SetCommandInfoResolver(redis.NewCommandMetadataResolver())
-							cfg := &redis.AutoPipelineOptions{FullDuplex: fullDuplex, MaxBatchSize: 32}
-							var ap *redis.AutoPipeliner
-							var err error
-							if async {
-								ap, err = apClient.AsyncAutoPipelineWithOptions(cfg)
-							} else {
-								ap, err = apClient.AutoPipelineWithOptions(cfg)
+				for _, async := range []bool{false, true} {
+					t.Run(fmt.Sprintf("AutoPipeline/async=%v", async), func(t *testing.T) {
+						apOpt := *opt
+						apClient := redis.NewClusterClient(&apOpt)
+						defer apClient.Close()
+						apClient.SetCommandInfoResolver(redis.NewCommandMetadataResolver())
+						cfg := &redis.AutoPipelineOptions{MaxBatchSize: 32}
+						var ap *redis.AutoPipeliner
+						var err error
+						if async {
+							ap, err = apClient.AsyncAutoPipelineWithOptions(cfg)
+						} else {
+							ap, err = apClient.AutoPipelineWithOptions(cfg)
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer ap.Close()
+						commands := make([]*redis.StringCmd, 0, 12)
+						for range 4 {
+							for _, key := range keys {
+								commands = append(commands, ap.Get(ctx, key))
 							}
-							if err != nil {
-								t.Fatal(err)
+						}
+						for i, cmd := range commands {
+							want := []string{"1", "1", "2"}[i%len(keys)]
+							if value, err := cmd.Result(); err != nil || value != want {
+								t.Fatalf("command %d value=%q error=%v", i, value, err)
 							}
-							defer ap.Close()
-							commands := make([]*redis.StringCmd, 0, 12)
-							for range 4 {
-								for _, key := range keys {
-									commands = append(commands, ap.Get(ctx, key))
-								}
-							}
-							for i, cmd := range commands {
-								want := []string{"1", "1", "2"}[i%len(keys)]
-								if value, err := cmd.Result(); err != nil || value != want {
-									t.Fatalf("command %d value=%q error=%v", i, value, err)
-								}
-							}
-						})
-					}
+						}
+					})
 				}
 			})
 		}

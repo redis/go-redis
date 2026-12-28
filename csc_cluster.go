@@ -64,30 +64,3 @@ func (c *ClusterClient) CSCRefreshStats() CSCRefreshStats {
 	}
 	return total
 }
-
-func (c *ClusterClient) autopipelineCSCActive() bool {
-	if c.opt.ClientSideCacheConfig != nil {
-		return true
-	}
-	// A custom factory can enable node-local CSC without Cluster cache config.
-	// Inspect existing clients only; never discover nodes or retain a second registry.
-	if !c.opt.cscCustomFactory {
-		return false
-	}
-	c.nodes.mu.RLock()
-	defer c.nodes.mu.RUnlock()
-	for _, node := range c.nodes.nodes {
-		if node.Client.autopipelineCSCActive() {
-			return true
-		}
-	}
-	return false
-}
-
-// A solo command may use any node's cache, including one configured by a custom
-// factory. Leave metadata eligibility to the selected node's Process path;
-// admission must not discover nodes or assume they share one metadata view.
-func (c *ClusterClient) autopipelineCSCEligible(cmd Cmder) bool {
-	return !cmd.NoRetry() && commandArgsRepeatable(cmd) &&
-		clusterCSCCommandPolicy(cmd.Name()) != clusterCSCReplyBypass
-}

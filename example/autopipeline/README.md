@@ -38,13 +38,11 @@ go run .
    surface doesn't cover, never expect it to batch. (Typed blocking commands
    — `BLPop`, `XRead` with `Block`, ... — are diverted to a normal connection
    automatically.)
-5. A bounded queue: `MaxQueuedCommands` caps the commands accepted but not
-   yet completed. A command over the cap is not sent; it fails at once with
-   `ErrAutoPipelineQueueFull`, and the caller backs off and retries. The tour
-   fires 10,000 `SET`s at a cap of 16 and retries every rejection.
-6. Tuning notes: `Unordered` + `MaxConcurrentBatches: 2-4` for peak async
-   throughput; leave `NumShards` at 0; the instance is cached per client
-   (first call's config wins); optional dedicated pipeline pool via
+5. A bounded window: `FullDuplexWindow` caps the commands in flight on the
+   connection. A submit over the cap blocks until a reply frees a slot. The tour
+   fires 10,000 `SET`s at a window of 16.
+6. Tuning notes: `FullDuplexPipes` for more than one connection; the instance is
+   cached per client (first call's config wins); pipeline pool settings are
    `PipelineReadBufferSize`/`PipelineWriteBufferSize`/`PipelinePoolSize`.
 
 **Act 2 — throughput comparison** (sample, 500 goroutines, 3s, loopback —
@@ -52,32 +50,30 @@ indicative, not a spec):
 
 ```
   approach                                      ops/sec  ordering  vs normal
-  1. normal blocking                              57438  ordered   1.0x
-  2. autopipeline ordered, blocking read         632742  ordered   11.0x
-  3. autopipeline ordered, read later           2436067  ordered   42.4x
-  4. autopipeline unordered, read later         2629600  UNORDERED 45.8x
+  1. normal blocking                              98583  ordered   1.0x
+  2. autopipeline ordered, blocking read        1127751  ordered   11.4x
+  3. autopipeline ordered, read later           2062800  ordered   20.9x
+  4. autopipeline 4 pipes, read later           2348933  per key   23.8x
 ```
 
 ## Caveats worth knowing
 
-- With the default `MaxQueuedCommands: 0` nothing bounds the accepted
-  commands: a server slower than the producers grows client memory. Set a cap
-  for producers that can outrun the server. A rejection is per command, so on
-  the async face a `SET` can be rejected while a later `GET` of the same key
-  is accepted; check the error of a command a later one depends on.
+- `FullDuplexWindow` (default 65536) bounds the commands in flight. A full
+  window blocks the submitter; its ctx bounds the wait. `MaxQueuedCommands`
+  limits only the commands run outside the pipe (`Do`, blocking commands) and
+  rejects with `ErrAutoPipelineQueueFull`.
 - A command's context is not honored once queued; use a plain client for
   per-command deadlines (or `AutoFuture.WaitContext` to bound a wait).
-- A batch that fails on a network error is retried whole (up to `MaxRetries`),
-  so non-idempotent commands may execute twice on a dropped connection.
+- After a network error, commands without a reply are sent again (up to
+  `MaxRetries`), so non-idempotent commands may execute twice on a dropped connection.
 - On `ClusterClient`, ordering across nodes is per key.
-- Batched commands fire the client's *pipeline* hooks (one span per batch, not
-  per command), so per-command instrumentation looks different from a plain
-  client.
+- Process hooks run once per command and observe it; they cannot stop it,
+  because the command is already queued. Pipeline hooks do not run.
 
 ## Full duplex
 
-`FullDuplex: true` streams every command over one held connection, with no
-request-response wait between batches. Two examples cover it:
+Every command streams over one held connection, with no request-response wait
+between batches. Two examples go deeper:
 
 - [`autopipeline-fullduplex`](../autopipeline-fullduplex): the blocking face,
   and pipelines on the full-duplex connection.

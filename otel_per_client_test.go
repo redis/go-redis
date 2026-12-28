@@ -342,7 +342,7 @@ func TestOTelRecorderPerClientCommands(t *testing.T) {
 
 // TestOTelRecorderBatchedCommandSamples pins that Pub/Sub "sent" and stream
 // lag are recorded once per successful command that runs inside a batch
-// (Pipeline, TxPipeline, half-duplex and full-duplex autopipelining), and not
+// (Pipeline, TxPipeline, autopipelining), and not
 // for a discarded pipeline.
 func TestOTelRecorderBatchedCommandSamples(t *testing.T) {
 	if err := probeRedis(internalTestRedisAddr()); err != nil {
@@ -394,34 +394,31 @@ func TestOTelRecorderBatchedCommandSamples(t *testing.T) {
 		_, _ = p.Exec(ctx)
 	})
 
-	for _, fd := range []bool{false, true} {
-		ap, err := c.AutoPipelineWithOptions(&AutoPipelineOptions{FullDuplex: fd})
-		if err != nil {
+	ap, err := c.AutoPipeline()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect("AutoPipeline Publish", "pubsub", 1, func() {
+		if err := ap.Publish(ctx, "ch", "x").Err(); err != nil {
 			t.Fatal(err)
 		}
-		name := map[bool]string{false: "half-duplex", true: "full-duplex"}[fd]
-		expect(name+" AutoPipeline Publish", "pubsub", 1, func() {
-			if err := ap.Publish(ctx, "ch", "x").Err(); err != nil {
-				t.Fatal(err)
-			}
-		})
-		expect(name+" AutoPipeline XReadGroup", "lag", 1, func() {
-			add()
-			if err := ap.XReadGroup(ctx, readArgs).Err(); err != nil {
-				t.Fatal(err)
-			}
-		})
-		expect(name+" AutoPipeline Pipeline Publish", "pubsub", 1, func() {
-			p := ap.Pipeline()
-			p.Publish(ctx, "ch", "x")
-			_, _ = p.Exec(ctx)
-		})
-		expect(name+" AutoPipeline Pipeline XReadGroup", "lag", 1, func() {
-			add()
-			p := ap.Pipeline()
-			p.XReadGroup(ctx, readArgs)
-			_, _ = p.Exec(ctx)
-		})
-		_ = ap.Close()
-	}
+	})
+	expect("AutoPipeline XReadGroup", "lag", 1, func() {
+		add()
+		if err := ap.XReadGroup(ctx, readArgs).Err(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	expect("AutoPipeline Pipeline Publish", "pubsub", 1, func() {
+		p := ap.Pipeline()
+		p.Publish(ctx, "ch", "x")
+		_, _ = p.Exec(ctx)
+	})
+	expect("AutoPipeline Pipeline XReadGroup", "lag", 1, func() {
+		add()
+		p := ap.Pipeline()
+		p.XReadGroup(ctx, readArgs)
+		_, _ = p.Exec(ctx)
+	})
+	_ = ap.Close()
 }

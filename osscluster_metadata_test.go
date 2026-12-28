@@ -303,30 +303,26 @@ func TestClusterSplitPreservesCommandTypeAndOptions(t *testing.T) {
 }
 
 func TestClusterAutoPipelineCustomSingleSlotMultiShard(t *testing.T) {
-	for _, fullDuplex := range []bool{false, true} {
-		t.Run(fmt.Sprintf("full-duplex=%v", fullDuplex), func(t *testing.T) {
-			c := newMetadataTestCluster(t, nil)
-			var resolutions, calls atomic.Int32
-			c.SetCommandInfoResolver(NewCommandInfoResolver(func(context.Context, Cmder) *routing.CommandPolicy {
-				resolutions.Add(1)
-				return &routing.CommandPolicy{Request: routing.ReqMultiShard, Response: routing.RespAggSum}
-			}))
-			node, _ := c.nodes.GetOrCreate("127.0.0.1:7510")
-			installMetadataClusterState(c, []*clusterNode{node}, &clusterSlot{start: 0, end: 16383, nodes: []*clusterNode{node}})
-			node.Client.AddHook(clusterMetadataNodeHook{process: func(_ context.Context, cmd Cmder) error {
-				calls.Add(1)
-				cmd.(*IntCmd).SetVal(2)
-				return nil
-			}})
-			ap, err := c.AutoPipelineWithOptions(&AutoPipelineOptions{FullDuplex: fullDuplex})
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err := ap.Del(context.Background(), "{same}one", "{same}two").Result()
-			if err != nil || got != 2 || calls.Load() != 1 || resolutions.Load() != 1 {
-				t.Fatalf("DEL=%d error=%v calls=%d resolutions=%d", got, err, calls.Load(), resolutions.Load())
-			}
-		})
+	c := newMetadataTestCluster(t, nil)
+	var resolutions, calls atomic.Int32
+	c.SetCommandInfoResolver(NewCommandInfoResolver(func(context.Context, Cmder) *routing.CommandPolicy {
+		resolutions.Add(1)
+		return &routing.CommandPolicy{Request: routing.ReqMultiShard, Response: routing.RespAggSum}
+	}))
+	node, _ := c.nodes.GetOrCreate("127.0.0.1:7510")
+	installMetadataClusterState(c, []*clusterNode{node}, &clusterSlot{start: 0, end: 16383, nodes: []*clusterNode{node}})
+	node.Client.AddHook(clusterMetadataNodeHook{process: func(_ context.Context, cmd Cmder) error {
+		calls.Add(1)
+		cmd.(*IntCmd).SetVal(2)
+		return nil
+	}})
+	ap, err := c.AutoPipeline()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ap.Del(context.Background(), "{same}one", "{same}two").Result()
+	if err != nil || got != 2 || calls.Load() != 1 || resolutions.Load() != 1 {
+		t.Fatalf("DEL=%d error=%v calls=%d resolutions=%d", got, err, calls.Load(), resolutions.Load())
 	}
 }
 
@@ -1614,7 +1610,7 @@ func TestClusterAutoPipelineReusesAndCleansAdmissionDecision(t *testing.T) {
 		calls++
 		return &routing.CommandPolicy{Request: routing.ReqDefault, Response: routing.RespDefaultHashSlot}
 	}))
-	ap, err := c.AutoPipelineWithOptions(&AutoPipelineOptions{NumShards: 2})
+	ap, err := c.AutoPipeline()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1625,7 +1621,7 @@ func TestClusterAutoPipelineReusesAndCleansAdmissionDecision(t *testing.T) {
 		t.Fatal(err)
 	}
 	if calls != 1 {
-		t.Fatalf("custom resolver calls=%d, want 1 across admission, sharding, and flush", calls)
+		t.Fatalf("custom resolver calls=%d, want 1 across admission and flush", calls)
 	}
 	if c.peekAutoPipelineRoutingDecision(cmd) != nil {
 		t.Fatal("completed AutoPipeline command retained its admission decision")
@@ -1647,58 +1643,6 @@ func TestClusterAutoPipelineReusesAndCleansAdmissionDecision(t *testing.T) {
 	}
 	if c.peekAutoPipelineRoutingDecision(sameSlot) != nil {
 		t.Fatal("completed same-slot AutoPipeline command retained its admission decision")
-	}
-}
-
-func TestClusterAutoPipelinePinsAdmissionMetadataGeneration(t *testing.T) {
-	for _, mode := range []string{"metadata", "default", "disabled"} {
-		t.Run(mode, func(t *testing.T) {
-			c := newMetadataTestCluster(t, nil)
-			disablePolicies := mode == "disabled"
-			c.opt.DisableRoutingPolicies = disablePolicies
-			if mode == "default" {
-				c.SetCommandInfoResolver(NewDefaultCommandPolicyResolver())
-			}
-			first := buildCommandMetadataView(nil, map[string]*CommandInfo{
-				"get": {
-					Name: "get", Flags: []string{"readonly"},
-					KeySpecs: []KeySpec{{Flags: []string{"RO", "access"}, BeginSearch: "index", Index: 1, FindKeys: "range", LastKey: 0, KeyStep: 1}},
-				},
-			})
-			second := buildCommandMetadataView(nil, map[string]*CommandInfo{
-				"get": {
-					Name: "get", Flags: []string{"readonly"},
-					KeySpecs: []KeySpec{{Flags: []string{"RO", "access"}, BeginSearch: "index", Index: 2, FindKeys: "range", LastKey: 0, KeyStep: 1}},
-				},
-			})
-			c.cmdMeta.current.Store(first)
-			ap, err := c.AutoPipelineWithOptions(&AutoPipelineOptions{NumShards: 4})
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			ctx := context.Background()
-			cmd := NewStringCmd(ctx, "get", "first", "second")
-			if divert, err := ap.routeCommand(ctx, cmd); divert || err != nil {
-				t.Fatalf("GET routing: divert=%v, err=%v", divert, err)
-			}
-			c.cmdMeta.current.Store(second)
-
-			wantShard := hashtag.Slot("first") * ap.numShards() / 16384
-			if got := ap.shardFn(cmd); got != wantShard {
-				t.Fatalf("shard=%d, want admission-generation shard %d", got, wantShard)
-			}
-			route := c.resolvePipelineRouting(ctx, []Cmder{cmd})
-			decision := c.pipelineDecision(ctx, cmd, route, &clusterRoutingDecision{})
-			wantView := first
-			if disablePolicies {
-				wantView = nil
-			}
-			if decision.view != wantView || decision.firstKey != 1 {
-				t.Fatalf("flush decision view=%p first=%d, want view=%p first=1",
-					decision.view, decision.firstKey, wantView)
-			}
-		})
 	}
 }
 
@@ -3516,82 +3460,76 @@ func TestClusterMultiShardRejectsOverflowingGroup(t *testing.T) {
 }
 
 func TestClusterOrderedAsyncRejectsFanout(t *testing.T) {
-	for _, fullDuplex := range []bool{false, true} {
-		t.Run(fmt.Sprintf("full-duplex=%v", fullDuplex), func(t *testing.T) {
-			c := newMetadataTestCluster(t, nil)
-			var dispatched atomic.Int32
-			c.AddHook(clusterMetadataNodeHook{
-				process: func(context.Context, Cmder) error {
-					dispatched.Add(1)
-					return nil
-				},
-				pipeline: func(context.Context, []Cmder) error {
-					dispatched.Add(1)
-					return nil
-				},
-			})
-			ap, err := c.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{FullDuplex: fullDuplex})
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx := context.Background()
-			timed := NewStatusCmd(ctx, "ping")
-			timed.setReadTimeout(time.Second)
-			commands := []Cmder{
-				NewStatusCmd(ctx, "ping"),
-				NewSliceCmd(ctx, "mget", "{a}one", "{b}two"),
-				timed,
-				NewIntCmd(ctx, "wait", 1, 0),
-			}
-			for _, cmd := range commands {
-				if err := ap.Process(ctx, cmd); err == nil || !strings.Contains(err.Error(), "ordered AsyncAutoPipeline") {
-					t.Fatalf("Process(%v) = %v, want ordering rejection", cmd.Args(), err)
-				}
-				if cmd.Err() == nil || cmd.clusterRoutingDecision() != nil {
-					t.Fatalf("rejected %v lost its error or retained its admission decision", cmd.Args())
-				}
-			}
-			cmd := NewStatusCmd(ctx, "ping")
-			if err := ap.Submit(ctx, cmd).Wait(); err == nil || !strings.Contains(err.Error(), "ordered AsyncAutoPipeline") {
-				t.Fatalf("Submit(PING) = %v, want ordering rejection", err)
-			}
-			if cmd.clusterRoutingDecision() != nil {
-				t.Fatal("rejected Submit retained its admission decision")
-			}
+	c := newMetadataTestCluster(t, nil)
+	var dispatched atomic.Int32
+	c.AddHook(clusterMetadataNodeHook{
+		process: func(context.Context, Cmder) error {
+			dispatched.Add(1)
+			return nil
+		},
+		pipeline: func(context.Context, []Cmder) error {
+			dispatched.Add(1)
+			return nil
+		},
+	})
+	ap, err := c.AsyncAutoPipeline()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	timed := NewStatusCmd(ctx, "ping")
+	timed.setReadTimeout(time.Second)
+	commands := []Cmder{
+		NewStatusCmd(ctx, "ping"),
+		NewSliceCmd(ctx, "mget", "{a}one", "{b}two"),
+		timed,
+		NewIntCmd(ctx, "wait", 1, 0),
+	}
+	for _, cmd := range commands {
+		if err := ap.Process(ctx, cmd); err == nil || !strings.Contains(err.Error(), "ordered AsyncAutoPipeline") {
+			t.Fatalf("Process(%v) = %v, want ordering rejection", cmd.Args(), err)
+		}
+		if cmd.Err() == nil || cmd.clusterRoutingDecision() != nil {
+			t.Fatalf("rejected %v lost its error or retained its admission decision", cmd.Args())
+		}
+	}
+	cmd := NewStatusCmd(ctx, "ping")
+	if err := ap.Submit(ctx, cmd).Wait(); err == nil || !strings.Contains(err.Error(), "ordered AsyncAutoPipeline") {
+		t.Fatalf("Submit(PING) = %v, want ordering rejection", err)
+	}
+	if cmd.clusterRoutingDecision() != nil {
+		t.Fatal("rejected Submit retained its admission decision")
+	}
 
-			// Metadata same-slot requests stay on the batch path in either mode.
-			sameSlot := NewSliceCmd(ctx, "mget", "{same}one", "{same}two")
-			if divert, err := ap.routeCommand(ctx, sameSlot); divert || err != nil {
-				t.Fatalf("same-slot metadata admission: divert=%v, err=%v", divert, err)
-			}
-			sameSlot.setClusterRoutingDecision(nil)
+	// Metadata same-slot requests stay on the batch path.
+	sameSlot := NewSliceCmd(ctx, "mget", "{same}one", "{same}two")
+	if divert, err := ap.routeCommand(ctx, sameSlot); divert || err != nil {
+		t.Fatalf("same-slot metadata admission: divert=%v, err=%v", divert, err)
+	}
+	sameSlot.setClusterRoutingDecision(nil)
 
-			// Custom multi-shard policies still require direct execution even for
-			// one slot, so they cannot bypass the same ordered-stream check.
-			c.SetCommandInfoResolver(NewCommandInfoResolver(func(context.Context, Cmder) *routing.CommandPolicy {
-				return &routing.CommandPolicy{Request: routing.ReqMultiShard, Response: routing.RespAggLogicalAnd}
-			}))
-			if err := ap.Process(ctx, sameSlot); err == nil || !strings.Contains(err.Error(), "ordered AsyncAutoPipeline") {
-				t.Fatalf("same-slot custom policy = %v, want ordering rejection", err)
-			}
-			if sameSlot.clusterRoutingDecision() != nil {
-				t.Fatal("rejected custom command retained its admission decision")
-			}
-			if got := dispatched.Load(); got != 0 {
-				t.Fatalf("rejected commands reached %d hooks, want none", got)
-			}
-		})
+	// Custom multi-shard policies still require direct execution even for
+	// one slot, so they cannot bypass the same ordered-stream check.
+	c.SetCommandInfoResolver(NewCommandInfoResolver(func(context.Context, Cmder) *routing.CommandPolicy {
+		return &routing.CommandPolicy{Request: routing.ReqMultiShard, Response: routing.RespAggLogicalAnd}
+	}))
+	if err := ap.Process(ctx, sameSlot); err == nil || !strings.Contains(err.Error(), "ordered AsyncAutoPipeline") {
+		t.Fatalf("same-slot custom policy = %v, want ordering rejection", err)
+	}
+	if sameSlot.clusterRoutingDecision() != nil {
+		t.Fatal("rejected custom command retained its admission decision")
+	}
+	if got := dispatched.Load(); got != 0 {
+		t.Fatalf("rejected commands reached %d hooks, want none", got)
 	}
 }
 
 func TestClusterAutoPipelineFanoutAllowedModes(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		blocking   bool
-		fullDuplex bool
+		name     string
+		blocking bool
 	}{
 		{name: "blocking", blocking: true},
-		{name: "blocking-full-duplex", blocking: true, fullDuplex: true},
 		{name: "async-unordered"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3607,7 +3545,7 @@ func TestClusterAutoPipelineFanoutAllowedModes(t *testing.T) {
 					return nil
 				},
 			})
-			cfg := &AutoPipelineOptions{FullDuplex: tc.fullDuplex, Unordered: !tc.blocking}
+			cfg := &AutoPipelineOptions{Unordered: !tc.blocking}
 			var ap *AutoPipeliner
 			var err error
 			if tc.blocking {
@@ -3633,18 +3571,11 @@ func TestClusterAutoPipelineFanoutAllowedModes(t *testing.T) {
 			if got := direct.Load(); got != 2 || batched.Load() != 0 {
 				t.Fatalf("direct/batched dispatches=%d/%d, want 2/0", got, batched.Load())
 			}
-			if !tc.fullDuplex {
-				cmd := NewSliceCmd(ctx, "mget", "{same}one", "{same}two")
-				if divert, err := ap.routeCommand(ctx, cmd); divert || err != nil {
-					t.Fatalf("same-slot metadata admission: divert=%v, err=%v", divert, err)
-				}
-				if err := ap.Process(ctx, cmd); err != nil {
-					t.Fatal(err)
-				}
-				if err := cmd.Err(); err != nil || cmd.clusterRoutingDecision() != nil {
-					t.Fatalf("same-slot batch error=%v, decision=%v", err, cmd.clusterRoutingDecision())
-				}
+			sameSlot := NewSliceCmd(ctx, "mget", "{same}one", "{same}two")
+			if divert, err := ap.routeCommand(ctx, sameSlot); divert || err != nil {
+				t.Fatalf("same-slot metadata admission: divert=%v, err=%v", divert, err)
 			}
+
 		})
 	}
 }

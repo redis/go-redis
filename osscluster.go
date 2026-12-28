@@ -2783,34 +2783,16 @@ func (c *ClusterClient) Pipeline() Pipeliner {
 	return &pipe
 }
 
-// clusterAutoPipelineOptions applies the cluster shard-count default: commands
-// are routed to shards by slot (see installAutoPipelineSharding), so unlike a
-// standalone client — which defaults to a single deep queue — a cluster client
-// wants several shards to keep concurrent nodes' batches separate. The caller's
-// config is copied before the default is filled in, never mutated.
-func clusterAutoPipelineOptions(cfg *AutoPipelineOptions) *AutoPipelineOptions {
-	c2 := *cfg
-	if c2.NumShards == 0 {
-		c2.NumShards = numAutoPipelineShards()
-	}
-	// A cluster always routes by slot, so per-key order holds regardless of shard
-	// count; mark it so construction's NumShards ordering check (which targets
-	// round-robin sharding) does not reject the cluster default or an explicit
-	// NumShards on the deferred (async) face.
-	c2.contentSharded = true
-	return &c2
-}
-
 // AutoPipeline returns the blocking autopipeliner for this cluster client: each
 // command call blocks until executed (drop-in shape) while the engine batches
 // concurrent callers into pipelines. Commands keep per-goroutine order; across
-// nodes, ordering is per key (slot routing keeps a key on one shard and node
-// sub-pipelines execute concurrently). Use AutoPipelineWithOptions to override
+// nodes, ordering is per key (slot routing keeps a key on one node, and nodes run
+// concurrently). Use AutoPipelineWithOptions to override
 // DefaultBlockingAutoPipelineOptions. Cached/shared; first call's config wins.
 // Close it (or the client) to release its goroutines.
 //
-// It returns an error if the supplied config is invalid (e.g. MaxConcurrentBatches>1
-// without Unordered, or a negative size); on error no instance is cached.
+// It returns an error if the supplied config is invalid (e.g. a negative
+// size) or the nodes have no pipeline pool (PipelinePoolSize < 0); on error no instance is cached.
 //
 // EXPERIMENTAL: this API is subject to change, use with caution.
 func (c *ClusterClient) AutoPipeline() (*AutoPipeliner, error) {
@@ -2830,18 +2812,18 @@ func (c *ClusterClient) AutoPipelineWithOptions(config *AutoPipelineOptions) (*A
 			return DefaultBlockingAutoPipelineOptions()
 		},
 		func(cfg *AutoPipelineOptions) (*AutoPipeliner, error) {
-			ap, err := newAutoPipeliner(c, clusterAutoPipelineOptions(cfg), true)
+			ap, err := newAutoPipeliner(c, cfg, true)
 			if err != nil {
 				return nil, err
 			}
-			c.installAutoPipelineSharding(ap)
+			c.installAutoPipelineRouting(ap)
 			return c.trackAutopipelinerLocked(ap, nil)
 		})
 }
 
-// canPipeline reports whether cmd may join a merged batch on this cluster
+// canPipeline reports whether cmd may ride a pipe on this cluster
 // client. It answers false for the commands the cluster autopipeliner keeps
-// out of its batches (see installAutoPipelineSharding): actual fan-out, a
+// out of its batches (see installAutoPipelineRouting): actual fan-out, a
 // custom multi-shard policy, and special (non-slot) routing. It also answers
 // false when cmd would fail the whole pipeline mapping (pipelineRoutingError)
 // or has no usable routing (policyErr): run alone, it fails only itself.
@@ -2861,7 +2843,7 @@ func (c *ClusterClient) canPipeline(ctx context.Context, cmd Cmder) bool {
 	if decision.policy == nil {
 		return true
 	}
-	// Same divert set as installAutoPipelineSharding's routeCommand.
+	// Same divert set as installAutoPipelineRouting's routeCommand.
 	if clusterCommandFansOut(cmd, &decision) ||
 		decision.policy.Request == routing.ReqMultiShard && !decision.policyFromMetadata {
 		return false
@@ -2869,48 +2851,26 @@ func (c *ClusterClient) canPipeline(ctx context.Context, cmd Cmder) bool {
 	return decision.policy.Request != routing.ReqSpecial
 }
 
-// installAutoPipelineSharding buckets single-node commands by admitted slot.
-func (c *ClusterClient) installAutoPipelineSharding(ap *AutoPipeliner) {
+// installAutoPipelineRouting validates a command's routing at submit and keeps
+// commands that do not run on one node out of the pipes.
+func (c *ClusterClient) installAutoPipelineRouting(ap *AutoPipeliner) {
 	ap.routeCommand = func(ctx context.Context, cmd Cmder) (bool, error) {
 		if c.opt.DisableRoutingPolicies {
 			return false, c.legacyRoutingDecision(cmd).policyErr
 		}
 		decision := c.autoPipelineRoutingDecision(ctx, cmd)
-		// A fast-route hit is not stored on the command. The half-duplex face routes
-		// again at flush, so pin it here: a metadata refresh while the command is
-		// queued must not move it. The full-duplex router routes inside this submit
-		// and needs no pin.
-		if ap.clusterFD == nil && cmd.clusterRoutingDecision() == nil {
-			cmd.setClusterRoutingDecision(decision)
-		}
 		if decision.policyErr != nil || decision.policy == nil {
 			return false, decision.policyErr
 		}
 		fansOut := clusterCommandFansOut(cmd, decision)
 		divert := fansOut || decision.policy.Request == routing.ReqMultiShard && !decision.policyFromMetadata
-		// Diverted commands bypass the ordered batch stream. The blocking face
+		// Diverted commands bypass the ordered pipe. The blocking face
 		// already waits per call; async callers must explicitly opt out of order.
 		if divert && !ap.blocking && !ap.config.Unordered {
 			return false, fmt.Errorf("redis: cannot route command %q outside ordered AsyncAutoPipeline; use Unordered or await pending commands and use ClusterClient", cmd.Name())
 		}
 		return divert || decision.policy.Request == routing.ReqSpecial, nil
 	}
-
-	const slots = 16384
-	n := ap.numShards()
-	ap.setShardFn(func(cmd Cmder) int {
-		// Reuse the admission slot so refreshes cannot change the flush shard.
-		var slot int
-		if decision := c.peekAutoPipelineRoutingDecision(cmd); decision != nil {
-			slot = c.cmdSlotWithDecision(cmd, decision, -1)
-		} else {
-			slot = c.cmdSlot(cmd, -1)
-		}
-		if slot < 0 {
-			return 0
-		}
-		return slot * n / slots
-	})
 }
 
 // AsyncAutoPipeline returns the deferred autopipeliner: command calls return
@@ -2918,11 +2878,11 @@ func (c *ClusterClient) installAutoPipelineSharding(ap *AutoPipeliner) {
 // for the highest throughput. By default,
 // ClusterOptions.AutoPipelineOptions is used if set, otherwise
 // DefaultAutoPipelineOptions. Ordering across nodes is per key: slot routing
-// keeps a key on one shard, and node sub-pipelines execute concurrently. Use
+// keeps a key on one node, and nodes run concurrently. Use
 // AsyncAutoPipelineWithOptions to override. Cached/shared; first call's config wins.
 //
-// It returns an error if the supplied config is invalid (e.g. MaxConcurrentBatches>1
-// without Unordered, or a negative size); on error no instance is cached.
+// It returns an error if the supplied config is invalid (e.g. a negative
+// size) or the nodes have no pipeline pool (PipelinePoolSize < 0); on error no instance is cached.
 //
 // EXPERIMENTAL: this API is subject to change, use with caution.
 func (c *ClusterClient) AsyncAutoPipeline() (*AutoPipeliner, error) {
@@ -2942,11 +2902,11 @@ func (c *ClusterClient) AsyncAutoPipelineWithOptions(config *AutoPipelineOptions
 			return DefaultAutoPipelineOptions()
 		},
 		func(cfg *AutoPipelineOptions) (*AutoPipeliner, error) {
-			ap, err := newAutoPipeliner(c, clusterAutoPipelineOptions(cfg), false)
+			ap, err := newAutoPipeliner(c, cfg, false)
 			if err != nil {
 				return nil, err
 			}
-			c.installAutoPipelineSharding(ap)
+			c.installAutoPipelineRouting(ap)
 			return c.trackAutopipelinerLocked(ap, nil)
 		})
 }
@@ -3456,7 +3416,7 @@ func (c *ClusterClient) processPipelineNode(
 	if err != nil && cmdsFirstErr(cmds) == nil {
 		// Post-next verdict from a node-level hook on an all-clean sub-batch:
 		// the exec fully succeeded, so the error can only be the hook's own —
-		// apply it, mirroring AutoPipeliner.dispatchCmds. On a mixed batch the
+		// apply it. On a mixed batch the
 		// exec-recorded outcomes win (hooks conventionally echo next's error,
 		// and stamping the echo would overwrite successful replies). No remap:
 		// retrying would re-run the same hook.
@@ -4817,15 +4777,6 @@ func (c *ClusterClient) resolveCommandRoutingDecision(ctx context.Context, cmd C
 		)
 	}
 	return c.routingDecisionInView(ctx, cmd, c.metadataView(), nil)
-}
-
-func (c *ClusterClient) cmdSlot(cmd Cmder, prefferedSlot int) int {
-	if c.opt != nil && c.opt.DisableRoutingPolicies {
-		return c.legacyCmdSlotWithPos(cmd, cmdFirstKeyPosWithInfo(cmd, nil), prefferedSlot)
-	}
-	view := c.metadataView()
-	d := c.routingDecisionInView(context.Background(), cmd, view, nil)
-	return c.cmdSlotWithDecision(cmd, &d, prefferedSlot)
 }
 
 func (c *ClusterClient) cmdSlotWithDecision(cmd Cmder, d *clusterRoutingDecision, prefferedSlot int) int {

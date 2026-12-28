@@ -17,15 +17,12 @@ import (
 
 type apBarrierMode struct {
 	name  string
-	fd    bool
 	async bool
 }
 
 var apBarrierModes = []apBarrierMode{
-	{"HD/blocking", false, false},
-	{"HD/async", false, true},
-	{"FD/blocking", true, false},
-	{"FD/async", true, true},
+	{"blocking", false},
+	{"async", true},
 }
 
 func newBarrierTestClient(t *testing.T, s *cscFaultServer, edit ...func(*Options)) (*Client, *LocalCache) {
@@ -51,7 +48,6 @@ func newBarrierTestClient(t *testing.T, s *cscFaultServer, edit ...func(*Options
 
 func newBarrierTestAP(t *testing.T, c *Client, m apBarrierMode, o AutoPipelineOptions) *AutoPipeliner {
 	t.Helper()
-	o.FullDuplex = m.fd
 	var ap *AutoPipeliner
 	var err error
 	if m.async {
@@ -266,9 +262,6 @@ func TestAPCSC_G3_OffSubmitPaths(t *testing.T) {
 	}
 	for _, m := range apBarrierModes {
 		for _, p := range paths {
-			if p.name == "FDPipelined" && !m.fd {
-				continue // FDPipelined needs a full-duplex autopipeliner
-			}
 			t.Run(m.name+"/"+p.name, func(t *testing.T) {
 				ctx := context.Background()
 				s := newCSCFaultServer(t)
@@ -330,9 +323,6 @@ func TestAPCSC_G3_DivertedWrite(t *testing.T) {
 // fails. The barrier holds until the final settle.
 func TestAPCSC_G3_FDReplay(t *testing.T) {
 	for _, m := range apBarrierModes {
-		if !m.fd {
-			continue
-		}
 		t.Run(m.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := newCSCFaultServer(t)
@@ -367,9 +357,6 @@ func TestAPCSC_G3_FDReplay(t *testing.T) {
 // until the off-pipe retry finishes.
 func TestAPCSC_G3_RetryOnNormalConn(t *testing.T) {
 	for _, m := range apBarrierModes {
-		if !m.fd {
-			continue
-		}
 		t.Run(m.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := newCSCFaultServer(t)
@@ -402,9 +389,6 @@ func TestAPCSC_G3_RetryOnNormalConn(t *testing.T) {
 // completion (review F4).
 func TestAPCSC_G3_FDPipelineRerun(t *testing.T) {
 	for _, m := range apBarrierModes {
-		if !m.fd {
-			continue
-		}
 		t.Run(m.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := newCSCFaultServer(t)
@@ -493,37 +477,12 @@ func TestAPCSC_G3_Unsent(t *testing.T) {
 				t.Fatalf("rejected write still registered (%d)", n)
 			}
 		})
-		// MaxQueuedCommands applies to the HD engine only (FD blocks on its window).
-		if !m.async || m.fd {
-			continue
-		}
-		t.Run(m.name+"/queue-full", func(t *testing.T) {
-			s := newCSCFaultServer(t)
-			c, lc := newBarrierTestClient(t, s)
-			ap := newBarrierTestAP(t, c, m, AutoPipelineOptions{MaxQueuedCommands: 1})
-			ctx := context.Background()
-			s.HoldReplies(faultOnPipe(faultCmd("set", "a")), true)
-			applied := s.Executed(faultCmd("set", "a"))
-			first := ap.Set(ctx, "a", "1", 0)
-			waitClosed(t, applied, "first SET applied")
-			if err := ap.Set(ctx, "b", "1", 0).Err(); !errors.Is(err, ErrAutoPipelineQueueFull) {
-				t.Fatalf("err = %v", err)
-			}
-			if n := lc.barrier.pendingTotal(); n != 1 {
-				t.Fatalf("pendingTotal = %d, want 1 (only the accepted write)", n)
-			}
-			s.ReleaseReplies()
-			if err := first.Err(); err != nil {
-				t.Fatal(err)
-			}
-			waitReleased(t, lc)
-		})
 	}
 }
 
-// C3: on an unordered HD config a solo GET runs through Process (cache path)
-// while an earlier SET to the same key is still unacknowledged in another
-// batch. C4: same for a WithCache-marked read diverted to Process.
+// On an unordered config, a solo GET (C3) or a WithCache-marked read diverted to
+// Process (C4) must not hit the cache while an earlier SET to the same key is
+// still unacknowledged.
 func TestAPCSC_SoloAndMarkedHoles(t *testing.T) {
 	for _, marked := range []bool{false, true} {
 		name := "solo"
@@ -534,7 +493,7 @@ func TestAPCSC_SoloAndMarkedHoles(t *testing.T) {
 			s := newCSCFaultServer(t)
 			c, lc := newBarrierTestClient(t, s)
 			ap := newBarrierTestAP(t, c, apBarrierMode{async: true},
-				AutoPipelineOptions{Unordered: true, MaxConcurrentBatches: 2})
+				AutoPipelineOptions{Unordered: true})
 			primeCached(t, c, "k", "v1")
 			ctx := context.Background()
 
@@ -589,9 +548,6 @@ func TestAPCSC_NoCSCNoRegistrar(t *testing.T) {
 // cached value.
 func TestAPCSC_G3_FDPipelinedWriteThenRead(t *testing.T) {
 	for _, m := range apBarrierModes {
-		if !m.fd {
-			continue
-		}
 		t.Run(m.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := newCSCFaultServer(t)
@@ -614,9 +570,6 @@ func TestAPCSC_G3_FDPipelinedWriteThenRead(t *testing.T) {
 // instead of panicking in the write barrier.
 func TestAPCSC_FDPipelinedNilMember(t *testing.T) {
 	for _, m := range apBarrierModes {
-		if !m.fd {
-			continue
-		}
 		t.Run(m.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := newCSCFaultServer(t)

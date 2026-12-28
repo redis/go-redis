@@ -548,9 +548,6 @@ func TestMultiDBFullDuplexForcesNumShards(t *testing.T) {
 	if got := ap.Config().NumShards; got != 1 {
 		t.Fatalf("Config().NumShards = %d, want 1", got)
 	}
-	if got := ap.mdbFD.hdCfg.NumShards; got != 1 {
-		t.Fatalf("half-duplex lane NumShards = %d, want 1", got)
-	}
 	if err := ap.Set(context.Background(), "mdbfd:numshards", "v", 0).Err(); err != nil {
 		t.Fatalf("Set: %v", err)
 	}
@@ -595,38 +592,86 @@ func TestMultiDBFullDuplexAccountsHookResult(t *testing.T) {
 	}
 }
 
-// Len counts the half-duplex lane's backlog on the async face.
-func TestMultiDBFullDuplexLenCountsHalfDuplexLane(t *testing.T) {
+// laneBatchHook records the size of every batch that reaches a member and holds
+// the first one until release is closed.
+type laneBatchHook struct {
+	entered, release chan struct{}
+	once             sync.Once
+	mu               sync.Mutex
+	sizes            []int
+}
+
+func newLaneBatchHook() *laneBatchHook {
+	return &laneBatchHook{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (h *laneBatchHook) DialHook(next DialHook) DialHook          { return next }
+func (h *laneBatchHook) ProcessHook(next ProcessHook) ProcessHook { return next }
+func (h *laneBatchHook) ProcessPipelineHook(next ProcessPipelineHook) ProcessPipelineHook {
+	return func(ctx context.Context, cmds []Cmder) error {
+		h.mu.Lock()
+		h.sizes = append(h.sizes, len(cmds))
+		h.mu.Unlock()
+		h.once.Do(func() { close(h.entered); <-h.release })
+		return next(ctx, cmds)
+	}
+}
+
+// Async commands for a member without a pipe run through the fallback lane:
+// while one batch executes the next collects (up to MaxBatchSize), submit order
+// holds, Len counts the backlog, and Close completes all of it.
+func TestMultiDBFallbackLaneBatchesInOrder(t *testing.T) {
 	requireLocalRedis(t)
-	mdb := newFDTestMultiDB(t, member(internalTestRedisAddr(), 0.75), member(internalTestRedisAddr(), 0.5))
-	ap, err := mdb.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{
-		FullDuplex:    true,
-		MaxFlushDelay: 300 * time.Millisecond,
-		MaxBatchSize:  1000,
+	mdb := newFDTestMultiDB(t, MultiDBClientConfig{
+		Options: &Options{Addr: internalTestRedisAddr(), PipelinePoolSize: -1, MaxRetries: -1},
+		Weight:  0.5,
 	})
-	if err != nil {
-		t.Fatalf("AsyncAutoPipeline: %v", err)
+	hook := newLaneBatchHook()
+	if err := mdb.AddDatabaseHook(0, hook); err != nil {
+		t.Fatal(err)
 	}
 	ctx := context.Background()
-	ap.mdbFD.lockLane()
-	hd, reject := ap.mdbFD.hdLaneLocked()
-	ap.mdbFD.unlockLane()
-	if reject || hd == nil {
-		t.Fatal("no half-duplex lane")
+	ap, err := mdb.AsyncAutoPipelineWithOptions(&AutoPipelineOptions{MaxBatchSize: 100})
+	if err != nil {
+		t.Fatal(err)
 	}
-	const n = 10
-	cmds := make([]*StatusCmd, n)
-	for i := range cmds {
-		cmds[i] = NewStatusCmd(ctx, "set", "mdbfd:len", i)
-		hd.processAsync(ctx, cmds[i])
+	direct := NewClient(&Options{Addr: internalTestRedisAddr()})
+	defer direct.Close()
+	const key, n = "mdbfd:lane", 1001
+	direct.Del(ctx, key)
+
+	cmds := []*IntCmd{ap.RPush(ctx, key, 0)}
+	<-hook.entered
+	for i := 1; i < n; i++ {
+		cmds = append(cmds, ap.RPush(ctx, key, i))
 	}
-	if got := ap.Len(); got == 0 {
-		t.Fatalf("Len() = 0 with %d commands queued on the half-duplex lane", hd.Len())
+	if got := ap.Len(); got != n-1 {
+		t.Errorf("Len() = %d with %d commands waiting", got, n-1)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- ap.Close() }()
+	close(hook.release)
+	if err := <-closed; err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 	for i, c := range cmds {
-		if err := c.Err(); err != nil {
-			t.Fatalf("Set %d: %v", i, err)
+		if v, err := c.Result(); err != nil || v != int64(i+1) {
+			t.Fatalf("RPUSH %d = %d, %v", i, v, err)
 		}
+	}
+	vals, err := direct.LRange(ctx, key, 0, -1).Result()
+	if err != nil || len(vals) != n {
+		t.Fatalf("LRANGE: %d values, %v", len(vals), err)
+	}
+	for i, v := range vals {
+		if v != strconv.Itoa(i) {
+			t.Fatalf("value %d is %s: submit order lost", i, v)
+		}
+	}
+	hook.mu.Lock()
+	defer hook.mu.Unlock()
+	if len(hook.sizes) != 11 {
+		t.Errorf("%d batches %v, want 11 (1 command, then ten of 100)", len(hook.sizes), hook.sizes)
 	}
 }
 
@@ -849,41 +894,6 @@ func TestFDRerouteOwnerBudget(t *testing.T) {
 	}
 }
 
-// Reference for TestMultiDBFullDuplexOrderAcrossMemberDeath on the half-duplex
-// async face.
-func TestMultiDBHalfDuplexOrderAcrossMemberDeath(t *testing.T) {
-	requireLocalRedis(t)
-	proxy := startFDTestProxy(t, internalTestRedisAddr())
-	mdb := newFDTestMultiDB(t, member(proxy.addr(), 0.75), member(internalTestRedisAddr(), 0.5))
-	ctx := context.Background()
-	ap, err := mdb.AsyncAutoPipeline()
-	if err != nil {
-		t.Fatalf("AsyncAutoPipeline: %v", err)
-	}
-	key := "mdbhd:order"
-	const n = 20000
-	cmds := make([]*StatusCmd, 0, n)
-	for i := 0; i < n; i++ {
-		if i == n/4 {
-			proxy.kill()
-		}
-		cmds = append(cmds, ap.Set(ctx, key, i, 0))
-	}
-	failed := 0
-	for _, c := range cmds {
-		if c.Err() != nil {
-			failed++
-		}
-	}
-	direct := NewClient(&Options{Addr: internalTestRedisAddr()})
-	defer direct.Close()
-	got, err := direct.Get(ctx, key).Int()
-	t.Logf("half-duplex: final=%d want=%d failed=%d err=%v", got, n-1, failed, err)
-	if got != n-1 {
-		t.Fatalf("final value = %d, want %d", got, n-1)
-	}
-}
-
 // FD on a MultiDBClient vs FD on a plain *Client, same backend: the difference
 // is MultiDB's per-command admission (AllowReserve, detector check) and outcome
 // accounting on the fast path.
@@ -948,28 +958,6 @@ func BenchmarkFDSetMultiDB(b *testing.B) {
 	}
 	if ap.mdbFD == nil {
 		b.Fatal("MultiDB full duplex not engaged")
-	}
-	benchmarkFDSet(b, ap)
-}
-
-// Reference: MultiDB on the half-duplex autopipeline path.
-func BenchmarkFDSetMultiDBHalfDuplex(b *testing.B) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	mdb, err := NewMultiDBClient(ctx, &MultiDBOptions{
-		Clients: []MultiDBClientConfig{
-			{Options: &Options{Addr: internalTestRedisAddr()}, Weight: 0.75},
-			{Options: &Options{Addr: internalTestRedisAddr()}, Weight: 0.5},
-		},
-		AutoFallbackInterval: -1,
-	})
-	if err != nil {
-		b.Skipf("NewMultiDBClient: %v", err)
-	}
-	defer mdb.Close()
-	ap, err := mdb.AsyncAutoPipeline()
-	if err != nil {
-		b.Fatal(err)
 	}
 	benchmarkFDSet(b, ap)
 }
@@ -1127,11 +1115,11 @@ func TestMultiDBFullDuplexDivertKeepsOrder(t *testing.T) {
 	}
 	ctx := context.Background()
 	r := ap.mdbFD
-	// No FD fast path (active breaker open) and no half-duplex lane (its
+	// No FD fast path (active breaker open) and no fallback lane (its
 	// config fails validation): the command must divert.
 	active, _ := mdb.core.activeSnapshot()
 	active.cb.ForceOpen()
-	r.hdCfg.MaxBatchSize = -1
+	r.fallbackCfg.MaxBatchSize = -1
 
 	cmd := NewStatusCmd(ctx, "set", "mdbfd:divertorder", "v")
 	fut := r.submitOrdered(ctx, cmd)

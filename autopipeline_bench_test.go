@@ -229,7 +229,7 @@ func newClusterBenchClient(b *testing.B) *redis.ClusterClient {
 // the same cluster. Batch100 reports time and allocations per 100 commands.
 func BenchmarkClusterRoutingThroughput(b *testing.B) {
 	ctx := context.Background()
-	for _, mode := range []string{"Direct", "PipelineBatch100", "AsyncBatch100", "FullDuplexBatch100"} {
+	for _, mode := range []string{"Direct", "PipelineBatch100", "AsyncBatch100"} {
 		b.Run(mode, func(b *testing.B) {
 			c := newClusterBenchClient(b)
 			defer c.Close()
@@ -249,10 +249,10 @@ func BenchmarkClusterRoutingThroughput(b *testing.B) {
 				b.Fatal(err)
 			}
 			var ap *redis.AutoPipeliner
-			if mode == "AsyncBatch100" || mode == "FullDuplexBatch100" {
+			if mode == "AsyncBatch100" {
 				var err error
 				ap, err = c.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{
-					MaxBatchSize: 100, FullDuplex: mode == "FullDuplexBatch100",
+					MaxBatchSize: 100,
 				})
 				if err != nil {
 					b.Fatal(err)
@@ -314,7 +314,7 @@ func BenchmarkClusterAutoPipelineThroughput(b *testing.B) {
 	b.Run("Blocking", func(b *testing.B) {
 		c := newClusterBenchClient(b)
 		defer c.Close()
-		ap, err := c.AutoPipelineWithOptions(&redis.AutoPipelineOptions{MaxBatchSize: 512, MaxConcurrentBatches: 200, Unordered: true})
+		ap, err := c.AutoPipelineWithOptions(&redis.AutoPipelineOptions{MaxBatchSize: 512})
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -351,7 +351,7 @@ func BenchmarkClusterAutoPipelineThroughput(b *testing.B) {
 	b.Run("Windowed", func(b *testing.B) {
 		c := newClusterBenchClient(b)
 		defer c.Close()
-		ap, err := c.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{MaxBatchSize: 300, MaxConcurrentBatches: 96, Unordered: true})
+		ap, err := c.AsyncAutoPipelineWithOptions(&redis.AutoPipelineOptions{MaxBatchSize: 300})
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -447,13 +447,8 @@ func benchWindowed(b *testing.B, cfg *redis.AutoPipelineOptions, goroutines, win
 }
 
 func BenchmarkDispatchPath(b *testing.B) {
-	b.Run("ordered/g64_w100", func(b *testing.B) {
+	b.Run("g64_w100", func(b *testing.B) {
 		benchWindowed(b, &redis.AutoPipelineOptions{MaxBatchSize: 300}, 64, 100)
-	})
-	b.Run("unordered/g64_w100", func(b *testing.B) {
-		benchWindowed(b, &redis.AutoPipelineOptions{
-			MaxBatchSize: 300, MaxConcurrentBatches: 8, Unordered: true,
-		}, 64, 100)
 	})
 	b.Run("solo/blocking", func(b *testing.B) {
 		skipWithoutBenchServer(b)
@@ -509,9 +504,7 @@ func BenchmarkAutoPipelineZeroCopy(b *testing.B) {
 					ReadTimeout:  30 * time.Second,
 					WriteTimeout: 30 * time.Second,
 					AutoPipelineOptions: &redis.AutoPipelineOptions{
-						MaxBatchSize:         300,
-						MaxConcurrentBatches: 80,
-						Unordered:            true,
+						MaxBatchSize: 300,
 						// Bound each pipeline write burst: 300 x 64KiB in one
 						// batch is ~19MB down a single conn before any reply
 						// is read — enough to stall a constrained CI runner
@@ -611,14 +604,9 @@ func BenchmarkAutoPipelineZeroCopy(b *testing.B) {
 //     (matching redis-benchmark without -P).
 //  2. AutoPipelineBlocking — ap.Set(...).Err() read immediately, the way the
 //     normal client is used (drop-in, one command in flight per caller). The
-//     flusher batches across the many concurrent callers into deep pipelines.
+//     commands of many concurrent callers share one pipe.
 //  3. AutoPipelineWindowed — submit a window of commands per caller, then read
 //     their results. Keeps each pipeline deepest; the high-throughput usage.
-//
-// The autopipeline variants use a parallel-batch config (MaxConcurrentBatches>1,
-// Unordered) — NOT the ordered default. The default (MaxConcurrentBatches=1)
-// serializes batch execution and reaches roughly half the blocking number;
-// windowed submission stays in the millions even ordered.
 //
 // Fixed-duration drivers; see the BenchmarkFutureFace note about -benchtime.
 // Run: go test -run '^$' -bench BenchmarkAutoPipelineThroughput -benchtime=1x
@@ -629,11 +617,8 @@ func BenchmarkAutoPipelineThroughput(b *testing.B) {
 		window     = 200 // commands submitted before reading results (windowed variant)
 	)
 
-	// apConfig is a parallel-batch config: many batches execute concurrently so
-	// blocking callers don't serialize behind a single flusher. Unordered is
-	// required for MaxConcurrentBatches>1.
 	apConfig := func() *redis.AutoPipelineOptions {
-		return &redis.AutoPipelineOptions{MaxBatchSize: 300, MaxConcurrentBatches: 80, Unordered: true}
+		return &redis.AutoPipelineOptions{MaxBatchSize: 300}
 	}
 
 	// drive runs `fn` on `goroutines` goroutines until the deadline and reports
@@ -685,7 +670,7 @@ func BenchmarkAutoPipelineThroughput(b *testing.B) {
 		skipWithoutBenchServer(b)
 		c := redis.NewClient(&redis.Options{Addr: benchAddr})
 		defer c.Close()
-		ap, err := c.AutoPipelineWithOptions(apConfig()) // blocking face, parallel batches
+		ap, err := c.AutoPipelineWithOptions(apConfig()) // blocking face
 		if err != nil {
 			b.Fatal(err)
 		}

@@ -56,15 +56,14 @@ func main() {
 	admin := redis.NewClient(&redis.Options{Addr: addr()})
 	defer admin.Close()
 
-	// 1. Turn it on. FullDuplex needs a standalone *Client with a pipeline
-	// pool (it always has one unless PipelinePoolSize < 0). Config reports the
-	// effective state, so a FullDuplex that could not engage reads false.
-	ap, err := rdb.AutoPipelineWithOptions(&redis.AutoPipelineOptions{FullDuplex: true})
+	// 1. Create it. It needs the pipeline pool, which a client always has unless
+	// PipelinePoolSize < 0.
+	ap, err := rdb.AutoPipeline()
 	if err != nil {
-		fatalf("AutoPipelineWithOptions: %v", err)
+		fatalf("AutoPipeline: %v", err)
 	}
 	defer ap.Close()
-	fmt.Printf("1. full duplex engaged: %v\n", ap.Config().FullDuplex)
+	fmt.Printf("1. autopipeliner ready, pipes: %d\n", ap.Config().FullDuplexPipes)
 	if err := rdb.Del(ctx, "fd:counter", "fd:list", "fd:missing").Err(); err != nil {
 		fatalf("del: %v", err)
 	}

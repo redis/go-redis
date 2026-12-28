@@ -1800,7 +1800,7 @@ func (h *countingDispatchHook) ProcessPipelineHook(ProcessPipelineHook) ProcessP
 // TestMultiDBAutoPipelineDivertsUnpipelineableOnClusterMember is the end-to-end
 // counterpart of the canPipeline unit tests. With a cluster member configured,
 // a command that member cannot pipeline must reach the active member on its own
-// connection, while ordinary commands still ride a batch. Before the
+// connection, while ordinary commands still ride the pipe. Before the
 // per-command check existed, an autopipeliner could not be created at all here.
 func TestMultiDBAutoPipelineDivertsUnpipelineableOnClusterMember(t *testing.T) {
 	ctx := context.Background()
@@ -1860,13 +1860,14 @@ func TestMultiDBAutoPipelineDivertsUnpipelineableOnClusterMember(t *testing.T) {
 		t.Errorf("MGet was batched (%d commands in batches), want 0", got)
 	}
 
-	// An ordinary command still rides a batch.
-	_ = ap.Set(ctx, "k", "v", 0).Err()
-	if got := hook.batched.Load(); got != 1 {
-		t.Errorf("Set arrived in a batch %d times, want 1", got)
+	if n := len(ap.mdbFD.children); n != 0 {
+		t.Errorf("MGet opened %d pipes, want 0", n)
 	}
-	if got := hook.single.Load(); got != 1 {
-		t.Errorf("Set was diverted too: single dispatches = %d, want still 1", got)
+
+	// An ordinary command still rides the active member's pipe.
+	_ = ap.Set(ctx, "k", "v", 0).Err()
+	if ap.mdbFD.children[mdb.core.dbs[0]] == nil {
+		t.Error("Set did not use the active member's pipe")
 	}
 }
 

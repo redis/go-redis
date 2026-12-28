@@ -56,9 +56,9 @@ func sameErr(a, b error) (same bool) {
 // failover. It returns the number of transport-level failures.
 //
 // Errors are read via rawErr, never Err: this runs on the pipeline execution
-// path (including the autopipeliner's batch dispatcher, before the batch's
-// done channel closes), where Err on an async command would await the very
-// batch being completed and wedge the dispatcher.
+// path (including the autopipeliner's reroutes, before the batch's done
+// channel closes), where Err on an async command would await the very batch
+// being completed.
 func (c *multidbCore) recordBatchOutcomes(ctx context.Context, db *multidbDatabase, cmds []Cmder, batchErr error, executed *executedCmds, res imultidb.Reservation, detectorGen uint64) int {
 	// `executed` is the per-command execution marker, not inferred from command
 	// state: an executed all-success batch whose error was injected by a
@@ -703,25 +703,18 @@ func (db *multidbDatabase) processTxPipelineHook(ctx context.Context, cmds []Cmd
 	return db.c.processTxPipelineHook(ctx, cmds)
 }
 
-// process / processPipeline are the unhooked base entry points required by
-// the autopipeliner's backend interface (cmdableClient); the hook-wrapped
-// variants come from hooksMixin.
+// process is the unhooked base entry point required by the autopipeliner's
+// backend interface (cmdableClient); the hooked variant comes from hooksMixin.
 func (c *MultiDBClient) process(ctx context.Context, cmd Cmder) error {
 	return c.core.process(ctx, cmd)
 }
 
 // hookCount reports one more hook than are installed on the MultiDBClient
-// itself: member clients can carry their own hooks (AddDatabaseHook), which
-// the autopipeliner cannot see, and its async dispatcher only arms the
-// batch-executor self-deadlock guards when hookCount is non-zero. Always
-// reporting at least one keeps those guards armed for member-level hooks
-// that read command results.
+// itself. Member clients can carry their own hooks (AddDatabaseHook), which the
+// autopipeliner cannot see, and it arms the self-deadlock guard (see
+// armSelfDeadlockGuard) only when hookCount is non-zero.
 func (c *MultiDBClient) hookCount() int {
 	return c.hooksMixin.hookCount() + 1
-}
-
-func (c *MultiDBClient) processPipeline(ctx context.Context, cmds []Cmder) error {
-	return c.core.processPipeline(ctx, cmds)
 }
 
 // Do creates a Cmd from the args and routes it through Process.
@@ -983,8 +976,7 @@ func (c *MultiDBClient) canPipeline(ctx context.Context, cmd Cmder) bool {
 // to commands already queued: see AddDatabase for the window and how to
 // avoid it.
 //
-// AutoPipelineOptions.FullDuplex is supported (ordered, single engine:
-// NumShards and FullDuplexPipes are forced to 1): each command streams on a held connection of the
+// Each command streams on a held connection of the
 // ACTIVE member — a full-duplex engine on a standalone member, the cluster
 // full-duplex router on a cluster member. A command rides it only while the
 // member's breaker is closed and the failure detector has not tripped;
@@ -992,8 +984,7 @@ func (c *MultiDBClient) canPipeline(ctx context.Context, cmd Cmder) bool {
 // and half-open probes. Outcomes still feed the breaker and the detector, and
 // work in flight on a member that drops is re-issued through MultiDB to the
 // newly active member (bounded by CommandRetries; a command that may have
-// reached the server and is NoRetry is failed instead). Differences from the
-// half-duplex path:
+// reached the server and is NoRetry is failed instead). Details:
 //   - On the async face, submit order still holds across a failover or a
 //     breaker transition: the switch to the new member waits until the
 //     commands already accepted for the old one have completed, so submitters
@@ -1004,7 +995,7 @@ func (c *MultiDBClient) canPipeline(ctx context.Context, cmd Cmder) bool {
 //     and routing misses (topology not loaded, a node without full duplex)
 //     run on MultiDB's normal path and are not ordered against the lane.
 //   - Process hooks added with MultiDBClient.AddHook do not run on the
-//     full-duplex path. A standalone member's process hooks
+//     pipe. A standalone member's process hooks
 //     (AddDatabaseHook) do. On a cluster member, AddDatabaseHook installs
 //     the hook on the *ClusterClient, which the full-duplex path bypasses:
 //     only the node clients' hooks run, as with full duplex on a plain
@@ -1015,9 +1006,8 @@ func (c *MultiDBClient) canPipeline(ctx context.Context, cmd Cmder) bool {
 //     the ones current when the reply lands.
 //   - Config().FullDuplex reports that the full-duplex router is installed,
 //     not that every member runs full duplex. A member whose own config
-//     cannot host it (PipelinePoolSize < 0; a cluster member with ReadOnly,
-//     RouteByLatency or RouteRandomly; a child build error) always takes
-//     MultiDB's half-duplex path. Any member does so for a while when there
+//     cannot host it (PipelinePoolSize < 0) always takes MultiDB's pipeline
+//     path: an async caller's commands run there in ordered batches. Any member does so for a while when there
 //     is no active member, a failover is pending, or its breaker is open or
 //     half-open.
 //

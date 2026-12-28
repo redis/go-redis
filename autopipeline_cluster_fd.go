@@ -17,9 +17,10 @@ import (
 // provide — a *ClusterClient has none of its own. But every master node's
 // node.Client IS a standalone *Client that gets a pipeline pool by default
 // (redis.go creates it whenever PipelinePoolSize >= 0, and osscluster.go passes
-// that option through to each node). So instead of the half-duplex shard
-// flushers, the router keeps one FD child autopipeliner per master node and
-// routes each command to the child that owns its slot. The parent AutoPipeliner
+// that option through to each node). So the router keeps one FD child
+// autopipeliner per node and routes each command to the child that owns its
+// slot: the master, or with ReadOnly / RouteByLatency / RouteRandomly the
+// replica the cluster client picks for a read. The parent AutoPipeliner
 // keeps diversion (blocking / fan-out / ReqSpecial) on the *ClusterClient, so
 // cluster-wide commands still fan out and aggregate correctly.
 //
@@ -72,18 +73,10 @@ func clusterFDRouterEvictID(r *clusterFDRouter, nc *Client) string {
 }
 
 func newClusterFDRouter(parent *AutoPipeliner, cc *ClusterClient, cfg *AutoPipelineOptions, blocking bool) *clusterFDRouter {
-	// Derive the per-node child config from the parent's: force the ordered
-	// single-shard full-duplex combo the fdOn gate requires, carry the caller's
-	// sizing knobs (MaxBatchSize, FullDuplexWindow, MaxFlushDelay, ...) as-is, and
-	// strip contentSharded — a cluster-only bit that must not leak onto a
-	// standalone node child.
+	// Derive the per-node child config from the parent's effective config, which
+	// already says one pipe (newAutoPipeliner): a parent's FullDuplexPipes must
+	// not multiply per node.
 	child := *cfg
-	child.FullDuplex = true
-	child.Unordered = false
-	child.MaxConcurrentBatches = 1
-	child.NumShards = 1
-	child.FullDuplexPipes = 1 // one pipe per master; a parent's count must not multiply per node
-	child.contentSharded = false
 	// Redirect handling: each child's FD engine re-runs a MOVED/ASK (or retryable)
 	// reply through the redirect-aware ClusterClient instead of its own node-local
 	// standalone path. cc.process is the cluster redirect loop (MOVED -> target node
@@ -91,14 +84,15 @@ func newClusterFDRouter(parent *AutoPipeliner, cc *ClusterClient, cfg *AutoPipel
 	// MaxRedirects). One fn serves every node: the redirect target is resolved from
 	// the reply, not the source node. startAttempt/writtenAt are unused here —
 	// cc.process owns its own MaxRedirects budget.
-	child.clusterReprocess = func(ctx context.Context, cmd Cmder, _ int, _ time.Time) error {
-		// Recovery belongs to the uncached FD batch even if a node hook
-		// replaces the context. Keep the bypass through nested dispatch.
+	child.clusterReprocess = func(ctx context.Context, cmd Cmder, _ int, _ time.Time) (err error) {
+		// The re-run is uncached, even if a node hook replaces the context.
+		// Keep the bypass through nested dispatch.
 		if cc.captureCacheIntent {
 			cscEnter(cmd)
 			defer cscLeave(cmd)
 			cmd.cacheState().set(cscForceBypass, true)
 		}
+		defer func() { parent.cscOwn.evict(err, cmd) }()
 		return cc.process(cscBypass(ctx), cmd)
 	}
 	// Connection-failure recovery budget for each child engine. A node.Client
@@ -116,7 +110,7 @@ func newClusterFDRouter(parent *AutoPipeliner, cc *ClusterClient, cfg *AutoPipel
 	// already covers this cluster: keep it. The engine passes each group's
 	// remaining budget as the redirect bound.
 	if child.fdReroute == nil {
-		child.fdReroute = cc.processPipelineRetries
+		child.fdReroute = parent.cscOwn.wrapReroute(cc.processPipelineRetries)
 	}
 	return &clusterFDRouter{
 		parent:   parent,
@@ -214,7 +208,10 @@ func (r *clusterFDRouter) submitToken(ctx context.Context, cmd Cmder, token fdOu
 	// re-run that same classification, hit its nil routing callback, and build a finish
 	// closure: pure per-command CPU on the hot path (measured ~1/3 of submit cost is
 	// this second pass). child.fd is non-nil (getOrCreateChild screened it).
-	b := child.fd.submitToken(ctx, cmd, token)
+	b, hit, divert := r.submitChild(ctx, cmd, child, token)
+	if divert {
+		return r.divertToProcess(ctx, cmd)
+	}
 	if b == completedBatch && errors.Is(cmd.Err(), ErrClosed) {
 		// Topology GC (a cluster reload dropping this node, or the node's own pool
 		// close hook) can close this child at any point up to and including while
@@ -253,7 +250,15 @@ func (r *clusterFDRouter) submitToken(ctx context.Context, cmd Cmder, token fdOu
 		// inline completion unconditionally overwrites cmd's error with the
 		// reply outcome.
 		cmd.SetErr(nil)
-		b = child.fd.submitToken(ctx, cmd, token)
+		if hit && r.cc.captureCacheIntent {
+			cscBegin(ctx, cmd) // the rejected hit reset the captured intent
+		}
+		if b, hit, divert = r.submitChild(ctx, cmd, child, token); divert {
+			return r.divertToProcess(ctx, cmd)
+		}
+	}
+	if hit {
+		return AutoFuture{cmd: cmd, batch: b} // cscServeHit completed cmd
 	}
 	if b == completedBatch {
 		cmd.setClusterRoutingDecision(nil)
@@ -262,6 +267,30 @@ func (r *clusterFDRouter) submitToken(ctx context.Context, cmd Cmder, token fdOu
 		cmd.setReady(b)
 	}
 	return AutoFuture{cmd: cmd, batch: b}
+}
+
+// submitChild runs cmd on child's pipe with child's cache: a hit completes at
+// once (hit), a miss is reserved and a write registered before cmd is queued.
+// divert reports a marked read whose node has no cache on the pipe. A rejected
+// cmd keeps nothing of child's cache, so it can go to another node.
+func (r *clusterFDRouter) submitChild(ctx context.Context, cmd Cmder, child *AutoPipeliner, token fdOutcomeToken) (b *apBatch, hit, divert bool) {
+	if r.cc.captureCacheIntent {
+		if child.cscReadPath() {
+			r.cc.cscCheckNode(cmd, child.pipeliner.(*Client))
+			if v, raw := child.cscAdmit(ctx, cmd); v == apCSCHit {
+				return child.cscServeHit(ctx, cmd, raw).batch, true, false
+			}
+		} else if cmd.cacheState().mark() != cacheUnmarked && r.parent.cscAdmitMarked(cmd) {
+			return nil, false, true
+		}
+		child.cscRegisterWrite(cmd)
+	}
+	b = child.fd.submitToken(ctx, cmd, token)
+	if b == completedBatch {
+		cancelCSCMiss(cmd)
+		releaseUnsentCSCTicket(cmd)
+	}
+	return b, false, false
 }
 
 // rejectClosed mirrors the parent AutoPipeliner's closed-submit contract: fail
@@ -368,7 +397,7 @@ func (r *clusterFDRouter) getOrCreateChild(nc *Client) (*AutoPipeliner, bool) {
 	}
 	// Honesty check: only treat this node as an FD node if the engine actually
 	// engaged, is live, AND is redirect-aware. A node client without a pipeline pool
-	// (PipelinePoolSize < 0) falls back to half-duplex (child.fd == nil); a
+	// (PipelinePoolSize < 0, e.g. set by NewClient) returns an error; a
 	// just-closed instance must not be cached (fd is not nilled on close). The
 	// redirectAware requirement guards the first-call-wins node getter: application
 	// code may have already created a plain standalone autopipeliner on this
@@ -470,7 +499,7 @@ func (r *clusterFDRouter) len() int {
 }
 
 // close closes every node child and waits for each drain to finish. Called from
-// the parent's drain before the parent's own (empty) shard sweep, and before
+// the parent's drain before the parent's own drain, and before
 // clusterNodes closes the node clients — so each child flushes its accepted
 // commands on the still-open node connection. A child may already have been
 // closed by its node client's shared-pool close hook; AutoPipeliner.Close is

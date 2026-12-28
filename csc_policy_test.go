@@ -1612,7 +1612,7 @@ func TestCSCPolicyFullDuplexUntracked(t *testing.T) {
 				}
 				defer ap.Close()
 				pending := pp.Stats().PendingRequests
-				// WithoutCache: a standalone AP would serve the cached key at submit.
+				// WithoutCache: the AP would serve the cached key at submit.
 				get := ap.Get(WithoutCache(ctx), "{fd}:cached")
 				done := make(chan struct{})
 				go func() { _ = get.Err(); close(done) }()
@@ -1638,11 +1638,10 @@ func TestCSCPolicyFullDuplexUntracked(t *testing.T) {
 					t.Fatal(got, err)
 				}
 				for i, callCtx := range []context.Context{ctx, WithCache(ctx), WithoutCache(ctx)} {
-					// A standalone AP serves cache candidates from the existing
-					// entry at submit; cluster APs and bypassed reads go to the
-					// server.
+					// Cache candidates are served from the existing entry at
+					// submit; bypassed reads go to the server.
 					want := "new"
-					if !cluster && (i == 1 || i == 0 && mode != TrackingModeOptIn) {
+					if i == 1 || i == 0 && mode != TrackingModeOptIn {
 						want = "v"
 					}
 					if got, err := ap.Get(callCtx, "{fd}:cached").Result(); err != nil || got != want {

@@ -88,9 +88,7 @@ func (h *hookedDB) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 		if h.fail.Load() {
 			// Wrap io.EOF so the failure classifies as a transport error
 			// (the kind that records on the breaker/detector and retries).
-			err := fmt.Errorf("hooked: %s down: %w", h.name, io.EOF)
-			cmd.SetErr(err)
-			return err
+			return fmt.Errorf("hooked: %s down: %w", h.name, io.EOF)
 		}
 		if h.forward {
 			return next(ctx, cmd)

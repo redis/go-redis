@@ -76,8 +76,7 @@ test.ci.skip-vectorsets:
 
 # Replay the parametrized command integration suites through the AutoPipeliner
 # Cmdable faces to prove the commands behave the same batched as on a plain
-# client: the half-duplex blocking + async faces and the same two faces with
-# FullDuplex on. Selected via GOREDIS_TEST_SUBJECT (see newUniversalSubject in
+# client: the blocking and the async face. Selected via GOREDIS_TEST_SUBJECT (see newUniversalSubject in
 # main_test.go). SUBJECTS picks which faces run (CI runs one per matrix cell so
 # they parallelize and a red cell names the face). Requires the docker env
 # (make docker.start).
@@ -87,7 +86,7 @@ test.ci.skip-vectorsets:
 # lightweight BeforeSuite doesn't build), HotKeys Commands (same), and
 # AutoPipeline Blocking Commands (the AP suite itself — running it through an
 # AP subject would nest engines).
-SUBJECTS ?= ap-blocking ap-async ap-fd-blocking ap-fd
+SUBJECTS ?= ap-blocking ap-async
 
 test.autopipeline-subjects:
 	# RE_CLUSTER=true forces the lightweight BeforeSuite (no sentinel/ring/cluster

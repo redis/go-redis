@@ -1890,6 +1890,10 @@ func serveNegativeCacheTestConn(netConn net.Conn, getCalls *atomic.Int32) {
 	})
 }
 
+// dropTestRESPConn is the reply that makes serveTestRESPConn close the
+// connection.
+const dropTestRESPConn = "drop"
+
 func serveTestRESPConn(netConn net.Conn, replyFor func(command string) string) {
 	defer netConn.Close()
 
@@ -1914,7 +1918,11 @@ func serveTestRESPConn(netConn net.Conn, replyFor func(command string) string) {
 			}
 		}
 
-		if _, err := netConn.Write([]byte(replyFor(command))); err != nil {
+		reply := replyFor(command)
+		if reply == dropTestRESPConn {
+			return
+		}
+		if _, err := netConn.Write([]byte(reply)); err != nil {
 			return
 		}
 	}
