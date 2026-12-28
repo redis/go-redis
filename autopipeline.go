@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"bytes"
 	"context"
 	"encoding"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"github.com/redis/go-redis/v9/internal"
 	"github.com/redis/go-redis/v9/internal/otel"
 	"github.com/redis/go-redis/v9/internal/pool"
+	"github.com/redis/go-redis/v9/internal/proto"
 )
 
 // AutoPipelineOptions configures the autopipelining behavior.
@@ -2471,9 +2473,14 @@ func (ap *AutoPipeliner) queueFull() bool {
 	return ap.maxQueued > 0 && ap.queued.Load() >= ap.maxQueued
 }
 
-// rejectQueueFull fails cmd with ErrAutoPipelineQueueFull and accounts it as an
-// arrival (see consumeExpectedArrival).
+// rejectQueueFull rejects cmd with ErrAutoPipelineQueueFull.
 func (ap *AutoPipeliner) rejectQueueFull(cmd Cmder) *apBatch {
+	return ap.reject(cmd, ErrAutoPipelineQueueFull)
+}
+
+// reject fails cmd with err and accounts it as an arrival (see
+// consumeExpectedArrival).
+func (ap *AutoPipeliner) reject(cmd Cmder, err error) *apBatch {
 	if ap.consumeExpectedArrival() {
 		// This rejection was the last expected arrival. A flusher waiting for
 		// the wave only re-checks the count when woken, and a rejected command
@@ -2483,7 +2490,7 @@ func (ap *AutoPipeliner) rejectQueueFull(cmd Cmder) *apBatch {
 			s.wake()
 		}
 	}
-	cmd.SetErr(ErrAutoPipelineQueueFull)
+	cmd.SetErr(err)
 	return completedBatch
 }
 
@@ -2550,8 +2557,7 @@ func (ap *AutoPipeliner) enqueue(cmd Cmder) *apBatch {
 	if ap.config.MaxBatchBytes > 0 {
 		n, err := cmdApproxBytesSafe(cmd)
 		if err != nil {
-			cmd.SetErr(err)
-			return completedBatch
+			return ap.reject(cmd, err)
 		}
 		cmdBytes = n
 	}
@@ -3794,14 +3800,20 @@ func (s *apShard) bytesFull() bool {
 // argument (type marker, length line, CRLFs). Exactness doesn't matter — the
 // cap bounds burst size, it is not a protocol calculation.
 func cmdApproxBytes(cmd Cmder) int64 {
+	n, err := cmdEncodedBytes(cmd)
+	if err != nil {
+		// The size is unknown. Deliberately large so such a command isolates
+		// into its own chunk instead of undercounting (codex on #4002).
+		return 1 << 20
+	}
+	return n
+}
+
+// cmdEncodedBytes is cmdApproxBytes that returns the error proto.Writer would
+// return for an argument it cannot encode. Such a command must not join a
+// batch: the write error would fail every command written with it.
+func cmdEncodedBytes(cmd Cmder) (int64, error) {
 	const perArgOverhead = 16
-	// unknownArgBytes stands in for an arg whose encoded size cannot be
-	// determined here (a BinaryMarshaler that errored). Deliberately large so
-	// such an arg isolates into its own chunk rather than silently
-	// undercounting and letting several of them coalesce past MaxBatchBytes —
-	// the same command would fail at write time anyway, so over-counting it
-	// here is free (codex on #4002).
-	const unknownArgBytes = 1 << 20
 	n := int64(0)
 	for _, a := range cmd.Args() {
 		switch v := a.(type) {
@@ -3827,14 +3839,33 @@ func cmdApproxBytes(cmd Cmder) int64 {
 			if b, err := v.MarshalBinary(); err == nil {
 				n += int64(len(b))
 			} else {
-				n += unknownArgBytes
+				size, err := encodedArgBytes(a)
+				if err != nil {
+					return 0, err
+				}
+				n += size
 			}
-		default:
+		case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64,
+			float32, float64, time.Duration:
 			n += 8
+		default:
+			size, err := encodedArgBytes(a)
+			if err != nil {
+				return 0, err
+			}
+			n += size
 		}
 		n += perArgOverhead
 	}
-	return n
+	return n, nil
+}
+
+// encodedArgBytes encodes arg the way proto.Writer does and returns its size,
+// or the error if arg cannot be encoded.
+func encodedArgBytes(arg interface{}) (int64, error) {
+	var buf bytes.Buffer
+	err := proto.NewWriter(&buf).WriteArg(arg)
+	return int64(buf.Len()), err
 }
 
 // cmdApproxBytesSafe wraps cmdApproxBytes with a recover. Sizing runs user code
@@ -3856,7 +3887,7 @@ func cmdApproxBytesSafe(cmd Cmder) (n int64, err error) {
 				"autopipeline: recovered Args() sizing panic: %v\n%s", r, debug.Stack())
 		}
 	}()
-	return cmdApproxBytes(cmd), nil
+	return cmdEncodedBytes(cmd)
 }
 
 // Len returns the current number of queued commands across all shards.

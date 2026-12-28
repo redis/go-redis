@@ -2630,6 +2630,29 @@ func TestCmdApproxBytesAccountsForStringPointerAndBinaryMarshaler(t *testing.T) 
 	}
 }
 
+// failOnceMarshaler fails its first MarshalBinary call.
+type failOnceMarshaler struct {
+	payload []byte
+	failed  bool
+}
+
+func (m *failOnceMarshaler) MarshalBinary() ([]byte, error) {
+	if !m.failed {
+		m.failed = true
+		return nil, errors.New("marshal failed once")
+	}
+	return m.payload, nil
+}
+
+// A BinaryMarshaler that fails once and then works must still be sized by its
+// payload, or several of them pass the byte cap in one write.
+func TestCmdApproxBytesCountsPayloadAfterFailedMarshal(t *testing.T) {
+	arg := &failOnceMarshaler{payload: make([]byte, 64*1024)}
+	if n := cmdApproxBytes(NewStatusCmd(context.Background(), "set", "k", arg)); n < 64*1024 {
+		t.Fatalf("cmdApproxBytes = %d, want at least the payload size", n)
+	}
+}
+
 // A custom Cmder's NoRetry() runs on the same recover-less serve loop during the
 // retry-classification scan. fdFirstNoRetrySafe must report the panic (not crash)
 // so the caller declines to replay and fails the tail conservatively.
@@ -3008,6 +3031,27 @@ func TestAutoPipelineMaxQueuedCommandsRejectWakesOnLastArrival(t *testing.T) {
 	ap.rejectQueueFull(NewStatusCmd(ctx, "set", "k", "v")) // stays 0
 	if woke() {
 		t.Fatal("woke with no arrival expected")
+	}
+}
+
+// TestAutoPipelineUnencodableRejectWakesOnLastArrival is the same check for a
+// command that is rejected because its argument cannot be encoded.
+func TestAutoPipelineUnencodableRejectWakesOnLastArrival(t *testing.T) {
+	s := &apShard{notify: make(chan struct{}, 1)}
+	ap := &AutoPipeliner{config: &AutoPipelineOptions{MaxBatchBytes: 1024}, shards: []*apShard{s}}
+	s.ap = ap
+
+	ap.expectedArrivals.Store(1)
+	cmd := NewStatusCmd(context.Background(), "set", "k", struct{}{})
+	ap.enqueue(cmd)
+	if cmd.Err() == nil {
+		t.Fatal("want a marshal error")
+	}
+	if got := ap.expectedArrivals.Load(); got != 0 {
+		t.Fatalf("expectedArrivals = %d, want 0", got)
+	}
+	if len(s.notify) != 1 {
+		t.Fatal("rejecting the last expected arrival must wake the shards")
 	}
 }
 

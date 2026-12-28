@@ -2498,10 +2498,10 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 				// recover and reports the clean prefix plus the offending index.
 				end, bad, sizeErr := fdBatchEndSafe(batch, 0, limit, byteLimit)
 				if sizeErr != nil {
-					// A command's Args() panicked. Fail and DROP just that command, then
-					// flush the clean prefix: letting it reach writeBatch would trip that
-					// path's write-time recover, tearing down the whole session and
-					// replaying its batch-mates at-least-once.
+					// A command's Args() panicked or an argument cannot be encoded.
+					// Fail and DROP just that command, then flush the clean prefix:
+					// letting it reach writeBatch would tear down the whole session and
+					// replay its batch-mates at-least-once.
 					fd.failReqs(batch[bad:bad+1], sizeErr)
 					rest := batch[bad+1:]
 					batch = batch[:bad]
@@ -2911,14 +2911,21 @@ func fdBatchEndSafe(reqs []fdReq, start, maxBatch int, byteLimit int64) (end, ba
 				"autopipeline: recovered full-duplex carry Args() panic: %v\n%s", r, debug.Stack())
 		}
 	}()
-	bytes := cmdApproxBytes(reqs[start].cmd)
+	bytes, err := cmdEncodedBytes(reqs[start].cmd)
+	if err != nil {
+		return start, start, err
+	}
 	end = start + 1
 	for end < len(reqs) && end-start < maxBatch {
 		if byteLimit > 0 && bytes >= byteLimit {
 			break
 		}
 		idx = end
-		bytes += cmdApproxBytes(reqs[end].cmd)
+		n, err := cmdEncodedBytes(reqs[end].cmd)
+		if err != nil {
+			return end, end, err
+		}
+		bytes += n
 		end++
 	}
 	return end, -1, nil
