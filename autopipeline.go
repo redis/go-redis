@@ -2473,9 +2473,14 @@ func (ap *AutoPipeliner) queueFull() bool {
 	return ap.maxQueued > 0 && ap.queued.Load() >= ap.maxQueued
 }
 
-// rejectQueueFull fails cmd with ErrAutoPipelineQueueFull and accounts it as an
-// arrival (see consumeExpectedArrival).
+// rejectQueueFull rejects cmd with ErrAutoPipelineQueueFull.
 func (ap *AutoPipeliner) rejectQueueFull(cmd Cmder) *apBatch {
+	return ap.reject(cmd, ErrAutoPipelineQueueFull)
+}
+
+// reject fails cmd with err and accounts it as an arrival (see
+// consumeExpectedArrival).
+func (ap *AutoPipeliner) reject(cmd Cmder, err error) *apBatch {
 	if ap.consumeExpectedArrival() {
 		// This rejection was the last expected arrival. A flusher waiting for
 		// the wave only re-checks the count when woken, and a rejected command
@@ -2485,7 +2490,7 @@ func (ap *AutoPipeliner) rejectQueueFull(cmd Cmder) *apBatch {
 			s.wake()
 		}
 	}
-	cmd.SetErr(ErrAutoPipelineQueueFull)
+	cmd.SetErr(err)
 	return completedBatch
 }
 
@@ -2552,8 +2557,7 @@ func (ap *AutoPipeliner) enqueue(cmd Cmder) *apBatch {
 	if ap.config.MaxBatchBytes > 0 {
 		n, err := cmdApproxBytesSafe(cmd)
 		if err != nil {
-			cmd.SetErr(err)
-			return completedBatch
+			return ap.reject(cmd, err)
 		}
 		cmdBytes = n
 	}
@@ -3834,26 +3838,34 @@ func cmdEncodedBytes(cmd Cmder) (int64, error) {
 			// write/reply deadlock the cap exists to bound.
 			if b, err := v.MarshalBinary(); err == nil {
 				n += int64(len(b))
-			} else if err := encodeArgErr(a); err != nil {
-				return 0, err
+			} else {
+				size, err := encodedArgBytes(a)
+				if err != nil {
+					return 0, err
+				}
+				n += size
 			}
 		case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64,
 			float32, float64, time.Duration:
 			n += 8
 		default:
-			if err := encodeArgErr(a); err != nil {
+			size, err := encodedArgBytes(a)
+			if err != nil {
 				return 0, err
 			}
-			n += 8
+			n += size
 		}
 		n += perArgOverhead
 	}
 	return n, nil
 }
 
-// encodeArgErr reports whether proto.Writer can encode arg.
-func encodeArgErr(arg interface{}) error {
-	return proto.NewWriter(new(bytes.Buffer)).WriteArg(arg)
+// encodedArgBytes encodes arg the way proto.Writer does and returns its size,
+// or the error if arg cannot be encoded.
+func encodedArgBytes(arg interface{}) (int64, error) {
+	var buf bytes.Buffer
+	err := proto.NewWriter(&buf).WriteArg(arg)
+	return int64(buf.Len()), err
 }
 
 // cmdApproxBytesSafe wraps cmdApproxBytes with a recover. Sizing runs user code
