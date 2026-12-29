@@ -986,8 +986,8 @@ func (c *baseClient) buildPipelinePool(poolName string) (*pipelinePoolRef, error
 
 // initStreamingCredentials creates the streaming credentials manager and
 // registers its pool hook on the main and pipeline pools. Shared by the
-// NewClient and NewFailoverClient creation paths so they cannot drift; must
-// run after the pipeline pool is built.
+// NewClient, NewFailoverClient, and NewSentinelClient creation paths so they
+// cannot drift; must run after the pipeline pool is built when present.
 func (c *baseClient) initStreamingCredentials() {
 	if c.opt.StreamingCredentialsProvider == nil {
 		return

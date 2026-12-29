@@ -929,6 +929,8 @@ func NewSentinelClient(opt *Options) *SentinelClient {
 		panic(fmt.Errorf("redis: failed to create pubsub pool: %w", err))
 	}
 
+	c.initStreamingCredentials()
+
 	// Close unregisters them, so register here as NewClient does.
 	otel.RegisterPools(c.recorder(), c.connPool, c.pubSubPool, nil)
 
