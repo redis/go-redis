@@ -159,14 +159,16 @@ func ScanSlice(data []string, slice any) error {
 	for i, s := range data {
 		if v.Len() == v.Cap() {
 			grow := 1
-			// Use the known remainder once some values have been scanned,
-			// but bound the hint because a later conversion may fail.
+			// Finish with one growth when the remainder fits a bounded
+			// hint. Keep early errors and larger scans on the lazy path.
 			if i >= 8 {
 				maxGrow := 1024
 				if size := elemType.Size(); size > 64 {
 					maxGrow = int(max(1, (64<<10)/size))
 				}
-				grow = min(len(data)-i, maxGrow)
+				if remaining := len(data) - i; remaining <= maxGrow {
+					grow = remaining
+				}
 			}
 			v.Grow(grow)
 		}
