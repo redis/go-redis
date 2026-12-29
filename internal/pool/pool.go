@@ -2391,13 +2391,19 @@ func (p *ConnPool) Close() error {
 		// Check health before closing, since closeConn invalidates the
 		// underlying fd and would make connCheck (inside isHealthyConn)
 		// always fail with EBADF.
-		// Only check health for idle connections to avoid data races when
-		// peeking at the socket/reader while another goroutine is reading from it.
-		// Non-idle connections are either in use or in transitional states and
-		// shouldn't be health-checked during shutdown.
+		//
+		// Being in idleSet is necessary but not sufficient: background re-auth
+		// and handoff workers operate on connections while they remain in
+		// idleConns (e.g. StateUnusable, or StateIdle during handoff OnConnect
+		// while HandoffPending() is true). Atomically claim the connection with
+		// !cn.HandoffPending() && cn.TryAcquire() before health-checking to
+		// prevent data races on cn.rd with background workers, while still
+		// preserving stale close error suppression for StateCreated and genuinely
+		// idle StateIdle connections. The connection is not released because
+		// closeConn immediately transitions it to StateClosed and wakes waiters.
 		_, isIdle := idleSet[cn.GetID()]
 		var healthy bool
-		if isIdle {
+		if isIdle && !cn.HandoffPending() && cn.TryAcquire() {
 			healthy = p.isHealthyConn(cn, nowNs)
 		} else {
 			healthy = true
