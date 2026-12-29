@@ -138,7 +138,10 @@ func (hs *hooksMixin) wrapPipelineHooks(next ProcessPipelineHook) ProcessPipelin
 // retries reports 1 attempt, and a batch failed because the lease retries ran
 // out reports 0 retries.
 func (ap *AutoPipeliner) fdPipelineMetrics(ctx context.Context, start time.Time, cmds []Cmder, attempts int, cn *pool.Conn) {
-	perr := fdPipelineLevelErr(cmds)
+	if start.IsZero() && !otel.Enabled(ap.fd.client.recorder()) {
+		return
+	}
+	perr := pipelineMetricErr(fdPipelineLevelErr(cmds), cmds)
 	db := ap.fd.client.opt.DB
 	ap.fd.emitMetricsGuarded(ctx, func() {
 		// A zero start means no recorder was enabled when the operation

@@ -2322,6 +2322,37 @@ func (c *baseClient) recordCommandError(ctx context.Context, err error, cn *pool
 	c.recorder().RecordError(ctx, errorType, cn, statusCode, isInternal, retries)
 }
 
+// pipelineMetricErr selects the error reported to native OTel metrics for a
+// completed pipeline. A real command error takes precedence over nil or a
+// cache miss (Nil) so a leading OK or Nil reply cannot hide a later command
+// failure. When no command failed with a real error, err (or the first Nil
+// reply) is preserved unchanged.
+func pipelineMetricErr(err error, cmds []Cmder) error {
+	if err != nil && !errors.Is(err, Nil) {
+		return err
+	}
+	var firstNil error
+	for _, cmd := range cmds {
+		if cmd == nil {
+			continue
+		}
+		cmdErr := cmd.rawErr()
+		if cmdErr == nil {
+			continue
+		}
+		if !errors.Is(cmdErr, Nil) {
+			return cmdErr
+		}
+		if firstNil == nil {
+			firstNil = cmdErr
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return firstNil
+}
+
 // classifyCommandError classifies an error for metrics reporting.
 // Returns: errorType, statusCode, isInternal
 // - errorType: A string describing the error type (e.g., "TIMEOUT", "NETWORK", "ERR")
@@ -2964,12 +2995,14 @@ func (c *baseClient) generalProcessPipelineFrom(
 			if !connAcquired || pipelineErrShouldStamp(lastErr) {
 				setCmdsErr(cmds, lastErr)
 			}
-			if recordDuration {
-				c.recorder().RecordPipelineOperationDuration(ctx, time.Since(operationStart), operationName, len(cmds), totalAttempts, lastErr, lastConn, c.opt.DB)
-			}
-
-			if lastErr != nil {
-				c.recordCommandError(ctx, lastErr, lastConn, totalAttempts-1)
+			if recordDuration || otel.Enabled(c.recorder()) {
+				metricErr := pipelineMetricErr(lastErr, cmds)
+				if recordDuration {
+					c.recorder().RecordPipelineOperationDuration(ctx, time.Since(operationStart), operationName, len(cmds), totalAttempts, metricErr, lastConn, c.opt.DB)
+				}
+				if metricErr != nil {
+					c.recordCommandError(ctx, metricErr, lastConn, totalAttempts-1)
+				}
 			}
 			return lastErr
 		}
@@ -2987,11 +3020,15 @@ func (c *baseClient) generalProcessPipelineFrom(
 		setCmdsErr(cmds, lastErr)
 	}
 
-	if recordDuration {
-		c.recorder().RecordPipelineOperationDuration(ctx, time.Since(operationStart), operationName, len(cmds), totalAttempts, lastErr, lastConn, c.opt.DB)
+	if recordDuration || otel.Enabled(c.recorder()) {
+		metricErr := pipelineMetricErr(lastErr, cmds)
+		if recordDuration {
+			c.recorder().RecordPipelineOperationDuration(ctx, time.Since(operationStart), operationName, len(cmds), totalAttempts, metricErr, lastConn, c.opt.DB)
+		}
+		if metricErr != nil {
+			c.recordCommandError(ctx, metricErr, lastConn, totalAttempts-1)
+		}
 	}
-
-	c.recordCommandError(ctx, lastErr, lastConn, totalAttempts-1)
 
 	return lastErr
 }
