@@ -84,6 +84,16 @@ func TestIncrEXInt_Args(t *testing.T) {
 			want: []interface{}{"increx", "key", "persist"},
 		},
 		{
+			name: "mixed_case_ex",
+			args: IncrEXIntArgs{Expiration: &ExpirationOption{Mode: "ex", Value: 60}},
+			want: []interface{}{"increx", "key", "ex", int64(60)},
+		},
+		{
+			name: "mixed_case_persist",
+			args: IncrEXIntArgs{Expiration: &ExpirationOption{Mode: "Persist"}},
+			want: []interface{}{"increx", "key", "persist"},
+		},
+		{
 			name: "saturate_with_lbound",
 			args: IncrEXIntArgs{
 				By: 1, HasBy: true,
@@ -161,6 +171,13 @@ func TestIncrEXFloat_Args(t *testing.T) {
 			},
 			want: []interface{}{"increx", "key", "byfloat", 1.5, "ex", int64(30), "enx"},
 		},
+		{
+			name: "mixed_case_ex",
+			args: IncrEXFloatArgs{
+				Expiration: &ExpirationOption{Mode: "Ex", Value: 30},
+			},
+			want: []interface{}{"increx", "key", "byfloat", float64(0), "ex", int64(30)},
+		},
 	}
 
 	for _, tt := range tests {
@@ -170,6 +187,36 @@ func TestIncrEXFloat_Args(t *testing.T) {
 			cmd := c.IncrEXFloat(context.Background(), "key", tt.args)
 			if cmd == nil {
 				t.Fatalf("IncrEXFloat returned nil")
+			}
+			if !reflect.DeepEqual(cmd.Args(), tt.want) {
+				t.Errorf("args mismatch\n got: %#v\nwant: %#v", cmd.Args(), tt.want)
+			}
+		})
+	}
+}
+
+func TestMSetEXMixedCaseExpirationMode(t *testing.T) {
+	tests := []struct {
+		name string
+		mode ExpirationMode
+		val  int64
+		want []interface{}
+	}{
+		{"ex", "ex", 60, []interface{}{"msetex", 1, "key", "value", "ex", int64(60)}},
+		{"px", "Px", 1500, []interface{}{"msetex", 1, "key", "value", "px", int64(1500)}},
+		{"exat", "ExAt", 1753265054, []interface{}{"msetex", 1, "key", "value", "exat", int64(1753265054)}},
+		{"pxat", "pXaT", 1753265054014, []interface{}{"msetex", 1, "key", "value", "pxat", int64(1753265054014)}},
+		{"keepttl", "KeepTTL", 60, []interface{}{"msetex", 1, "key", "value", "keepttl"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var captured Cmder
+			c := captureCmdable(&captured)
+			cmd := c.MSetEX(context.Background(), MSetEXArgs{
+				Expiration: &ExpirationOption{Mode: tt.mode, Value: tt.val},
+			}, "key", "value")
+			if cmd == nil {
+				t.Fatalf("MSetEX returned nil")
 			}
 			if !reflect.DeepEqual(cmd.Args(), tt.want) {
 				t.Errorf("args mismatch\n got: %#v\nwant: %#v", cmd.Args(), tt.want)

@@ -346,7 +346,7 @@ func (c cmdable) IncrEXFloat(ctx context.Context, key string, a IncrEXFloatArgs)
 
 func appendIncrEXTail(args []interface{}, exp *ExpirationOption, enx bool) []interface{} {
 	if exp != nil {
-		switch exp.Mode {
+		switch ExpirationMode(strings.ToUpper(string(exp.Mode))) {
 		case EX, PX, EXAT, PXAT:
 			args = append(args, strings.ToLower(string(exp.Mode)), exp.Value)
 		case PERSIST:
@@ -461,7 +461,7 @@ func (c cmdable) MSetEX(ctx context.Context, args MSetEXArgs, values ...interfac
 	}
 
 	if args.Expiration != nil {
-		switch args.Expiration.Mode {
+		switch ExpirationMode(strings.ToUpper(string(args.Expiration.Mode))) {
 		case EX:
 			cmdArgs = append(cmdArgs, "ex", args.Expiration.Value)
 		case PX:
