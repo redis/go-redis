@@ -1970,7 +1970,12 @@ func (cmd *DurationCmd) readReply(rd *proto.Reader) error {
 	case -2, -1:
 		cmd.val = time.Duration(n)
 	default:
-		cmd.val = time.Duration(n) * cmd.precision
+		// Redis timestamps and TTLs can exceed the range of a duration in nanoseconds.
+		d := time.Duration(n) * cmd.precision
+		if cmd.precision != 0 && d/cmd.precision != time.Duration(n) {
+			return fmt.Errorf("redis: duration %d with precision %s: %w", n, cmd.precision, strconv.ErrRange)
+		}
+		cmd.val = d
 	}
 	return nil
 }

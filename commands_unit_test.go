@@ -2,7 +2,9 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -151,4 +153,32 @@ func TestLatencyHistoryCmd_readReply(t *testing.T) {
 			t.Error("short sample accepted")
 		}
 	})
+}
+
+func TestDurationCmdRange(t *testing.T) {
+	for _, tt := range []struct {
+		precision time.Duration
+		reply     string
+		want      time.Duration
+		overflow  bool
+	}{
+		{time.Second, "253402300799", 0, true},
+		{time.Millisecond, "253402300799000", 0, true},
+		{time.Second, "9223372036", 9223372036 * time.Second, false},
+		{time.Millisecond, "9223372036854", 9223372036854 * time.Millisecond, false},
+		{time.Second, "-1", -1, false},
+		{time.Millisecond, "-2", -2, false},
+	} {
+		t.Run(tt.reply, func(t *testing.T) {
+			cmd := NewDurationCmd(context.Background(), tt.precision)
+			err := cmd.readReply(proto.NewReader(strings.NewReader(":" + tt.reply + "\r\n")))
+			if tt.overflow {
+				if !errors.Is(err, strconv.ErrRange) {
+					t.Fatalf("got %v, %v; want range error", cmd.Val(), err)
+				}
+			} else if err != nil || cmd.Val() != tt.want {
+				t.Fatalf("got %v, %v; want %v, nil", cmd.Val(), err, tt.want)
+			}
+		})
+	}
 }
