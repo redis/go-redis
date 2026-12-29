@@ -3316,7 +3316,7 @@ func (c *ClusterClient) processPipelineRetries(ctx context.Context, cmds []Cmder
 	// Record pipeline operation duration
 	if recordDuration {
 		operationDuration := time.Since(operationStart)
-		finalErr := cmdsFirstErr(cmds)
+		finalErr := pipelineMetricErr(cmdsFirstErr(cmds), cmds)
 		if finalErr == nil {
 			finalErr = lastErr
 		}
@@ -3921,7 +3921,7 @@ func (c *ClusterClient) processTxPipeline(ctx context.Context, cmds []Cmder) (re
 		if !recordDuration {
 			return
 		}
-		finalErr := cmp.Or(retErr, cmdsFirstErr(cmds), lastErr)
+		finalErr := pipelineMetricErr(cmp.Or(retErr, cmdsFirstErr(cmds), lastErr), cmds)
 		c.recorder().RecordPipelineOperationDuration(ctx, time.Since(operationStart), "MULTI", len(cmds), totalAttempts, finalErr, nil, 0)
 	}()
 
