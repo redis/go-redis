@@ -107,6 +107,27 @@ var _ = Describe("tests conn_check with real conns", func() {
 		}
 	})
 
+	It("drops a closed conn that still holds an unread push", func() {
+		ln, listenErr := net.Listen("tcp", "127.0.0.1:0")
+		Expect(listenErr).NotTo(HaveOccurred())
+		defer ln.Close()
+
+		client, dialErr := net.Dial("tcp", ln.Addr().String())
+		Expect(dialErr).NotTo(HaveOccurred())
+		defer client.Close()
+		server, acceptErr := ln.Accept()
+		Expect(acceptErr).NotTo(HaveOccurred())
+
+		_, writeErr := server.Write([]byte(">2\r\n+MIGRATING\r\n:1\r\n"))
+		Expect(writeErr).NotTo(HaveOccurred())
+		Expect(server.Close()).NotTo(HaveOccurred())
+		time.Sleep(time.Millisecond * 10)
+
+		// Check once: the first check moves the push out of the socket.
+		p := &ConnPool{cfg: &Options{PushNotificationsEnabled: true}}
+		Expect(p.isHealthyConn(NewConn(client), time.Now().UnixNano())).To(BeFalse())
+	})
+
 	It("bad conn check", func() {
 		Expect(conn.Close()).NotTo(HaveOccurred())
 		Expect(connCheck(conn)).To(HaveOccurred())
