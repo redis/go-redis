@@ -1,7 +1,6 @@
 package redis
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -9913,9 +9912,10 @@ func (cmd *InfoCmd) readReply(rd *proto.Reader) error {
 
 	cmd.val = nil
 	section := ""
-	scanner := bufio.NewScanner(strings.NewReader(val))
-	for scanner.Scan() {
-		line := scanner.Text()
+	// The entire reply is already in memory. An INFO field can exceed
+	// bufio.Scanner's line limit and hide all subsequent sections.
+	for line := range strings.SplitSeq(val, "\n") {
+		line = strings.TrimSuffix(line, "\r")
 		if strings.HasPrefix(line, "#") {
 			if cmd.val == nil {
 				cmd.val = make(map[string]map[string]string)

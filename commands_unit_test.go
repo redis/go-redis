@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -9,6 +10,32 @@ import (
 
 	"github.com/redis/go-redis/v9/internal/proto"
 )
+
+func TestInfoCmdLongLine(t *testing.T) {
+	value := strings.Repeat("x", 64<<10)
+	info := "# metrics\r\nmetrics_profile:" + value + "\r\n\r\n# Stats\r\ntotal_commands_processed:42\r\n"
+
+	for _, tt := range []struct {
+		name  string
+		reply string
+	}{
+		{"RESP2", fmt.Sprintf("$%d\r\n%s\r\n", len(info), info)},
+		{"RESP3", fmt.Sprintf("=%d\r\ntxt:%s\r\n", len(info)+4, info)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := NewInfoCmd(context.Background(), "info", "all")
+			if err := cmd.readReply(proto.NewReader(strings.NewReader(tt.reply))); err != nil {
+				t.Fatal(err)
+			}
+			if got := cmd.Item("metrics", "metrics_profile"); got != value {
+				t.Errorf("metrics_profile has %d bytes, want %d", len(got), len(value))
+			}
+			if got := cmd.Item("Stats", "total_commands_processed"); got != "42" {
+				t.Errorf("total_commands_processed = %q, want 42", got)
+			}
+		})
+	}
+}
 
 func TestRole_Args(t *testing.T) {
 	var captured Cmder
