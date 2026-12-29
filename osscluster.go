@@ -4330,6 +4330,12 @@ func (c *ClusterClient) readTxPipelineReplies(
 		if !isRedisError(err) {
 			return c.txReadFatal(err) // IO error
 		}
+		if err != Nil && !proto.IsExecAbortError(err) {
+			// A refused EXEC can leave MULTI active even though its error
+			// is a complete Redis reply. Do not let another borrower inherit
+			// that state (mirrors txPipelineReadQueued in redis.go).
+			cn.MarkCloseOnPut("tx: EXEC did not clear transaction state")
+		}
 		if movedToSelf == nil && isMovedSameConnAddr(err, connAddr) {
 			movedToSelf = err // MOVED came from EXEC
 		}
