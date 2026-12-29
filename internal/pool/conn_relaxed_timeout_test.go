@@ -11,7 +11,11 @@ import (
 // atomic pointer (nil == no relaxation), so read its fields through the snapshot.
 func (cn *Conn) relaxedHolderCount() int32 {
 	if s := cn.relaxed.Load(); s != nil {
-		return s.count
+		n := s.holders
+		if s.hasDeadline {
+			n++
+		}
+		return n
 	}
 	return 0
 }
@@ -276,9 +280,9 @@ func TestRelaxedTimeoutConcurrentSetAndRead(t *testing.T) {
 	if c := cn.relaxedHolderCount(); c < 0 || c > 1 {
 		t.Fatalf("relaxed counter = %d after storm, want 0 or 1", c)
 	}
-	// Drain any residual holder, then prove a fresh relaxation still takes effect.
-	for cn.relaxedHolderCount() > 0 {
-		cn.ClearRelaxedTimeout()
+	// Expire any residual deadline holder, then prove a fresh relaxation still takes effect.
+	if d := cn.relaxedDeadline(); d != 0 {
+		cn.expireRelaxedTimeout(d)
 	}
 	cn.SetRelaxedTimeout(2*time.Second, 2*time.Second)
 	if !cn.HasRelaxedTimeout() {
@@ -330,4 +334,116 @@ func TestRelaxedTimeoutCounterRaceCondition(t *testing.T) {
 	if deadline := cn.relaxedDeadline(); deadline != 0 {
 		t.Errorf("Expected relaxed deadline to be cleared, got %d", deadline)
 	}
+}
+
+func TestRelaxedTimeoutSeparateNotificationAndDeadlineHolders(t *testing.T) {
+	cn := NewConn(&net.TCPConn{})
+	defer cn.Close()
+
+	// 1. Unpaired ClearRelaxedTimeout (e.g. a MIGRATED completion arriving on a
+	//    different connection than MIGRATING while a handoff window is active) must
+	//    not decrement the handoff deadline holder or cause split-brain between
+	//    HasRelaxedTimeout and Effective*Timeout.
+	cn.SetRelaxedTimeoutWithDeadline(10*time.Second, 10*time.Second, time.Now().Add(time.Minute))
+	cn.ClearRelaxedTimeout()
+
+	if count := cn.relaxedHolderCount(); count != 1 {
+		t.Fatalf("relaxedHolderCount = %d after unpaired Clear on deadline window, want 1", count)
+	}
+	if !cn.HasRelaxedTimeout() {
+		t.Fatal("HasRelaxedTimeout = false while handoff deadline window is still active")
+	}
+	if got := cn.EffectiveReadTimeout(time.Second); got != 10*time.Second {
+		t.Fatalf("EffectiveReadTimeout = %v, want 10s", got)
+	}
+	if got := cn.EffectiveWriteTimeout(time.Second); got != 10*time.Second {
+		t.Fatalf("EffectiveWriteTimeout = %v, want 10s", got)
+	}
+
+	// 2. A subsequent notification holder arriving before the handoff deadline expires
+	//    must survive once that deadline passes (simulated by re-arming with a past
+	//    timestamp to exercise the expiry path deterministically).
+	cn.SetRelaxedTimeout(20*time.Second, 20*time.Second)
+	if count := cn.relaxedHolderCount(); count != 2 {
+		t.Fatalf("relaxedHolderCount = %d with deadline + notification, want 2", count)
+	}
+	cn.SetRelaxedTimeoutWithDeadline(20*time.Second, 20*time.Second, time.Now().Add(-time.Minute))
+	if !cn.HasRelaxedTimeout() {
+		t.Fatal("HasRelaxedTimeout = false after deadline expiry; surviving notification holder was clobbered")
+	}
+	if count := cn.relaxedHolderCount(); count != 1 {
+		t.Fatalf("relaxedHolderCount = %d after deadline expiry, want 1 surviving notification holder", count)
+	}
+	if got := cn.EffectiveReadTimeout(time.Second); got != 20*time.Second {
+		t.Fatalf("EffectiveReadTimeout = %v, want surviving 20s", got)
+	}
+	if got := cn.EffectiveWriteTimeout(time.Second); got != 20*time.Second {
+		t.Fatalf("EffectiveWriteTimeout = %v, want surviving 20s", got)
+	}
+
+	// 3. Clearing the notification holder when the handoff deadline has already passed
+	//    drops the whole window immediately (not waiting for a subsequent read).
+	cn.SetRelaxedTimeoutWithDeadline(20*time.Second, 20*time.Second, time.Now().Add(-time.Minute))
+	cn.ClearRelaxedTimeout()
+	if count := cn.relaxedHolderCount(); count != 0 {
+		t.Fatalf("relaxedHolderCount = %d after Clear with expired deadline, want 0", count)
+	}
+	if cn.HasRelaxedTimeout() {
+		t.Fatal("HasRelaxedTimeout = true after clearing notification holder with expired deadline")
+	}
+	if got := cn.EffectiveReadTimeout(time.Second); got != time.Second {
+		t.Fatalf("EffectiveReadTimeout = %v, want normal 1s", got)
+	}
+	if got := cn.EffectiveWriteTimeout(time.Second); got != time.Second {
+		t.Fatalf("EffectiveWriteTimeout = %v, want normal 1s", got)
+	}
+
+	// 4. Clearing a notification holder while a handoff deadline is still in the future
+	//    keeps the handoff deadline active until it expires.
+	cn.SetRelaxedTimeoutWithDeadline(5*time.Second, 6*time.Second, time.Now().Add(time.Minute))
+	cn.SetRelaxedTimeout(5*time.Second, 6*time.Second)
+	cn.ClearRelaxedTimeout()
+	if !cn.HasRelaxedTimeout() {
+		t.Fatal("HasRelaxedTimeout = false while future deadline remains after Clear")
+	}
+	if got := cn.EffectiveReadTimeout(time.Second); got != 5*time.Second {
+		t.Fatalf("EffectiveReadTimeout = %v, want 5s", got)
+	}
+	if got := cn.EffectiveWriteTimeout(time.Second); got != 6*time.Second {
+		t.Fatalf("EffectiveWriteTimeout = %v, want 6s", got)
+	}
+
+	// 5. Clearing one of two notification holders (no deadline) keeps the remaining
+	//    notification holder active.
+	cn.SetRelaxedTimeoutWithDeadline(5*time.Second, 6*time.Second, time.Now().Add(-time.Minute))
+	_ = cn.HasRelaxedTimeout() // expire previous deadline
+	cn.SetRelaxedTimeout(7*time.Second, 8*time.Second)
+	cn.SetRelaxedTimeout(7*time.Second, 8*time.Second)
+	cn.ClearRelaxedTimeout()
+	if count := cn.relaxedHolderCount(); count != 1 {
+		t.Fatalf("relaxedHolderCount = %d after clearing 1 of 2 holders, want 1", count)
+	}
+	if !cn.HasRelaxedTimeout() {
+		t.Fatal("HasRelaxedTimeout = false while 1 notification holder remains")
+	}
+
+	// 6. EffectiveWriteTimeout itself expiring a past deadline must still return a
+	//    surviving notification holder's write timeout.
+	cn.SetRelaxedTimeoutWithDeadline(7*time.Second, 16*time.Second, time.Now().Add(-time.Minute))
+	if got := cn.EffectiveWriteTimeout(time.Second); got != 16*time.Second {
+		t.Fatalf("EffectiveWriteTimeout = %v after triggering deadline expiry with survivor, want 16s", got)
+	}
+	cn.ClearRelaxedTimeout()
+
+	// 7. A read-only relaxed timeout (writeTimeout == 0) remains active before and
+	//    after deadline expiry when a notification holder survives.
+	cn.SetRelaxedTimeout(12*time.Second, 0)
+	if !cn.HasRelaxedTimeout() {
+		t.Fatal("HasRelaxedTimeout = false for read-only relaxed timeout")
+	}
+	cn.SetRelaxedTimeoutWithDeadline(12*time.Second, 0, time.Now().Add(-time.Minute))
+	if !cn.HasRelaxedTimeout() {
+		t.Fatal("HasRelaxedTimeout = false for surviving read-only notification holder after deadline expiry")
+	}
+	cn.ClearRelaxedTimeout()
 }
