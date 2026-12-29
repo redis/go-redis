@@ -182,3 +182,19 @@ func TestDurationCmdRange(t *testing.T) {
 		})
 	}
 }
+
+func TestDurationOverflowKeepsNextPipelineReply(t *testing.T) {
+	client := NewClient(&Options{Addr: "127.0.0.1:1", Protocol: 2})
+	defer client.Close()
+	ctx := context.Background()
+	expiry := NewDurationCmd(ctx, time.Second, "expiretime", "distant")
+	incr := NewIntCmd(ctx, "incr", "counter")
+	rd := proto.NewReader(strings.NewReader(":253402300799\r\n:42\r\n"))
+	err := client.baseClient.pipelineReadCmds(ctx, pushInjectionConn(t), rd, []Cmder{expiry, incr})
+	if !errors.Is(err, strconv.ErrRange) || !errors.Is(expiry.Err(), strconv.ErrRange) {
+		t.Fatalf("expected range error, got batch %v, expiry %v", err, expiry.Err())
+	}
+	if n, err := incr.Result(); err != nil || n != 42 {
+		t.Fatalf("incr = %d, %v; want 42, nil", n, err)
+	}
+}

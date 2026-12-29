@@ -1959,6 +1959,21 @@ func (cmd *DurationCmd) String() string {
 	return cmdString(cmd, cmd.val)
 }
 
+type durationRangeError struct {
+	value     int64
+	precision time.Duration
+}
+
+func (e *durationRangeError) Error() string {
+	return fmt.Sprintf("redis: duration %d with precision %s: %v", e.value, e.precision, e.Unwrap())
+}
+
+func (*durationRangeError) Unwrap() error { return strconv.ErrRange }
+
+// RedisError keeps the error local to this command: the integer reply
+// has already been consumed, so the next pipeline reply is safe to read.
+func (*durationRangeError) RedisError() {}
+
 func (cmd *DurationCmd) readReply(rd *proto.Reader) error {
 	n, err := rd.ReadInt()
 	if err != nil {
@@ -1973,7 +1988,7 @@ func (cmd *DurationCmd) readReply(rd *proto.Reader) error {
 		// Redis timestamps and TTLs can exceed the range of a duration in nanoseconds.
 		d := time.Duration(n) * cmd.precision
 		if cmd.precision != 0 && d/cmd.precision != time.Duration(n) {
-			return fmt.Errorf("redis: duration %d with precision %s: %w", n, cmd.precision, strconv.ErrRange)
+			return &durationRangeError{value: n, precision: cmd.precision}
 		}
 		cmd.val = d
 	}
