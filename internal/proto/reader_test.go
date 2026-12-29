@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -800,5 +801,382 @@ func BenchmarkReader_ReadReply_AggregateAboveCap(b *testing.B) {
 		if slice, ok := v.([]interface{}); !ok || len(slice) != n {
 			b.Fatalf("got %T of len %d, wanted []interface{} of len %d", v, len(slice), n)
 		}
+	}
+}
+
+func TestReader_ReadMap_NullAndErrorKeys(t *testing.T) {
+	t.Run("resp3_null_key", func(t *testing.T) {
+		r := proto.NewReader(strings.NewReader("%2\r\n_\r\n$6\r\nsecret\r\n+k2\r\n+v2\r\n+NEXT\r\n"))
+		reply, err := r.ReadReply()
+		if err != nil {
+			t.Fatalf("ReadReply: %v", err)
+		}
+		m, ok := reply.(map[interface{}]interface{})
+		if !ok {
+			t.Fatalf("expected map[interface{}]interface{}, got %T", reply)
+		}
+		if len(m) != 2 {
+			t.Fatalf("expected len 2, got %d", len(m))
+		}
+		if m[nil] != "secret" {
+			t.Fatalf("expected m[nil] == %q, got %q", "secret", m[nil])
+		}
+		if m["k2"] != "v2" {
+			t.Fatalf("expected m[\"k2\"] == %q, got %q", "v2", m["k2"])
+		}
+		next, err := r.ReadReply()
+		if err != nil || next != "NEXT" {
+			t.Fatalf("expected NEXT, got %v (err: %v)", next, err)
+		}
+	})
+
+	t.Run("resp2_nil_bulk_key_and_nil_value", func(t *testing.T) {
+		r := proto.NewReader(strings.NewReader("%1\r\n$-1\r\n_\r\n+NEXT\r\n"))
+		reply, err := r.ReadReply()
+		if err != nil {
+			t.Fatalf("ReadReply: %v", err)
+		}
+		m, ok := reply.(map[interface{}]interface{})
+		if !ok {
+			t.Fatalf("expected map[interface{}]interface{}, got %T", reply)
+		}
+		if len(m) != 1 {
+			t.Fatalf("expected len 1, got %d", len(m))
+		}
+		v, ok := m[nil]
+		if !ok || v != nil {
+			t.Fatalf("expected m[nil] == nil, got ok=%v, v=%v", ok, v)
+		}
+		next, err := r.ReadReply()
+		if err != nil || next != "NEXT" {
+			t.Fatalf("expected NEXT, got %v (err: %v)", next, err)
+		}
+	})
+
+	t.Run("simple_error_key", func(t *testing.T) {
+		r := proto.NewReader(strings.NewReader("%1\r\n-ERR boom\r\n$6\r\nsecret\r\n+NEXT\r\n"))
+		reply, err := r.ReadReply()
+		if err != nil {
+			t.Fatalf("ReadReply: %v", err)
+		}
+		m, ok := reply.(map[interface{}]interface{})
+		if !ok {
+			t.Fatalf("expected map[interface{}]interface{}, got %T", reply)
+		}
+		if len(m) != 1 {
+			t.Fatalf("expected len 1, got %d", len(m))
+		}
+		if m[proto.RedisError("ERR boom")] != "secret" {
+			t.Fatalf("expected m[ERR boom] == %q, got %v", "secret", m[proto.RedisError("ERR boom")])
+		}
+		next, err := r.ReadReply()
+		if err != nil || next != "NEXT" {
+			t.Fatalf("expected NEXT, got %v (err: %v)", next, err)
+		}
+	})
+
+	t.Run("blob_error_key_and_error_value", func(t *testing.T) {
+		r := proto.NewReader(strings.NewReader("%1\r\n!8\r\nERR blob\r\n-ERR val\r\n+NEXT\r\n"))
+		reply, err := r.ReadReply()
+		if err != nil {
+			t.Fatalf("ReadReply: %v", err)
+		}
+		m, ok := reply.(map[interface{}]interface{})
+		if !ok {
+			t.Fatalf("expected map[interface{}]interface{}, got %T", reply)
+		}
+		if len(m) != 1 {
+			t.Fatalf("expected len 1, got %d", len(m))
+		}
+		if m[proto.RedisError("ERR blob")] != proto.RedisError("ERR val") {
+			t.Fatalf("expected m[ERR blob] == ERR val, got %v", m[proto.RedisError("ERR blob")])
+		}
+		next, err := r.ReadReply()
+		if err != nil || next != "NEXT" {
+			t.Fatalf("expected NEXT, got %v (err: %v)", next, err)
+		}
+	})
+
+	t.Run("typed_moved_error_key", func(t *testing.T) {
+		r := proto.NewReader(strings.NewReader("%1\r\n-MOVED 1 127.0.0.1:7000\r\n+val\r\n+NEXT\r\n"))
+		reply, err := r.ReadReply()
+		if err != nil {
+			t.Fatalf("ReadReply: %v", err)
+		}
+		m, ok := reply.(map[interface{}]interface{})
+		if !ok {
+			t.Fatalf("expected map[interface{}]interface{}, got %T", reply)
+		}
+		if len(m) != 1 {
+			t.Fatalf("expected len 1, got %d", len(m))
+		}
+		for k, v := range m {
+			kErr, ok := k.(error)
+			if !ok {
+				t.Fatalf("expected key to be error, got %T", k)
+			}
+			if _, isMoved := proto.IsMovedError(kErr); !isMoved {
+				t.Fatalf("expected IsMovedError(kErr) == true, got %v", kErr)
+			}
+			if v != "val" {
+				t.Fatalf("expected value %q, got %v", "val", v)
+			}
+		}
+		next, err := r.ReadReply()
+		if err != nil || next != "NEXT" {
+			t.Fatalf("expected NEXT, got %v (err: %v)", next, err)
+		}
+	})
+
+	t.Run("typed_loading_error_key", func(t *testing.T) {
+		r := proto.NewReader(strings.NewReader("%1\r\n-LOADING busy\r\n+val\r\n+NEXT\r\n"))
+		reply, err := r.ReadReply()
+		if err != nil {
+			t.Fatalf("ReadReply: %v", err)
+		}
+		m, ok := reply.(map[interface{}]interface{})
+		if !ok {
+			t.Fatalf("expected map[interface{}]interface{}, got %T", reply)
+		}
+		if len(m) != 1 {
+			t.Fatalf("expected len 1, got %d", len(m))
+		}
+		for k, v := range m {
+			kErr, ok := k.(error)
+			if !ok {
+				t.Fatalf("expected key to be error, got %T", k)
+			}
+			if !proto.IsLoadingError(kErr) {
+				t.Fatalf("expected IsLoadingError(kErr) == true, got %v", kErr)
+			}
+			if v != "val" {
+				t.Fatalf("expected value %q, got %v", "val", v)
+			}
+		}
+		next, err := r.ReadReply()
+		if err != nil || next != "NEXT" {
+			t.Fatalf("expected NEXT, got %v (err: %v)", next, err)
+		}
+	})
+}
+
+func TestReader_ReadMap_UnhashableKeyIsFatalUntilReset(t *testing.T) {
+	cases := []struct {
+		name string
+		data string
+	}{
+		{"array_key", "%1\r\n*0\r\n+leaked\r\n+PONG\r\n"},
+		{"map_key", "%1\r\n%0\r\n+leaked\r\n+PONG\r\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := proto.NewReader(strings.NewReader(tc.data))
+			_, fatalErr := r.ReadReply()
+			if fatalErr == nil {
+				t.Fatal("expected fatal error, got nil")
+			}
+			if !strings.Contains(fatalErr.Error(), "scalar type") {
+				t.Fatalf("expected 'scalar type' in error, got %v", fatalErr)
+			}
+
+			// Verify unread bytes are not consumed and every subsequent read
+			// returns the exact same fatal error.
+			if _, err := r.ReadReply(); err != fatalErr {
+				t.Fatalf("ReadReply: got %v, want %v", err, fatalErr)
+			}
+			if _, err := r.ReadString(); err != fatalErr {
+				t.Fatalf("ReadString: got %v, want %v", err, fatalErr)
+			}
+			if _, err := r.ReadInt(); err != fatalErr {
+				t.Fatalf("ReadInt: got %v, want %v", err, fatalErr)
+			}
+			if _, err := r.PeekReplyType(); err != fatalErr {
+				t.Fatalf("PeekReplyType: got %v, want %v", err, fatalErr)
+			}
+			if _, err := r.Peek(1); err != fatalErr {
+				t.Fatalf("Peek: got %v, want %v", err, fatalErr)
+			}
+			if err := r.DiscardNext(); err != fatalErr {
+				t.Fatalf("DiscardNext: got %v, want %v", err, fatalErr)
+			}
+			if _, err := r.ReadRawReply(); err != fatalErr {
+				t.Fatalf("ReadRawReply: got %v, want %v", err, fatalErr)
+			}
+			if _, err := r.ReadRawReplyWriteTo(io.Discard); err != fatalErr {
+				t.Fatalf("ReadRawReplyWriteTo: got %v, want %v", err, fatalErr)
+			}
+			if r.HasBufferedReply() {
+				t.Fatal("HasBufferedReply: got true, want false")
+			}
+
+			// After Reset, the reader must recover and read replies normally.
+			r.Reset(strings.NewReader("+reset\r\n+next\r\n"))
+			v1, err := r.ReadReply()
+			if err != nil || v1 != "reset" {
+				t.Fatalf("ReadReply #1 after reset: got %v (err: %v), want 'reset'", v1, err)
+			}
+			v2, err := r.ReadReply()
+			if err != nil || v2 != "next" {
+				t.Fatalf("ReadReply #2 after reset: got %v (err: %v), want 'next'", v2, err)
+			}
+		})
+	}
+
+	t.Run("push_drain_after_unhashable_key", func(t *testing.T) {
+		r := proto.NewReader(strings.NewReader(">2\r\n+push\r\n%1\r\n*0\r\n+leaked\r\n+PONG\r\n"))
+		_, drainErr := r.ReadReply()
+		if drainErr == nil {
+			t.Fatal("expected drain error, got nil")
+		}
+		if !strings.Contains(drainErr.Error(), "scalar type") {
+			t.Fatalf("expected 'scalar type' in error, got %v", drainErr)
+		}
+		s, err := r.ReadString()
+		if err != drainErr {
+			t.Fatalf("ReadString after drain failure: got %q, err %v; want drainErr %v", s, err, drainErr)
+		}
+	})
+}
+
+func TestReader_ReadMap_NullAndServerErrorWithNilMessage(t *testing.T) {
+	testCases := []struct {
+		name string
+		key  string
+	}{
+		{"simple error", "-redis: nil\r\n"},
+		{"blob error", "!10\r\nredis: nil\r\n"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			input := "%2\r\n_\r\n+first\r\n" + tc.key + "+second\r\n+NEXT\r\n"
+			r := proto.NewReader(strings.NewReader(input))
+			reply, err := r.ReadReply()
+			if err != nil {
+				t.Fatalf("ReadReply: %v", err)
+			}
+			m, ok := reply.(map[interface{}]interface{})
+			if !ok {
+				t.Fatalf("expected map[interface{}]interface{}, got %T", reply)
+			}
+			if len(m) != 2 {
+				t.Fatalf("expected len 2, got %d", len(m))
+			}
+			if m[nil] != "first" {
+				t.Fatalf("expected m[nil] == %q, got %v", "first", m[nil])
+			}
+			if m[proto.RedisError("redis: nil")] != "second" {
+				t.Fatalf("expected m[proto.RedisError(\"redis: nil\")] == %q, got %v", "second", m[proto.RedisError("redis: nil")])
+			}
+			next, err := r.ReadReply()
+			if err != nil || next != "NEXT" {
+				t.Fatalf("expected NEXT, got %v (err: %v)", next, err)
+			}
+		})
+	}
+
+	t.Run("nil_blob_error_key", func(t *testing.T) {
+		input := "%1\r\n!-1\r\n+val\r\n+NEXT\r\n"
+		r := proto.NewReader(strings.NewReader(input))
+		reply, err := r.ReadReply()
+		if err != nil {
+			t.Fatalf("ReadReply: %v", err)
+		}
+		m, ok := reply.(map[interface{}]interface{})
+		if !ok {
+			t.Fatalf("expected map[interface{}]interface{}, got %T", reply)
+		}
+		if len(m) != 1 {
+			t.Fatalf("expected len 1, got %d", len(m))
+		}
+		if m[nil] != "val" {
+			t.Fatalf("expected m[nil] == %q, got %v", "val", m[nil])
+		}
+		next, err := r.ReadReply()
+		if err != nil || next != "NEXT" {
+			t.Fatalf("expected NEXT, got %v (err: %v)", next, err)
+		}
+	})
+
+	t.Run("map_values_and_slice_elements", func(t *testing.T) {
+		mapInput := "%3\r\n+null\r\n_\r\n+serr\r\n-redis: nil\r\n+berr\r\n!10\r\nredis: nil\r\n+NEXT\r\n"
+		rMap := proto.NewReader(strings.NewReader(mapInput))
+		mapReply, err := rMap.ReadReply()
+		if err != nil {
+			t.Fatalf("ReadReply (map): %v", err)
+		}
+		m, ok := mapReply.(map[interface{}]interface{})
+		if !ok {
+			t.Fatalf("expected map[interface{}]interface{}, got %T", mapReply)
+		}
+		if len(m) != 3 {
+			t.Fatalf("expected len 3, got %d", len(m))
+		}
+		if m["null"] != nil {
+			t.Fatalf("expected m[\"null\"] == nil, got %v", m["null"])
+		}
+		if m["serr"] != proto.RedisError("redis: nil") {
+			t.Fatalf("expected m[\"serr\"] == proto.RedisError(\"redis: nil\"), got %v", m["serr"])
+		}
+		if m["berr"] != proto.RedisError("redis: nil") {
+			t.Fatalf("expected m[\"berr\"] == proto.RedisError(\"redis: nil\"), got %v", m["berr"])
+		}
+		nextMap, err := rMap.ReadReply()
+		if err != nil || nextMap != "NEXT" {
+			t.Fatalf("expected NEXT, got %v (err: %v)", nextMap, err)
+		}
+
+		sliceInput := "*3\r\n_\r\n-redis: nil\r\n!10\r\nredis: nil\r\n+NEXT\r\n"
+		rSlice := proto.NewReader(strings.NewReader(sliceInput))
+		sliceReply, err := rSlice.ReadReply()
+		if err != nil {
+			t.Fatalf("ReadReply (slice): %v", err)
+		}
+		elems, ok := sliceReply.([]interface{})
+		if !ok {
+			t.Fatalf("expected []interface{}, got %T", sliceReply)
+		}
+		if len(elems) != 3 {
+			t.Fatalf("expected len 3, got %d", len(elems))
+		}
+		if elems[0] != nil {
+			t.Fatalf("expected elems[0] == nil, got %v", elems[0])
+		}
+		if elems[1] != proto.RedisError("redis: nil") {
+			t.Fatalf("expected elems[1] == proto.RedisError(\"redis: nil\"), got %v", elems[1])
+		}
+		if elems[2] != proto.RedisError("redis: nil") {
+			t.Fatalf("expected elems[2] == proto.RedisError(\"redis: nil\"), got %v", elems[2])
+		}
+		nextSlice, err := rSlice.ReadReply()
+		if err != nil || nextSlice != "NEXT" {
+			t.Fatalf("expected NEXT, got %v (err: %v)", nextSlice, err)
+		}
+	})
+}
+
+func TestReader_ReadReply_TopLevelNilValues(t *testing.T) {
+	// ReadReply historically returns the decoder's zero value for -1
+	// lengths handled by replyLen, even when the error is Nil.
+	for _, tc := range []struct {
+		frame string
+		want  any
+	}{
+		{"_", nil}, {"$-1", nil}, {"*-1", nil}, {"!-1", nil},
+		{"%-1", map[interface{}]interface{}(nil)},
+		{"~-1", []interface{}(nil)}, {">-1", []interface{}(nil)}, {"=-1", ""},
+		{"-redis: nil", nil}, {"!10\r\nredis: nil", nil},
+	} {
+		t.Run(tc.frame, func(t *testing.T) {
+			r := proto.NewReader(strings.NewReader(tc.frame + "\r\n+NEXT\r\n"))
+			got, err := r.ReadReply()
+			if err != proto.Nil || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("ReadReply() = (%#v, %v), want (%#v, proto.Nil)", got, err, tc.want)
+			}
+			if next, err := r.ReadReply(); err != nil || next != "NEXT" {
+				t.Fatalf("next reply = (%v, %v), want (NEXT, nil)", next, err)
+			}
+		})
 	}
 }
