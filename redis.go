@@ -1713,6 +1713,20 @@ func (c *baseClient) releaseConnToPool(ctx context.Context, p pool.Pooler, cn *p
 	p.Put(ctx, cn)
 }
 
+// closeOnReadOnly marks cn for removal when a command of a batch is refused
+// with READONLY, as isBadConn does for a single command (#790). The error the
+// batch is released with does not show it: that is the error of the first
+// command, or EXECABORT for a transaction, or nil in a cluster.
+func (c *baseClient) closeOnReadOnly(cn *pool.Conn, err error) {
+	if err == nil || err == Nil || !isReadOnlyError(err) {
+		return
+	}
+	if _, ok := c.connPool.(*pool.SingleConnPool); ok {
+		return // OnConnect decides whether the new connection is usable
+	}
+	cn.MarkCloseOnPut(err.Error())
+}
+
 // defaultContextTimeoutDrainTimeout is the drain budget when
 // Options.ContextTimeoutDrainTimeout is unset.
 const defaultContextTimeoutDrainTimeout = 100 * time.Millisecond
@@ -3189,6 +3203,7 @@ func (c *baseClient) pipelineReadCmdsWithFlags(ctx context.Context, cn *pool.Con
 			setCmdsErr(cmds[i+1:], err)
 			return wrapServingEndpoint(cn, err)
 		}
+		c.closeOnReadOnly(cn, err)
 	}
 	// Retry errors like "LOADING redis is loading the dataset in memory".
 	// rawErr: this runs on the execution path; never await here (an async
@@ -3296,6 +3311,7 @@ func (c *baseClient) txPipelineReadQueued(ctx context.Context, cn *pool.Conn, rd
 			if !isRedisError(err) {
 				return err
 			}
+			c.closeOnReadOnly(cn, err)
 		}
 	}
 
