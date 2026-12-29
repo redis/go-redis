@@ -32,6 +32,17 @@ var _ = Describe("AppendArg", func() {
 		Entry("", "foo-123_BAR", "foo-123_BAR"),
 		Entry("", "foo\nbar", "666f6f0a626172"),
 		Entry("", "\000", "00"),
+		// Printable non-ASCII text stays readable.
+		Entry("", "ключ:значение", "ключ:значение"),
+		Entry("", "Oʻzbekiston", "Oʻzbekiston"),
+		Entry("", "café 日本語", "café 日本語"),
+		Entry("", "a\ufffdb", "a\ufffdb"),
+		// Non-printable runes and invalid UTF-8 are hex-encoded.
+		Entry("", "ключ\000", "d0bad0bbd18ed18700"),
+		Entry("", "a\u200eb", "61e2808e62"),
+		Entry("", "a\u00a0b", "61c2a062"),
+		Entry("", "caf\xe9", "636166e9"),
+		Entry("", "\xff\xfe", "fffe"),
 	)
 })
 
