@@ -2,7 +2,9 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -151,4 +153,48 @@ func TestLatencyHistoryCmd_readReply(t *testing.T) {
 			t.Error("short sample accepted")
 		}
 	})
+}
+
+func TestDurationCmdRange(t *testing.T) {
+	for _, tt := range []struct {
+		precision time.Duration
+		reply     string
+		want      time.Duration
+		overflow  bool
+	}{
+		{time.Second, "253402300799", 0, true},
+		{time.Millisecond, "253402300799000", 0, true},
+		{time.Second, "9223372036", 9223372036 * time.Second, false},
+		{time.Millisecond, "9223372036854", 9223372036854 * time.Millisecond, false},
+		{time.Second, "-1", -1, false},
+		{time.Millisecond, "-2", -2, false},
+	} {
+		t.Run(tt.reply, func(t *testing.T) {
+			cmd := NewDurationCmd(context.Background(), tt.precision)
+			err := cmd.readReply(proto.NewReader(strings.NewReader(":" + tt.reply + "\r\n")))
+			if tt.overflow {
+				if !errors.Is(err, strconv.ErrRange) {
+					t.Fatalf("got %v, %v; want range error", cmd.Val(), err)
+				}
+			} else if err != nil || cmd.Val() != tt.want {
+				t.Fatalf("got %v, %v; want %v, nil", cmd.Val(), err, tt.want)
+			}
+		})
+	}
+}
+
+func TestDurationOverflowKeepsNextPipelineReply(t *testing.T) {
+	client := NewClient(&Options{Addr: "127.0.0.1:1", Protocol: 2})
+	defer client.Close()
+	ctx := context.Background()
+	expiry := NewDurationCmd(ctx, time.Second, "expiretime", "distant")
+	incr := NewIntCmd(ctx, "incr", "counter")
+	rd := proto.NewReader(strings.NewReader(":253402300799\r\n:42\r\n"))
+	err := client.baseClient.pipelineReadCmds(ctx, pushInjectionConn(t), rd, []Cmder{expiry, incr})
+	if !errors.Is(err, strconv.ErrRange) || !errors.Is(expiry.Err(), strconv.ErrRange) {
+		t.Fatalf("expected range error, got batch %v, expiry %v", err, expiry.Err())
+	}
+	if n, err := incr.Result(); err != nil || n != 42 {
+		t.Fatalf("incr = %d, %v; want 42, nil", n, err)
+	}
 }
