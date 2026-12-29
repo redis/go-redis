@@ -154,40 +154,34 @@ func ScanSlice(data []string, slice any) error {
 		return fmt.Errorf("redis: ScanSlice(non-slice %T)", slice)
 	}
 
-	next := makeSliceNextElemFunc(v)
+	elemType := v.Type().Elem()
+	isPtr := elemType.Kind() == reflect.Pointer
 	for i, s := range data {
-		elem := next()
+		if v.Len() == v.Cap() {
+			grow := 1
+			// Use the known remainder once some values have been scanned,
+			// but bound the hint because a later conversion may fail.
+			if i >= 8 {
+				maxGrow := 1024
+				if size := elemType.Size(); size > 64 {
+					maxGrow = int(max(1, (64<<10)/size))
+				}
+				grow = min(len(data)-i, maxGrow)
+			}
+			v.Grow(grow)
+		}
+		v.SetLen(v.Len() + 1)
+		elem := v.Index(v.Len() - 1)
+		if isPtr {
+			if elem.IsNil() {
+				elem.Set(reflect.New(elemType.Elem()))
+			}
+			elem = elem.Elem()
+		}
 		if err := Scan(util.StringToBytes(s), elem.Addr().Interface()); err != nil {
-			err = fmt.Errorf("redis: ScanSlice index=%d value=%q failed: %w", i, s, err)
-			return err
+			return fmt.Errorf("redis: ScanSlice index=%d value=%q failed: %w", i, s, err)
 		}
 	}
 
 	return nil
-}
-
-func makeSliceNextElemFunc(v reflect.Value) func() reflect.Value {
-	elemType := v.Type().Elem()
-
-	next := func() reflect.Value {
-		if v.Len() == v.Cap() {
-			v.Grow(1)
-		}
-
-		v.SetLen(v.Len() + 1)
-		return v.Index(v.Len() - 1)
-	}
-
-	if elemType.Kind() == reflect.Pointer {
-		elemType = elemType.Elem()
-		return func() reflect.Value {
-			elem := next()
-			if elem.IsNil() {
-				elem.Set(reflect.New(elemType))
-			}
-			return elem.Elem()
-		}
-	}
-
-	return next
 }
