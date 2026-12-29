@@ -2094,6 +2094,7 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 					// advances past it now. Per-caller ordering is NOT promised across this
 					// divert (same exception as the blocking-command divert).
 					if e != nil {
+						fd.client.closeOnReadOnly(cn, e) // applies when the session returns the conn
 						moved, ask, _ := isMovedError(e)
 						// Cluster full-duplex redirect: a MOVED/ASK is followable for EVERY
 						// command, including NoRetry ones (e.g. GetToBuffer, RawWriteTo). NoRetry

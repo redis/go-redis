@@ -3741,6 +3741,7 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 			node.MarkAsFailing()
 		}
 		c.reloadOnTransportError(err)
+		node.Client.closeOnReadOnly(cn, err)
 
 		if !isRedisError(err) {
 			if shouldRetry(err, true) && !cmdsContainNoRetry(cmds) {
@@ -4317,6 +4318,7 @@ func (c *ClusterClient) readTxPipelineReplies(
 		}
 		// Non-redirect command error (e.g. wrong arity) dirties the tx.
 		cmd.SetErr(err)
+		node.Client.closeOnReadOnly(cn, err)
 		if firstFatal == nil {
 			firstFatal = err
 		}
