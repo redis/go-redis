@@ -87,13 +87,19 @@ func generateConnID() uint64 {
 //   - Handoff. SetRelaxedTimeoutWithDeadline sets a deadline that expires the
 //     window. Handoff never calls Clear.
 //
-// count is the number of current holders. A deadline window holds one slot only,
-// even after re-arms, because there is one deadlineNs.
+// holders is the number of active notification holders (Set/ClearRelaxedTimeout).
+// hasDeadline tracks the single handoff deadline holder (SetRelaxedTimeoutWithDeadline /
+// expireRelaxedTimeout), even across re-arms, because there is one deadlineNs.
+// Keeping the two holder classes separate prevents an unpaired ClearRelaxedTimeout
+// (such as a broadcast SMIGRATED on a freshly handed-off connection) from decrementing
+// the deadline holder or letting a later deadline expiry clear an active notification.
+// Invariant: a non-nil snapshot always has holders > 0 || hasDeadline.
 type relaxedState struct {
-	readNs     int64 // relaxed read timeout, nanoseconds
-	writeNs    int64 // relaxed write timeout, nanoseconds
-	deadlineNs int64 // auto-expiry, unix nanos; 0 = no deadline
-	count      int32 // number of holders; the window clears when count reaches 0
+	readNs      int64 // relaxed read timeout, nanoseconds
+	writeNs     int64 // relaxed write timeout, nanoseconds
+	deadlineNs  int64 // auto-expiry, unix nanos (valid when hasDeadline is true)
+	holders     int32 // active SetRelaxedTimeout holders
+	hasDeadline bool  // active SetRelaxedTimeoutWithDeadline holder
 }
 
 type Conn struct {
@@ -175,7 +181,8 @@ type Conn struct {
 
 	// relaxed holds the relaxed-timeout window for maintenance notifications
 	// (migrations and failovers). One atomic pointer publishes the whole window: the
-	// read timeout, the write timeout, the optional deadline, and the holder count.
+	// read timeout, the write timeout, the optional handoff deadline flag/timestamp,
+	// and the notification holder count.
 	// A reader always gets a consistent snapshot. A reader never sees a half-updated
 	// window, such as a new deadline with old timeouts. nil means no relaxation. The
 	// mutators (SetRelaxedTimeout, SetRelaxedTimeoutWithDeadline,
@@ -605,7 +612,7 @@ func (cn *Conn) SetRelaxedTimeout(readTimeout, writeTimeout time.Duration) {
 		}
 		next.readNs = int64(readTimeout)
 		next.writeNs = int64(writeTimeout)
-		next.count++
+		next.holders++
 		if cn.relaxed.CompareAndSwap(cur, &next) {
 			return
 		}
@@ -614,10 +621,9 @@ func (cn *Conn) SetRelaxedTimeout(readTimeout, writeTimeout time.Duration) {
 
 // SetRelaxedTimeoutWithDeadline sets the relaxed timeouts and a deadline. After
 // the deadline the window reverts on its own, because handoff never calls Clear.
-// Only the first deadline window takes a holder slot. An overlapping handoff
-// re-arms the window: it replaces the deadline in place and does not add a holder.
-// So the later expiry removes exactly one holder and the window clears. The
-// connection does not stay relaxed forever. This method is lock-free.
+// Only one deadline holder is tracked, even across overlapping handoff re-arms,
+// so the later expiry clears the deadline holder without leaking a relaxed window.
+// This method is lock-free.
 func (cn *Conn) SetRelaxedTimeoutWithDeadline(readTimeout, writeTimeout time.Duration, deadline time.Time) {
 	deadlineNs := deadline.UnixNano()
 	for {
@@ -628,36 +634,31 @@ func (cn *Conn) SetRelaxedTimeoutWithDeadline(readTimeout, writeTimeout time.Dur
 		}
 		next.readNs = int64(readTimeout)
 		next.writeNs = int64(writeTimeout)
-		if next.deadlineNs == 0 {
-			// There is no deadline holder yet. Take one. A re-arm already has a
-			// deadline set, so it replaces the deadline and does not add a holder.
-			next.count++
-		}
 		next.deadlineNs = deadlineNs
+		next.hasDeadline = true
 		if cn.relaxed.CompareAndSwap(cur, &next) {
 			return
 		}
 	}
 }
 
-// ClearRelaxedTimeout removes one holder that SetRelaxedTimeout added. When the
-// last holder is gone and no unexpired deadline remains, it drops the whole
-// window. The count has a lower bound of zero. So a second clear, or a clear after
-// a deadline expiry already emptied the window, does nothing and cannot block a
-// later relaxation. This method is lock-free.
+// ClearRelaxedTimeout removes one holder that SetRelaxedTimeout added. It never
+// removes a handoff deadline holder. When the last notification holder is gone
+// and no unexpired deadline remains, it drops the whole window. This method is
+// lock-free.
 func (cn *Conn) ClearRelaxedTimeout() {
 	for {
 		cur := cn.relaxed.Load()
-		if cur == nil || cur.count <= 0 {
-			return // already cleared (for example, by a deadline expiry)
+		if cur == nil || cur.holders <= 0 {
+			return // no notification holder to clear
 		}
 		next := *cur
-		next.count--
-		// Keep the deadline gate. After an explicit clear the window can still hold
-		// the relaxed timeouts until the safety deadline. Drop the window only when
-		// the last holder leaves and the deadline is unset or already past.
+		next.holders--
+		// Keep an unexpired handoff deadline window intact. Drop the whole
+		// window once the last notification holder leaves and no active
+		// deadline remains.
 		newPtr := &next
-		if next.count <= 0 && (next.deadlineNs == 0 || time.Now().UnixNano() >= next.deadlineNs) {
+		if next.holders <= 0 && (!next.hasDeadline || time.Now().UnixNano() >= next.deadlineNs) {
 			newPtr = nil
 		}
 		if cn.relaxed.CompareAndSwap(cur, newPtr) {
@@ -667,27 +668,24 @@ func (cn *Conn) ClearRelaxedTimeout() {
 }
 
 // expireRelaxedTimeout removes the deadline holder after the deadline passes.
-// getEffective* calls it when a read finds the deadline expired. The
-// compare-and-swap checks that the current snapshot still holds THIS deadline. A
-// concurrent SetRelaxedTimeout* can install a newer window; then this expiry is
-// stale and does nothing. It removes only the deadline holder (count minus one).
-// A notification holder on the same connection stays active. The window clears in
-// full only when the deadline holder was the last holder. One snapshot publishes
-// the whole window, so a reader never sees a half-cleared state.
+// getEffective* and HasRelaxedTimeout call it when a read finds the deadline
+// expired. The compare-and-swap checks that the current snapshot still holds
+// THIS deadline. A concurrent SetRelaxedTimeoutWithDeadline can install a newer
+// window; then this expiry is stale and does nothing. It removes only the
+// deadline holder, keeping any active notification holders intact. One snapshot
+// publishes the whole window, so a reader never sees a half-cleared state.
 func (cn *Conn) expireRelaxedTimeout(deadlineNs int64) {
 	for {
 		cur := cn.relaxed.Load()
-		if cur == nil || cur.deadlineNs != deadlineNs {
+		if cur == nil || !cur.hasDeadline || cur.deadlineNs != deadlineNs {
 			// Already cleared, or replaced by a newer window: stale expiry.
 			return
 		}
 		next := *cur
+		next.hasDeadline = false
 		next.deadlineNs = 0
-		if next.count > 0 {
-			next.count--
-		}
 		newPtr := &next
-		if next.count <= 0 {
+		if next.holders <= 0 {
 			newPtr = nil
 		}
 		if cn.relaxed.CompareAndSwap(cur, newPtr) {
@@ -708,10 +706,10 @@ func (cn *Conn) expireRelaxedTimeout(deadlineNs int64) {
 // per-holder timeout follow-up.
 func (cn *Conn) HasRelaxedTimeout() bool {
 	cur := cn.relaxed.Load()
-	if cur == nil || cur.count <= 0 || (cur.readNs <= 0 && cur.writeNs <= 0) {
+	if cur == nil || (cur.readNs <= 0 && cur.writeNs <= 0) {
 		return false
 	}
-	if cur.deadlineNs == 0 || time.Now().UnixNano() < cur.deadlineNs {
+	if !cur.hasDeadline || time.Now().UnixNano() < cur.deadlineNs {
 		return true
 	}
 	// The deadline passed. Remove the deadline holder, then re-read: a notification
@@ -719,10 +717,10 @@ func (cn *Conn) HasRelaxedTimeout() bool {
 	// getEffectiveReadTimeout.
 	cn.expireRelaxedTimeout(cur.deadlineNs)
 	s := cn.relaxed.Load()
-	if s == nil || s.count <= 0 || (s.readNs <= 0 && s.writeNs <= 0) {
+	if s == nil || (s.readNs <= 0 && s.writeNs <= 0) {
 		return false
 	}
-	return s.deadlineNs == 0 || time.Now().UnixNano() < s.deadlineNs
+	return !s.hasDeadline || time.Now().UnixNano() < s.deadlineNs
 }
 
 // EffectiveReadTimeout reports the read timeout that a read on this connection
@@ -758,7 +756,7 @@ func (cn *Conn) getEffectiveReadTimeout(normalTimeout time.Duration) time.Durati
 	if cur == nil || cur.readNs <= 0 {
 		return normalTimeout
 	}
-	if cur.deadlineNs == 0 {
+	if !cur.hasDeadline {
 		return time.Duration(cur.readNs)
 	}
 	// Use the cached time to avoid an expensive system call. Up to 50 ms of
@@ -770,7 +768,7 @@ func (cn *Conn) getEffectiveReadTimeout(normalTimeout time.Duration) time.Durati
 	// A notification holder can still be active with no deadline. Use its relaxed
 	// timeout. Do not end this call early with normalTimeout.
 	cn.expireRelaxedTimeout(cur.deadlineNs)
-	if s := cn.relaxed.Load(); s != nil && s.readNs > 0 && (s.deadlineNs == 0 || getCachedTimeNs() < s.deadlineNs) {
+	if s := cn.relaxed.Load(); s != nil && s.readNs > 0 && (!s.hasDeadline || getCachedTimeNs() < s.deadlineNs) {
 		return time.Duration(s.readNs)
 	}
 	return normalTimeout
@@ -782,14 +780,14 @@ func (cn *Conn) getEffectiveWriteTimeout(normalTimeout time.Duration) time.Durat
 	if cur == nil || cur.writeNs <= 0 {
 		return normalTimeout
 	}
-	if cur.deadlineNs == 0 {
+	if !cur.hasDeadline {
 		return time.Duration(cur.writeNs)
 	}
 	if getCachedTimeNs() < cur.deadlineNs {
 		return time.Duration(cur.writeNs)
 	}
 	cn.expireRelaxedTimeout(cur.deadlineNs)
-	if s := cn.relaxed.Load(); s != nil && s.writeNs > 0 && (s.deadlineNs == 0 || getCachedTimeNs() < s.deadlineNs) {
+	if s := cn.relaxed.Load(); s != nil && s.writeNs > 0 && (!s.hasDeadline || getCachedTimeNs() < s.deadlineNs) {
 		return time.Duration(s.writeNs)
 	}
 	return normalTimeout
