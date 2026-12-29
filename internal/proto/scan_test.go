@@ -161,7 +161,7 @@ var _ = Describe("ScanSlice copy semantics", func() {
 	})
 })
 
-// makeSliceNextElemFunc extends the destination in place when it already has
+// ScanSlice extends the destination in place when it already has
 // spare capacity, and reuses non-nil pointer elements found in that capacity
 // rather than allocating new ones. These specs cover that branch: scanning
 // twice into the same backing array, which the benchmarks exercise but never
@@ -267,7 +267,7 @@ func benchNumbers(n int) []string {
 var benchElemSizes = []int{8, 64, 512}
 
 // The destination slices below are allocated once and reset to zero length
-// between iterations, so makeSliceNextElemFunc reuses the existing capacity.
+// between iterations, so ScanSlice reuses the existing capacity.
 // That keeps slice growth out of the measurement and leaves the per-element
 // string -> []byte conversion inside Scan as the dominant cost.
 
@@ -381,7 +381,7 @@ func BenchmarkScanSliceBinaryUnmarshaler(b *testing.B) {
 }
 
 // BenchmarkScanSlicePtr covers pointer element types where the capacity already
-// holds non-nil pointers: makeSliceNextElemFunc reuses them, so reflect.New
+// holds non-nil pointers: ScanSlice reuses them, so reflect.New
 // never runs and the refill should allocate nothing beyond json.Unmarshal.
 func BenchmarkScanSlicePtr(b *testing.B) {
 	data := benchJSON(benchScanSliceElems)
@@ -429,5 +429,99 @@ func BenchmarkScanSliceGrow(b *testing.B) {
 		if err := proto.ScanSlice(data, &dst); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestScanSliceGrowthPreservesAppend(t *testing.T) {
+	type numbers []int64
+	dst := make(numbers, 1, 3)
+	dst[0] = -1
+	original := dst[:cap(dst)]
+	data := benchNumbers(1024)
+	if err := proto.ScanSlice(data, &dst); err != nil {
+		t.Fatal(err)
+	}
+	if len(dst) != len(data)+1 || dst[0] != -1 {
+		t.Fatalf("unexpected length or prefix: %d, %d", len(dst), dst[0])
+	}
+	for i, s := range data {
+		if strconv.FormatInt(dst[i+1], 10) != s {
+			t.Fatalf("index %d: got %d, want %s", i, dst[i+1], s)
+		}
+	}
+	// Existing spare capacity is consumed before the destination grows.
+	if original[1] != dst[1] || original[2] != dst[2] {
+		t.Fatalf("existing backing array not used: %v", original)
+	}
+}
+
+func TestScanSliceGrowthPreservesPointers(t *testing.T) {
+	dst := make([]*int64, 0, 16)
+	var reused int64
+	dst[:cap(dst)][0] = &reused
+	data := benchNumbers(1024)
+	if err := proto.ScanSlice(data, &dst); err != nil {
+		t.Fatal(err)
+	}
+	if len(dst) != len(data) || dst[0] != &reused {
+		t.Fatal("destination did not preserve the reused pointer")
+	}
+	for i, s := range data {
+		if dst[i] == nil || strconv.FormatInt(*dst[i], 10) != s {
+			t.Fatalf("index %d: got %v, want %s", i, dst[i], s)
+		}
+	}
+}
+
+func TestScanSliceGrowthPreservesPartialError(t *testing.T) {
+	for _, failAt := range []int{0, 7, 9, 100, 1023} {
+		t.Run(strconv.Itoa(failAt), func(t *testing.T) {
+			data := benchNumbers(1024)
+			data[failAt] = "invalid"
+			dst := []int64{-1}
+			err := proto.ScanSlice(data, &dst)
+			if !errors.Is(err, strconv.ErrSyntax) || !strings.Contains(err.Error(), "index="+strconv.Itoa(failAt)+" ") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			// The current behavior retains the attempted (failed) element,
+			// but does not extend the slice for unattempted values.
+			if len(dst) != failAt+2 || dst[0] != -1 || dst[len(dst)-1] != 0 {
+				t.Fatalf("unexpected length or endpoints: %d, %d, %d", len(dst), dst[0], dst[len(dst)-1])
+			}
+			for i, s := range data[:failAt] {
+				if strconv.FormatInt(dst[i+1], 10) != s {
+					t.Fatalf("index %d: got %d, want %s", i, dst[i+1], s)
+				}
+			}
+		})
+	}
+}
+
+func TestScanSliceEmptyPreservesDestination(t *testing.T) {
+	var dst []int64
+	if err := proto.ScanSlice(nil, &dst); err != nil || dst != nil {
+		t.Fatalf("empty scan into nil slice: %v, %v", dst, err)
+	}
+	dst = []int64{42}
+	if err := proto.ScanSlice(nil, &dst); err != nil || len(dst) != 1 || dst[0] != 42 {
+		t.Fatalf("empty scan into existing slice: %v, %v", dst, err)
+	}
+	if err := proto.ScanSlice(nil, (*[]int64)(nil)); err == nil {
+		t.Fatal("expected nil destination pointer to fail")
+	}
+}
+
+func BenchmarkScanSliceInt64Grow(b *testing.B) {
+	for _, n := range []int{8, 64, 1024, 16384} {
+		b.Run("count="+strconv.Itoa(n), func(b *testing.B) {
+			data := benchNumbers(n)
+			b.ReportAllocs()
+			for b.Loop() {
+				var dst []int64
+				if err := proto.ScanSlice(data, &dst); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
