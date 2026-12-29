@@ -436,16 +436,23 @@ func (c *ringSharding) newRingShards(
 ) (shards *ringShards, created, unused []*ringShard) {
 	shards = &ringShards{m: make(map[string]*ringShard, len(addrs))}
 
-	// Several shard names may share one address, so keep every existing
-	// shard per address instead of only the last one.
+	// Preserve clients for unchanged names before reusing by address: several
+	// names may share an address but have different connection and health state.
 	reusable := make(map[string][]*ringShard) // indexed by addr
 	if existing != nil {
-		for _, shard := range existing.list {
-			reusable[shard.addr] = append(reusable[shard.addr], shard)
+		for name, shard := range existing.m {
+			if addr, ok := addrs[name]; ok && addr == shard.addr {
+				shards.m[name] = shard
+			} else {
+				reusable[shard.addr] = append(reusable[shard.addr], shard)
+			}
 		}
 	}
 
 	for name, addr := range addrs {
+		if _, ok := shards.m[name]; ok {
+			continue
+		}
 		if list := reusable[addr]; len(list) > 0 {
 			shards.m[name] = list[len(list)-1]
 			reusable[addr] = list[:len(list)-1]

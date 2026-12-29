@@ -951,6 +951,103 @@ func TestRingShardsCleanup(t *testing.T) {
 		ring.Close()
 		closeCounter.expect(map[string]int{ringShard1Addr: 2})
 	})
+
+	t.Run("preserves names before reusing addresses", func(t *testing.T) {
+		created, closed := newTestCounter(t), newTestCounter(t)
+		ring := NewRing(&RingOptions{
+			Addrs: map[string]string{
+				"keep": ringShard1Addr, "rename": ringShard1Addr, "change": ringShard2Addr,
+			},
+			HeartbeatFrequency: time.Hour,
+			NewClient: func(opt *Options) *Client {
+				created.increment(opt.Addr)
+				client := NewClient(opt)
+				client.baseClient.onClose.register(testOnCloseHookID, func() error {
+					closed.increment(opt.Addr)
+					return nil
+				})
+				return client
+			},
+		})
+		defer ring.Close()
+		get := func(name string) *ringShard {
+			t.Helper()
+			shard, err := ring.sharding.GetByName(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return shard
+		}
+		keep, renamed, changed := get("keep"), get("rename"), get("change")
+		addrs := map[string]string{
+			"keep": ringShard1Addr, "renamed": ringShard1Addr, "change": "shard3.test",
+		}
+		ring.SetAddrs(addrs)
+		replacement := get("change")
+		if get("keep") != keep || get("renamed") != renamed || replacement == changed {
+			t.Fatal("SetAddrs did not preserve matching names and reuse the renamed shard")
+		}
+		ring.SetAddrs(addrs)
+		if get("keep") != keep || get("renamed") != renamed || get("change") != replacement {
+			t.Fatal("SetAddrs changed clients for unchanged names and addresses")
+		}
+		created.expect(map[string]int{ringShard1Addr: 2, ringShard2Addr: 1, "shard3.test": 1})
+		closed.expect(map[string]int{ringShard2Addr: 1})
+		if err := ring.Close(); err != nil {
+			t.Fatal(err)
+		}
+		closed.expect(map[string]int{ringShard1Addr: 2, ringShard2Addr: 1, "shard3.test": 1})
+	})
+}
+
+//------------------------------------------------------------------------------
+
+func TestRingDuplicateAddressRetainsHealthyShard(t *testing.T) {
+	var closed []*Client
+	ring := NewRing(&RingOptions{
+		Addrs:              map[string]string{"first": "shared:6379", "second": "shared:6379"},
+		HeartbeatFrequency: time.Hour,
+		NewClient: func(opt *Options) *Client {
+			client := NewClient(opt)
+			client.baseClient.onClose.register(testOnCloseHookID, func() error { closed = append(closed, client); return nil })
+			return client
+		},
+	})
+	defer ring.Close()
+
+	// The old address-only lookup selected the last shard in this list. Mark
+	// that client down and retain the other name to exercise the bad ordering.
+	list := ring.sharding.List()
+	bad := list[len(list)-1]
+	first, err := ring.sharding.GetByName("first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keep := "first"
+	if first == bad {
+		keep = "second"
+	}
+	healthy, err := ring.sharding.GetByName(keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		bad.Vote(false)
+	}
+	ring.sharding.mu.Lock()
+	ring.sharding.rebalanceLocked()
+	ring.sharding.mu.Unlock()
+	before, err := ring.GetShardClientForKey("key")
+	if err != nil || before != healthy.Client {
+		t.Fatalf("before SetAddrs: client=%p, healthy=%p, err=%v", before, healthy.Client, err)
+	}
+	ring.SetAddrs(map[string]string{keep: "shared:6379"})
+	after, err := ring.GetShardClientForKey("key")
+	removedClosed := len(closed) == 1 && closed[0] == bad.Client
+	if err != nil || after != healthy.Client || !removedClosed {
+		t.Fatalf("after SetAddrs: client=%p, healthy=%p, removed closed=%v, err=%v",
+			after, healthy.Client, removedClosed, err)
+	}
 }
 
 //------------------------------------------------------------------------------
