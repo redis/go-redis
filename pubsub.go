@@ -607,14 +607,33 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 
 	for {
 
+		// midReply is set when a read times out after consuming part of a
+		// reply, leaving the reader off a frame boundary.
+		var midReply bool
+
 		err = cn.WithReader(ctx, timeout, func(rd *proto.Reader) error {
+			// Bytes the reader has taken from the socket and its buffer. A
+			// reply already half-buffered from an earlier packet is tracked
+			// too, which cn.BytesRead() alone (socket only) would miss.
+			consumed := func() uint64 { return cn.BytesRead() - uint64(rd.Buffered()) }
+			before := consumed()
 			// To be sure there are no buffered push notifications, we process them before reading the reply
-			if err := c.processPendingPushNotificationWithReader(ctx, cn, rd); err != nil {
+			if perr := c.processPendingPushNotificationWithReader(ctx, cn, rd); perr != nil {
 				// Log the error but don't fail the command execution
 				// Push notification processing errors shouldn't break normal Redis operations
-				internal.Logger.Printf(ctx, "push: conn[%d] error processing pending notifications before reading reply: %v", cn.GetID(), err)
+				internal.Logger.Printf(ctx, "push: conn[%d] error processing pending notifications before reading reply: %v", cn.GetID(), perr)
+				if consumed() != before {
+					// A push frame was left half-read: the reader is desynced.
+					midReply = true
+					return perr
+				}
 			}
-			return cmd.readReply(rd)
+			atBoundary := consumed()
+			rerr := cmd.readReply(rd)
+			if rerr != nil && consumed() != atBoundary {
+				midReply = true
+			}
+			return rerr
 		})
 		if err != nil {
 			c.mu.Lock()
@@ -644,7 +663,11 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 				}
 				c.mu.Unlock()
 			}
-			c.releaseConnWithLock(ctx, cn, err, timeout > 0)
+			// Tolerate a receive timeout (keep the connection) only on a frame
+			// boundary. A timeout mid-reply leaves leftover bytes that the next
+			// read would parse as a fresh reply, so retire the connection and
+			// let PubSub reconnect and resubscribe. See #1702.
+			c.releaseConnWithLock(ctx, cn, err, timeout > 0 && !midReply)
 			return nil, err
 		}
 
