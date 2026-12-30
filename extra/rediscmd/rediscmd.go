@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -288,10 +290,27 @@ func appendUTF8String(dst []byte, src []byte) []byte {
 }
 
 func isSimple(b []byte) bool {
-	for _, c := range b {
+	for i, c := range b {
+		if c >= utf8.RuneSelf {
+			return isPrintableUTF8(b[i:])
+		}
 		if !isSimpleByte(c) {
 			return false
 		}
+	}
+	return true
+}
+
+// isPrintableUTF8 reports whether b is valid UTF-8 made of printable
+// characters only, so that text in any script stays readable and binary data
+// is still hex-encoded.
+func isPrintableUTF8(b []byte) bool {
+	for len(b) > 0 {
+		r, size := utf8.DecodeRune(b)
+		if (r == utf8.RuneError && size == 1) || !unicode.IsPrint(r) {
+			return false
+		}
+		b = b[size:]
 	}
 	return true
 }
