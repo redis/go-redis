@@ -811,7 +811,10 @@ func (opt *Options) init() {
 	if opt.NodeAddress == "" {
 		opt.NodeAddress = opt.Addr
 	}
-	if opt.Protocol < 2 {
+	// Only 2 and 3 exist. Anything else selects the default, 3: a value
+	// above 3 would go out as HELLO 4, get rejected, and silently fall
+	// back to RESP2 with every Protocol == 3 gate switched off.
+	if opt.Protocol != 2 {
 		opt.Protocol = 3
 	}
 	// A duration option is disabled with a value of 0 or less in ParseURL, and

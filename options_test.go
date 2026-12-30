@@ -747,6 +747,7 @@ func TestProtocolOptions(t *testing.T) {
 		1: 3,
 		2: 2,
 		3: 3,
+		4: 3,
 	}
 
 	o := &Options{}
