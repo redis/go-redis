@@ -11,7 +11,6 @@ import (
 	"math/big"
 	"net"
 	"reflect"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -9924,16 +9923,16 @@ func (cmd *InfoCmd) readReply(rd *proto.Reader) error {
 			cmd.val[section] = make(map[string]string)
 		} else if line != "" {
 			if section == "Modules" {
-				moduleRe := regexp.MustCompile(`module:name=(.+?),(.+)$`)
-				kv := moduleRe.FindStringSubmatch(line)
-				if len(kv) == 3 {
-					cmd.val[section][kv[1]] = kv[2]
+				// module:name=<name>,<metadata> can contain more commas in the metadata.
+				_, module, ok := strings.Cut(line, "module:name=")
+				if !ok {
+					continue
 				}
-			} else {
-				kv := strings.SplitN(line, ":", 2)
-				if len(kv) == 2 {
-					cmd.val[section][kv[0]] = kv[1]
+				if name, metadata, ok := strings.Cut(module, ","); ok && name != "" && metadata != "" {
+					cmd.val[section][name] = metadata
 				}
+			} else if key, value, ok := strings.Cut(line, ":"); ok {
+				cmd.val[section][key] = value
 			}
 		}
 	}
