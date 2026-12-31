@@ -802,3 +802,28 @@ func BenchmarkReader_ReadReply_AggregateAboveCap(b *testing.B) {
 		}
 	}
 }
+
+func TestReadRawReplyWriteToShortHeader(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		failAt int
+		want   int64
+	}{
+		{"array header", 1, 1},
+		{"array CRLF", 2, 3},
+		{"nested header", 3, 8},
+		{"nested CRLF", 4, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := proto.NewReader(strings.NewReader("*1\r\n+PONG\r\n"))
+			w := &rawFailWriter{failAt: tc.failAt, shortBy: 1}
+			n, err := r.ReadRawReplyWriteTo(w)
+			if n != tc.want || err != io.ErrShortWrite {
+				t.Fatalf("got (%d, %v), want (%d, %v)", n, err, tc.want, io.ErrShortWrite)
+			}
+			if w.calls != tc.failAt {
+				t.Fatalf("got %d writes, want %d", w.calls, tc.failAt)
+			}
+		})
+	}
+}
