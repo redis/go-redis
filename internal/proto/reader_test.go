@@ -803,23 +803,26 @@ func BenchmarkReader_ReadReply_AggregateAboveCap(b *testing.B) {
 	}
 }
 
-type shortFrameWriter struct {
-	remaining int
-}
-
-func (w *shortFrameWriter) Write(p []byte) (int, error) {
-	n := min(w.remaining, len(p))
-	w.remaining -= n
-	return n, nil
-}
-
 func TestReadRawReplyWriteToShortHeader(t *testing.T) {
-	for _, limit := range []int{1, 3, 6, 10} {
-		t.Run(strconv.Itoa(limit), func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		failAt int
+		want   int64
+	}{
+		{"array header", 1, 1},
+		{"array CRLF", 2, 3},
+		{"nested header", 3, 8},
+		{"nested CRLF", 4, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			r := proto.NewReader(strings.NewReader("*1\r\n+PONG\r\n"))
-			n, err := r.ReadRawReplyWriteTo(&shortFrameWriter{remaining: limit})
-			if n != int64(limit) || err != io.ErrShortWrite {
-				t.Fatalf("got (%d, %v), want (%d, %v)", n, err, limit, io.ErrShortWrite)
+			w := &rawFailWriter{failAt: tc.failAt, shortBy: 1}
+			n, err := r.ReadRawReplyWriteTo(w)
+			if n != tc.want || err != io.ErrShortWrite {
+				t.Fatalf("got (%d, %v), want (%d, %v)", n, err, tc.want, io.ErrShortWrite)
+			}
+			if w.calls != tc.failAt {
+				t.Fatalf("got %d writes, want %d", w.calls, tc.failAt)
 			}
 		})
 	}
