@@ -3,7 +3,11 @@ package redis
 import (
 	"context"
 	"errors"
+	"strconv"
+	"strings"
+	"sync"
 
+	"github.com/redis/go-redis/v9/internal"
 	"github.com/redis/go-redis/v9/internal/pool"
 	"github.com/redis/go-redis/v9/internal/proto"
 )
@@ -38,6 +42,155 @@ type Tx struct {
 	// Tx is not safe for concurrent use (see above), so watchArmed is accessed
 	// only from the goroutine that owns the Tx and needs no synchronization.
 	watchArmed bool
+
+	// redirects is set by ClusterClient.Watch before it runs its callback, and
+	// nil for any other Tx.
+	redirects *txRedirectState
+}
+
+// txRedirectState records what the commands of one ClusterClient.Watch callback
+// did, so that Watch can tell a MOVED sent by Redis from any other callback
+// error, and run the callback again on the new node only when that cannot apply
+// a write twice.
+//
+// ASK is not followed: the importing node accepts the transaction only with
+// ASKING, which Watch does not send.
+type txRedirectState struct {
+	mu sync.Mutex
+	// seen maps the errors that the callback received to the MOVED behind them.
+	seen []txSeenRedirect
+	// notRepeatable is set once the callback sent a command outside MULTI/EXEC
+	// that is not known to be read-only or is marked NoRetry, whatever its reply,
+	// or once EXEC may have run a transaction.
+	notRepeatable bool
+}
+
+type txSeenRedirect struct {
+	reply error // the error the callback received: moved itself, or EXECABORT
+	moved error // the MOVED reply, with the serving endpoint if there is one
+}
+
+// isMovedReply reports whether err is a MOVED reply itself, and not an error that
+// wraps one: a reply is a pointer, so follow can compare it.
+func isMovedReply(err error) bool {
+	_, ok := unwrapServingEndpoint(err).(*proto.MovedError)
+	return ok
+}
+
+// noteCmd records one attempt of a command sent outside MULTI/EXEC. repeatable is
+// the result of repeatableInWatch before the attempt: encoding an argument can
+// change the others. err can carry the serving endpoint.
+func (s *txRedirectState) noteCmd(repeatable bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !repeatable {
+		// Even a MOVED does not prove that it did not run: a script can write and
+		// then return that error, and an earlier attempt can have run.
+		s.notRepeatable = true
+		return
+	}
+	if isMovedReply(err) {
+		s.seen = append(s.seen, txSeenRedirect{reply: unwrapServingEndpoint(err), moved: err})
+	}
+}
+
+func repeatableInWatch(view *commandMetadataView, cmd Cmder) bool {
+	if cmd.NoRetry() || len(cmd.Args()) == 0 {
+		return false
+	}
+	// cmd.Name() selects the metadata, but it can differ from what is sent.
+	name, ok := cmd.Args()[0].(string)
+	if !ok || internal.ToLower(name) != cmd.Name() {
+		return false
+	}
+	switch cmd.Name() {
+	case "watch", "unwatch":
+		return true
+	}
+	meta, ok := routingLookupMeta(view, cmd)
+	return ok && meta.readOnly
+}
+
+// canEndTx reports whether one of the queued commands can end the transaction.
+// Redis then runs the commands after it at once, whatever EXEC returns.
+func canEndTx(cmds []Cmder) bool {
+	for _, cmd := range cmds {
+		if len(cmd.Args()) == 0 {
+			return true
+		}
+		name, ok := cmd.Args()[0].(string)
+		if !ok {
+			return true
+		}
+		switch internal.ToLower(name) {
+		case "discard", "exec", "reset":
+			return true
+		}
+	}
+	return false
+}
+
+// noteTx records one attempt of a transaction. cmds includes MULTI and EXEC.
+// canEnd is the result of canEndTx before the attempt.
+func (s *txRedirectState) noteTx(cn *pool.Conn, cmds []Cmder, canEnd bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if canEnd {
+		s.notRepeatable = true
+		return
+	}
+	execErr := cmds[len(cmds)-1].rawErr()
+	switch {
+	case isMovedReply(execErr):
+		// The slot moved after the commands were queued. EXEC ran nothing.
+		s.seen = append(s.seen, txSeenRedirect{reply: execErr, moved: wrapServingEndpoint(cn, execErr)})
+	case execErr != nil && IsExecAbortError(execErr):
+		// EXEC ran nothing. Follow the redirect only if every rejected command
+		// got MOVED or TRYAGAIN: another error is for the caller to handle.
+		var seen []txSeenRedirect
+		for _, cmd := range cmds[1 : len(cmds)-1] {
+			err := cmd.rawErr()
+			switch {
+			case err == nil || IsExecAbortError(err) || proto.IsTryAgainError(err):
+			case isMovedReply(err):
+				moved := wrapServingEndpoint(cn, err)
+				seen = append(seen, txSeenRedirect{reply: err, moved: moved}, txSeenRedirect{reply: execErr, moved: moved})
+			default:
+				return
+			}
+		}
+		s.seen = append(s.seen, seen...)
+	case execErr == TxFailedErr:
+		// A watched key changed. EXEC ran nothing.
+	default:
+		s.notRepeatable = true
+	}
+}
+
+// follow returns the MOVED to follow after the callback returned fnErr, or nil
+// when fnErr must be returned to the caller. fnErr can wrap the error that the
+// callback received, but not join it with other errors.
+func (s *txRedirectState) follow(fnErr error, slot int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.notRepeatable {
+		return nil
+	}
+	for _, r := range s.seen {
+		// A redirect for another slot means that the callback uses a key outside
+		// the watched slot. Moving to that node cannot help. Without an address,
+		// the client would connect to localhost.
+		fields := strings.Fields(unwrapServingEndpoint(r.moved).Error())
+		if len(fields) != 3 || fields[1] != strconv.Itoa(slot) {
+			continue
+		}
+		for err := fnErr; err != nil; err = errors.Unwrap(err) {
+			if err == r.reply {
+				return r.moved
+			}
+		}
+	}
+	return nil
 }
 
 func (c *Client) newTx() *Tx {
@@ -82,10 +235,71 @@ func (c *Tx) init() {
 
 	c.initHooks(hooks{
 		dial:       c.baseClient.dial,
-		process:    c.baseClient.process,
-		pipeline:   c.baseClient.processPipeline,
-		txPipeline: c.baseClient.processTxPipeline,
+		process:    c.process,
+		pipeline:   c.processPipeline,
+		txPipeline: c.processTxPipeline,
 	})
+}
+
+func (c *Tx) process(ctx context.Context, cmd Cmder) error {
+	s := c.redirects
+	if s == nil {
+		return c.baseClient.process(ctx, cmd)
+	}
+	repeatable := repeatableInWatch(c.metadataView(), cmd)
+	err := c.baseClient.process(ctx, cmd)
+	s.noteCmd(repeatable, err)
+	return err
+}
+
+// clearCmdsErr removes the errors of an earlier attempt or use, which commands
+// without a reply of their own would keep.
+func clearCmdsErr(cmds []Cmder) {
+	for _, cmd := range cmds {
+		cmd.SetErr(nil)
+	}
+}
+
+func (c *Tx) processPipeline(ctx context.Context, cmds []Cmder) error {
+	s := c.redirects
+	if s == nil {
+		return c.baseClient.processPipeline(ctx, cmds)
+	}
+	// Record every attempt: a later one replaces the errors of the commands.
+	attempt := func(ctx context.Context, cn *pool.Conn, cmds []Cmder) (bool, error) {
+		clearCmdsErr(cmds)
+		view, repeatable := c.metadataView(), true
+		for _, cmd := range cmds {
+			repeatable = repeatable && repeatableInWatch(view, cmd)
+		}
+		canRetry, err := c.pipelineProcessCmds(ctx, cn, cmds)
+		for _, cmd := range cmds {
+			s.noteCmd(repeatable, wrapServingEndpoint(cn, cmd.rawErr()))
+		}
+		return canRetry, err
+	}
+	if err := c.generalProcessPipeline(ctx, cmds, attempt, "PIPELINE", c.opt.MaxRetries); err != nil {
+		return err
+	}
+	return cmdsFirstErr(cmds)
+}
+
+func (c *Tx) processTxPipeline(ctx context.Context, cmds []Cmder) error {
+	s := c.redirects
+	if s == nil {
+		return c.baseClient.processTxPipeline(ctx, cmds)
+	}
+	attempt := func(ctx context.Context, cn *pool.Conn, cmds []Cmder) (bool, error) {
+		clearCmdsErr(cmds)
+		canEnd := canEndTx(cmds[1 : len(cmds)-1])
+		canRetry, err := c.txPipelineProcessCmds(ctx, cn, cmds)
+		s.noteTx(cn, cmds, canEnd)
+		return canRetry, err
+	}
+	if err := c.generalProcessPipeline(ctx, cmds, attempt, "MULTI", c.opt.MaxRetries); err != nil {
+		return err
+	}
+	return cmdsFirstErr(cmds)
 }
 
 func (c *Tx) Process(ctx context.Context, cmd Cmder) error {
