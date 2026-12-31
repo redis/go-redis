@@ -99,6 +99,12 @@ type Manager struct {
 	// retired before the pool-level listeners are removed.
 	maintNotificationsConns sync.Map // connID -> *pool.Conn
 
+	// Delayed handoffs armed by a MOVING notification without a new endpoint.
+	// Close stops them and waits for the callbacks that are already running.
+	movingTimersMu sync.Mutex
+	movingTimers   map[*time.Timer]struct{}
+	movingTimersWg sync.WaitGroup
+
 	// Cluster state reload callback for SMIGRATED notifications.
 	// Stored atomically because it is set from the OnNewNode hook while a node
 	// client is being created and read from the SMIGRATED push handler on that
@@ -468,6 +474,11 @@ func (hm *Manager) Close() error {
 		}
 	}
 
+	// Stop the delayed handoffs a MOVING notification armed, and wait for the
+	// callbacks that are already running, so none marks a connection after
+	// Close returns.
+	hm.stopMovingTimers()
+
 	// Clear all active operations
 	hm.activeMovingOps.Range(func(key, value interface{}) bool {
 		hm.activeMovingOps.Delete(key)
@@ -478,6 +489,52 @@ func (hm *Manager) Close() error {
 	hm.activeOperationCount.Store(0)
 
 	return nil
+}
+
+// scheduleMovingTimer runs fn after delay as part of the manager's lifetime,
+// like the handoff worker's retry timers. A timer armed before Close is stopped
+// by it, and a callback that already started is waited for. A manager that is
+// closed does not arm one.
+func (hm *Manager) scheduleMovingTimer(delay time.Duration, fn func()) {
+	hm.movingTimersMu.Lock()
+	if hm.closed.Load() {
+		hm.movingTimersMu.Unlock()
+		return
+	}
+	if hm.movingTimers == nil {
+		hm.movingTimers = make(map[*time.Timer]struct{})
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		hm.movingTimersMu.Lock()
+		if _, ok := hm.movingTimers[timer]; !ok {
+			hm.movingTimersMu.Unlock()
+			return
+		}
+		delete(hm.movingTimers, timer)
+		if hm.closed.Load() {
+			hm.movingTimersMu.Unlock()
+			return
+		}
+		hm.movingTimersWg.Add(1)
+		hm.movingTimersMu.Unlock()
+		defer hm.movingTimersWg.Done()
+		fn()
+	})
+	hm.movingTimers[timer] = struct{}{}
+	hm.movingTimersMu.Unlock()
+}
+
+// stopMovingTimers stops the delayed handoffs armed by MOVING notifications
+// and waits for the callbacks that are already running.
+func (hm *Manager) stopMovingTimers() {
+	hm.movingTimersMu.Lock()
+	for timer := range hm.movingTimers {
+		timer.Stop()
+		delete(hm.movingTimers, timer)
+	}
+	hm.movingTimersMu.Unlock()
+	hm.movingTimersWg.Wait()
 }
 
 // GetState returns current state using atomic counter for lock-free operation.
