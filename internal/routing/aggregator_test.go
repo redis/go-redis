@@ -420,3 +420,36 @@ func TestNumericAggregatorsUnsignedReplies(t *testing.T) {
 		}
 	}
 }
+
+func TestAggLogicalEmptyBatch(t *testing.T) {
+	tests := []struct {
+		desc    string
+		policy  ResponsePolicy
+		wantErr error
+	}{
+		{desc: "and", policy: RespAggLogicalAnd, wantErr: ErrAndAggregation},
+		{desc: "or", policy: RespAggLogicalOr, wantErr: ErrOrAggregation},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.desc+"_BatchAdd", func(t *testing.T) {
+			agg := NewResponseAggregator(tt.policy, "")
+			if err := agg.BatchAdd(nil); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if _, err := agg.Aggregate(); err != tt.wantErr {
+				t.Fatalf("Aggregate error = %v, want %v", err, tt.wantErr)
+			}
+		})
+
+		t.Run(tt.desc+"_BatchSlice", func(t *testing.T) {
+			agg := NewResponseAggregator(tt.policy, "")
+			if err := agg.BatchSlice(nil); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if _, err := agg.Aggregate(); err != tt.wantErr {
+				t.Fatalf("Aggregate error = %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
+}

@@ -458,6 +458,10 @@ func (a *AggLogicalAndAggregator) Add(result interface{}, err error) error {
 }
 
 func (a *AggLogicalAndAggregator) BatchAdd(results map[string]AggregatorResErr) error {
+	if len(results) == 0 {
+		return nil
+	}
+
 	result := true
 
 	for _, res := range results {
@@ -481,6 +485,10 @@ func (a *AggLogicalAndAggregator) AddWithKey(key string, result interface{}, err
 }
 
 func (a *AggLogicalAndAggregator) BatchSlice(results []AggregatorResErr) error {
+	if len(results) == 0 {
+		return nil
+	}
+
 	result := true
 
 	for _, res := range results {
@@ -541,6 +549,10 @@ func (a *AggLogicalOrAggregator) Add(result interface{}, err error) error {
 }
 
 func (a *AggLogicalOrAggregator) BatchAdd(results map[string]AggregatorResErr) error {
+	if len(results) == 0 {
+		return nil
+	}
+
 	result := false
 
 	for _, res := range results {
@@ -564,6 +576,10 @@ func (a *AggLogicalOrAggregator) AddWithKey(key string, result interface{}, err 
 }
 
 func (a *AggLogicalOrAggregator) BatchSlice(results []AggregatorResErr) error {
+	if len(results) == 0 {
+		return nil
+	}
+
 	result := false
 
 	for _, res := range results {
