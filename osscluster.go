@@ -4427,6 +4427,16 @@ func (c *ClusterClient) classifyExecError(execErr error, firstRedirect *txRedire
 	return &txOutcome{kind: txFatal, err: execErr}
 }
 
+// Watch prepares a transaction and marks the keys to be watched for conditional
+// execution. All keys must be in the same slot.
+//
+// fn can run more than once: when the slot moved to another node while fn ran,
+// Watch runs fn again on that node. It does so only when fn returns the MOVED
+// error (or the EXECABORT it caused), which fn can wrap but not join with other
+// errors, fn sent only read-only commands outside of a transaction, Redis ran no
+// transaction of fn, and no argument has its own MarshalBinary (time.Time is fine).
+// Anything else fn does is then repeated too, up to MaxRedirects times. Any other
+// error of fn is returned as is.
 func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...string) error {
 	if len(keys) == 0 {
 		return errNoWatchKeys
@@ -4438,6 +4448,8 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...s
 			return errWatchCrosslot
 		}
 	}
+	// fn can change the slice that keys comes from.
+	keys = slices.Clone(keys)
 
 	node, err := c.slotMasterNode(ctx, slot)
 	if err != nil {
@@ -4453,15 +4465,22 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...s
 
 		// Track callback errors separately to avoid retrying user failures through cluster retry classification.
 		var fnErr error
+		var redirects txRedirectState
 		err = node.Client.Watch(ctx, func(tx *Tx) error {
+			tx.redirects = &redirects
 			fnErr = fn(tx)
 			return fnErr
 		}, keys...)
 		if err == nil {
 			break
 		}
+		// lastErr is returned when the attempts run out.
+		lastErr := err
 		if fnErr != nil {
-			return fnErr
+			if err = redirects.follow(fnErr, slot); err == nil || ctx.Err() != nil {
+				return fnErr
+			}
+			c.state.LazyReload()
 		}
 
 		servingEp := servingEndpointFromErr(err)
@@ -4474,6 +4493,7 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...s
 			if err != nil {
 				return err
 			}
+			err = unwrapServingEndpoint(lastErr)
 			continue
 		}
 
@@ -4485,6 +4505,7 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...s
 			if err != nil {
 				return err
 			}
+			err = lastErr
 			continue
 		}
 
