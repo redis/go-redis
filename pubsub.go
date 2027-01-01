@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -31,12 +32,24 @@ type PubSub struct {
 
 	newConn   func(ctx context.Context, addr string, channels []string, onInit ...func(*pool.Conn)) (*pool.Conn, error)
 	closeConn func(*pool.Conn) error
+	// redirect, when set, makes the next newConn dial addr, the node that a
+	// MOVED reply read from cn points to. It reports false if the caller must
+	// not follow this redirect, and how long to wait first. attempt counts the
+	// redirects since the last confirmed SSUBSCRIBE, from 0. Only ClusterClient
+	// sets it. Called with mu held.
+	redirect func(ctx context.Context, cn *pool.Conn, addr string, attempt int) (bool, time.Duration)
 
 	mu        sync.Mutex
 	cn        *pool.Conn
 	channels  map[string]struct{}
 	patterns  map[string]struct{}
 	schannels map[string]struct{}
+	// ssubs counts the SSUBSCRIBE commands per channel that ssubsCn has not
+	// confirmed yet. It is kept only when redirect is set.
+	ssubs   map[string]int
+	ssubsCn *pool.Conn
+	// redirects counts the MOVED replies since the last confirmed SSUBSCRIBE.
+	redirects int
 
 	closed bool
 	exit   chan struct{}
@@ -137,14 +150,15 @@ func (c *PubSub) conn(ctx context.Context, newChannels []string) (*pool.Conn, er
 
 	// Include c.schannels so reconnect-time routing of an SSubscribe-only
 	// PubSub picks the slot owner (channels[0] in ClusterClient.pubSub()'s
-	// newConn closure) instead of a random node.
+	// newConn closure) instead of a random node. They come first, because any
+	// node serves c.channels.
 	// See https://github.com/redis/go-redis/issues/3806.
 	// c.patterns is intentionally NOT included: patterns are not slot-
 	// addressable, and adding them would force PSubscribe-only PubSubs to
 	// pin to a single node based on pattern-string hash, regressing the
 	// existing random-node behaviour.
-	channels := slices.Collect(maps.Keys(c.channels))
-	channels = append(channels, slices.Collect(maps.Keys(c.schannels))...)
+	channels := slices.Collect(maps.Keys(c.schannels))
+	channels = append(channels, slices.Collect(maps.Keys(c.channels))...)
 	channels = append(channels, newChannels...)
 
 	cn, err := c.newConn(ctx, c.opt.Addr, channels, func(cn *pool.Conn) {
@@ -204,6 +218,14 @@ func (c *PubSub) _subscribe(
 	args = append(args, redisCmd)
 	for _, channel := range channels {
 		args = append(args, channel)
+	}
+	if c.redirect != nil && redisCmd == "ssubscribe" {
+		if c.ssubs == nil || c.ssubsCn != cn {
+			c.ssubs, c.ssubsCn = make(map[string]int), cn
+		}
+		for _, channel := range channels {
+			c.ssubs[channel]++
+		}
 	}
 	cmd := NewSliceCmd(ctx, args...)
 	return c.writeCmd(ctx, cn, cmd)
@@ -282,6 +304,7 @@ func (c *PubSub) closeTheCn(reason error) error {
 	}
 	c.cn.SetPubSubReAuth(nil)
 	c.authPending = 0
+	c.ssubs, c.ssubsCn = nil, nil
 	c.closeRotatedFrom()
 	c.rotatedFrom = nil
 	c.rotationUnsubs = nil
@@ -605,6 +628,10 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 	}
 	c.mu.Unlock()
 
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
 	for {
 
 		err = cn.WithReader(ctx, timeout, func(rd *proto.Reader) error {
@@ -642,6 +669,18 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 					c.mu.Unlock()
 					return nil, err
 				}
+				if c.followMoved(ctx, cn, err, deadline) {
+					cn = c.cn
+					c.mu.Unlock()
+					if !deadline.IsZero() {
+						timeout = time.Until(deadline)
+						if timeout <= 0 {
+							// The next call reads from the new connection.
+							return nil, os.ErrDeadlineExceeded
+						}
+					}
+					continue
+				}
 				c.mu.Unlock()
 			}
 			c.releaseConnWithLock(ctx, cn, err, timeout > 0)
@@ -666,6 +705,7 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 				continue
 			}
 		}
+		c.trackShardReply(ctx, cn, cmd.Val())
 		c.mu.Unlock()
 
 		break
@@ -673,6 +713,74 @@ func (c *PubSub) ReceiveTimeout(ctx context.Context, timeout time.Duration) (int
 
 	c.releaseConnWithLock(ctx, cn, nil, timeout > 0)
 	return c.newMessage(ctx, cn, cmd.Val())
+}
+
+// trackShardReply subscribes again to a shard channel that the server
+// unsubscribed on its own. A cluster node does that when it stops owning the
+// slot of the channel. The node then confirms the subscription, or replies with
+// a MOVED error that followMoved handles.
+func (c *PubSub) trackShardReply(ctx context.Context, cn *pool.Conn, reply interface{}) {
+	if c.redirect == nil || cn != c.cn {
+		return
+	}
+	vals, ok := reply.([]interface{})
+	if !ok || len(vals) < 2 {
+		return
+	}
+	channel, _ := vals[1].(string)
+	switch vals[0] {
+	case "ssubscribe":
+		c.redirects = 0
+		if c.ssubs[channel] > 1 {
+			c.ssubs[channel]--
+		} else {
+			delete(c.ssubs, channel)
+		}
+	case "sunsubscribe":
+		// The reply to an SSUBSCRIBE that is still pending comes later and
+		// shows whether the node serves the channel.
+		if _, ok := c.schannels[channel]; !ok || c.ssubs[channel] > 0 {
+			return
+		}
+		err := c._subscribe(ctx, cn, "ssubscribe", []string{channel})
+		c.releaseConn(ctx, cn, err, false)
+	}
+}
+
+// followMoved reconnects to the node that a MOVED reply to SSUBSCRIBE points
+// to. It reports whether the caller can read on from the new connection instead
+// of returning err. A connection that also has shard channels in other slots
+// stays, because the new node does not serve them.
+func (c *PubSub) followMoved(ctx context.Context, cn *pool.Conn, err error, deadline time.Time) bool {
+	if c.redirect == nil || cn != c.cn {
+		return false
+	}
+	// The error can be the reply to any pending SSUBSCRIBE, so reset the counts.
+	// A count that is too low costs only one more confirmation.
+	clear(c.ssubs)
+	addr, ok := IsMovedError(err)
+	if !ok || len(c.schannels) == 0 {
+		return false
+	}
+	for channel := range c.schannels {
+		// The error is "MOVED <slot> <addr>".
+		if !strings.Contains(err.Error(), fmt.Sprintf("MOVED %d ", clusterKeySlot(channel))) {
+			return false
+		}
+	}
+	follow, backoff := c.redirect(ctx, cn, addr, c.redirects)
+	c.redirects++
+	if !deadline.IsZero() {
+		backoff = min(backoff, time.Until(deadline))
+	}
+	// If ctx ends here, the next Receive connects again.
+	_ = internal.Sleep(ctx, backoff)
+	if !follow {
+		_ = c.closeTheCn(err)
+		return false
+	}
+	c.reconnect(ctx, err)
+	return c.cn != nil
 }
 
 // Receive returns a message as a Subscription, Message, Pong or error.
@@ -1160,8 +1268,8 @@ func (c *PubSub) rotateRESP2(target *pool.Conn) error {
 		return nil
 	}
 	addr := c.opt.Addr
-	channels := slices.Collect(maps.Keys(c.channels))
-	channels = append(channels, slices.Collect(maps.Keys(c.schannels))...)
+	channels := slices.Collect(maps.Keys(c.schannels))
+	channels = append(channels, slices.Collect(maps.Keys(c.channels))...)
 	c.mu.Unlock()
 
 	timeout := c.opt.DialTimeout + c.opt.ReadTimeout + c.opt.WriteTimeout

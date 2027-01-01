@@ -150,6 +150,7 @@ Two history points:
 - **Latency throttling** (#2795): `RouteByLatency` would otherwise ping every replica before every command. Latencies are now measured at most once per `minLatencyMeasurementInterval` (10s, defined in `osscluster.go`).
 - **`slotClosestNode` fail-safe** (#3043): if all replicas are unhealthy, fall back to the lowest-latency *failing* replica rather than a random one; if all pings have timed out, fall back to a random replica. This was a real bug that produced "no nodes available" errors during partial outages.
 - **PubSub on replicas** (#3480): `ClusterClient.Subscribe` can target replica nodes, with the connection running in `READONLY` mode.
+- **Shard channels follow their slot**: a node that loses a slot sends an unrequested `sunsubscribe` and drops the subscription. `PubSub.trackShardReply` sends `SSUBSCRIBE` again, and `PubSub.followMoved` reconnects to the node in the `MOVED` reply. If the `PubSub` has shard channels in more than one slot, it keeps its connection and returns the `MOVED` error.
 - **`ReplicaOnly` + `NewFailoverClusterClient`** (#3482): the option used to be silently dropped on failover-cluster construction. Watch for this when extending failover.
 
 ---

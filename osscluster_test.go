@@ -997,6 +997,46 @@ var _ = Describe("ClusterClient", func() {
 			Expect(stats.WaitDurationNs).To(Equal(expectedWaitDuration))
 		})
 
+		It("should keep a sharded PubSub when its slot moves", func() {
+			const channel = "news" // slot 5161, on the first master
+			slot := client.ClusterKeySlot(ctx, channel).Val()
+			moveSlot := func(from, to int) {
+				masters := cluster.masters()
+				Expect(masters[to].Do(ctx, "cluster", "setslot", slot, "importing", cluster.nodeIDs[from]).Err()).NotTo(HaveOccurred())
+				Expect(masters[from].Do(ctx, "cluster", "setslot", slot, "migrating", cluster.nodeIDs[to]).Err()).NotTo(HaveOccurred())
+				for _, i := range []int{to, from, 2} {
+					Expect(masters[i].Do(ctx, "cluster", "setslot", slot, "node", cluster.nodeIDs[to]).Err()).NotTo(HaveOccurred())
+				}
+			}
+			pubsub := client.SSubscribe(ctx, channel)
+			defer pubsub.Close()
+			messages := pubsub.Channel()
+			expectDelivery := func(payload string) {
+				Eventually(func() string {
+					Expect(client.SPublish(ctx, channel, payload).Err()).NotTo(HaveOccurred())
+					select {
+					case msg := <-messages:
+						return msg.Payload
+					case <-time.After(100 * time.Millisecond):
+						return ""
+					}
+				}, 10*time.Second).Should(Equal(payload))
+			}
+			expectDelivery("before")
+
+			moveSlot(0, 1)
+			DeferCleanup(func() {
+				moveSlot(1, 0)
+				// Later specs expect the original topology on every node.
+				for _, node := range append(cluster.masters(), cluster.slaves()...) {
+					Eventually(func() []redis.ClusterSlot {
+						return node.ClusterSlots(ctx).Val()
+					}, 10*time.Second).Should(HaveLen(3))
+				}
+			})
+			expectDelivery("after")
+		})
+
 		It("should return an error when there are no attempts left", func() {
 			opt := redisClusterOptions()
 			opt.MaxRedirects = -1
