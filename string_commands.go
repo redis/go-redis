@@ -485,6 +485,7 @@ func (c cmdable) MSetEX(ctx context.Context, args MSetEXArgs, values ...interfac
 // Use expiration for `SETEx`-like behavior.
 //
 // Zero expiration means the key has no expiration time.
+// A negative expiration other than KeepTTL is an error.
 // KeepTTL is a Redis KEEPTTL option to keep existing TTL, it requires your redis-server version >= 6.0,
 // otherwise you will receive an error: (error) ERR syntax error.
 func (c cmdable) Set(ctx context.Context, key string, value interface{}, expiration time.Duration) *StatusCmd {
@@ -492,7 +493,7 @@ func (c cmdable) Set(ctx context.Context, key string, value interface{}, expirat
 	args[0] = "set"
 	args[1] = key
 	args[2] = value
-	if expiration > 0 {
+	if expiration != 0 && expiration != KeepTTL {
 		if usePrecise(expiration) {
 			args = append(args, "px", formatMs(ctx, expiration))
 		} else {
@@ -530,6 +531,7 @@ type SetArgs struct {
 	MatchDigest uint64
 
 	// Zero `TTL` or `Expiration` means that the key has no expiration time.
+	// A negative TTL other than redis.KeepTTL is an error. To keep the existing TTL, set KeepTTL below.
 	TTL time.Duration
 	// ExpireAt is sent as EXAT, or as PXAT when it has millisecond precision.
 	ExpireAt time.Time
@@ -559,7 +561,7 @@ func (c cmdable) SetArgs(ctx context.Context, key string, value interface{}, a S
 			args = append(args, "exat", a.ExpireAt.Unix())
 		}
 	}
-	if a.TTL > 0 {
+	if a.TTL != 0 && a.TTL != KeepTTL {
 		if usePrecise(a.TTL) {
 			args = append(args, "px", formatMs(ctx, a.TTL))
 		} else {
@@ -685,7 +687,7 @@ func (c cmdable) SetXX(ctx context.Context, key string, value interface{}, expir
 func (c cmdable) SetIFEQ(ctx context.Context, key string, value interface{}, matchValue interface{}, expiration time.Duration) *StatusCmd {
 	args := []interface{}{"set", key, value}
 
-	if expiration > 0 {
+	if expiration != 0 && expiration != KeepTTL {
 		if usePrecise(expiration) {
 			args = append(args, "px", formatMs(ctx, expiration))
 		} else {
@@ -715,7 +717,7 @@ func (c cmdable) SetIFEQ(ctx context.Context, key string, value interface{}, mat
 func (c cmdable) SetIFEQGet(ctx context.Context, key string, value interface{}, matchValue interface{}, expiration time.Duration) *StringCmd {
 	args := []interface{}{"set", key, value}
 
-	if expiration > 0 {
+	if expiration != 0 && expiration != KeepTTL {
 		if usePrecise(expiration) {
 			args = append(args, "px", formatMs(ctx, expiration))
 		} else {
@@ -744,7 +746,7 @@ func (c cmdable) SetIFEQGet(ctx context.Context, key string, value interface{}, 
 func (c cmdable) SetIFNE(ctx context.Context, key string, value interface{}, matchValue interface{}, expiration time.Duration) *StatusCmd {
 	args := []interface{}{"set", key, value}
 
-	if expiration > 0 {
+	if expiration != 0 && expiration != KeepTTL {
 		if usePrecise(expiration) {
 			args = append(args, "px", formatMs(ctx, expiration))
 		} else {
@@ -774,7 +776,7 @@ func (c cmdable) SetIFNE(ctx context.Context, key string, value interface{}, mat
 func (c cmdable) SetIFNEGet(ctx context.Context, key string, value interface{}, matchValue interface{}, expiration time.Duration) *StringCmd {
 	args := []interface{}{"set", key, value}
 
-	if expiration > 0 {
+	if expiration != 0 && expiration != KeepTTL {
 		if usePrecise(expiration) {
 			args = append(args, "px", formatMs(ctx, expiration))
 		} else {
@@ -810,7 +812,7 @@ func (c cmdable) SetIFNEGet(ctx context.Context, key string, value interface{}, 
 func (c cmdable) SetIFDEQ(ctx context.Context, key string, value interface{}, matchDigest uint64, expiration time.Duration) *StatusCmd {
 	args := []interface{}{"set", key, value}
 
-	if expiration > 0 {
+	if expiration != 0 && expiration != KeepTTL {
 		if usePrecise(expiration) {
 			args = append(args, "px", formatMs(ctx, expiration))
 		} else {
@@ -847,7 +849,7 @@ func (c cmdable) SetIFDEQ(ctx context.Context, key string, value interface{}, ma
 func (c cmdable) SetIFDEQGet(ctx context.Context, key string, value interface{}, matchDigest uint64, expiration time.Duration) *StringCmd {
 	args := []interface{}{"set", key, value}
 
-	if expiration > 0 {
+	if expiration != 0 && expiration != KeepTTL {
 		if usePrecise(expiration) {
 			args = append(args, "px", formatMs(ctx, expiration))
 		} else {
@@ -883,7 +885,7 @@ func (c cmdable) SetIFDEQGet(ctx context.Context, key string, value interface{},
 func (c cmdable) SetIFDNE(ctx context.Context, key string, value interface{}, matchDigest uint64, expiration time.Duration) *StatusCmd {
 	args := []interface{}{"set", key, value}
 
-	if expiration > 0 {
+	if expiration != 0 && expiration != KeepTTL {
 		if usePrecise(expiration) {
 			args = append(args, "px", formatMs(ctx, expiration))
 		} else {
@@ -920,7 +922,7 @@ func (c cmdable) SetIFDNE(ctx context.Context, key string, value interface{}, ma
 func (c cmdable) SetIFDNEGet(ctx context.Context, key string, value interface{}, matchDigest uint64, expiration time.Duration) *StringCmd {
 	args := []interface{}{"set", key, value}
 
-	if expiration > 0 {
+	if expiration != 0 && expiration != KeepTTL {
 		if usePrecise(expiration) {
 			args = append(args, "px", formatMs(ctx, expiration))
 		} else {
