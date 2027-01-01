@@ -510,6 +510,14 @@ func (r *Reader) readFloat(line []byte) (float64, error) {
 	case "nan", "-nan":
 		return math.NaN(), nil
 	}
+	// RESP3 doubles are decimal only: reject the extra spellings
+	// strconv.ParseFloat accepts (+inf, Infinity, hex floats, ...).
+	for _, c := range []byte(v) {
+		if !(c >= '0' && c <= '9' || c == '.' || c == 'e' || c == 'E' ||
+			c == '+' || c == '-') {
+			return 0, fmt.Errorf("redis: can't parse float reply: %q", line)
+		}
+	}
 	return strconv.ParseFloat(v, 64)
 }
 
