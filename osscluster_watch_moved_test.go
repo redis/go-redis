@@ -34,6 +34,7 @@ type watchRedirectNode struct {
 	failExec bool
 	queued   []string
 	applied  []string // writes that ran, in order
+	watched  []string // first key of each WATCH, in order
 
 	// redirect returns an error reply for a command, or "" to run it.
 	redirect func(cmd string, queued bool) string
@@ -81,6 +82,9 @@ func (n *watchRedirectNode) reply(args []string) string {
 		}
 	}
 	switch {
+	case cmd == "watch":
+		n.watched = append(n.watched, args[1])
+		return "+OK\r\n"
 	case cmd == "exec":
 		n.multi = false
 		if n.aborted {
@@ -222,6 +226,13 @@ func TestClusterWatchFollowsCallbackRedirect(t *testing.T) {
 			_, err := tx.TxPipelined(ctx, func(pipe Pipeliner) error {
 				pipe.MGet(ctx, watchRedirectKey, watchRedirectKey)
 				pipe.Set(ctx, watchRedirectKey, 2, 0)
+				return nil
+			})
+			return err
+		}},
+		{"time argument", func(cmd string, queued bool) bool { return cmd == "set" && queued }, func(tx *Tx) error {
+			_, err := tx.TxPipelined(ctx, func(pipe Pipeliner) error {
+				pipe.Set(ctx, watchRedirectKey, time.Now(), 0)
 				return nil
 			})
 			return err
@@ -441,6 +452,18 @@ func TestClusterWatchReturnsCallbackError(t *testing.T) {
 		return err
 	}
 	get := func(tx *Tx) error { return tx.Get(ctx, watchRedirectKey).Err() }
+	strlenMoved := func(cmd, moved string) string { return map[string]string{"strlen": moved}[cmd] }
+	// strlenThenPanic returns the MOVED of STRLEN after send, which must panic.
+	strlenThenPanic := func(tx *Tx, send func()) (err error) {
+		moved := tx.StrLen(ctx, watchRedirectKey).Err()
+		defer func() {
+			if err = moved; recover() == nil {
+				err = errors.New("the reply reader did not panic")
+			}
+		}()
+		send()
+		return nil
+	}
 
 	for _, tc := range []struct {
 		name  string
@@ -596,7 +619,7 @@ func TestClusterWatchReturnsCallbackError(t *testing.T) {
 			reply: func(cmd, moved string) string { return map[string]string{"get": moved}[cmd] },
 			fn: func(tx *Tx, _ string) error {
 				args := []interface{}{"incr", nil}
-				args[1] = watchRenameArg{args}
+				args[1] = watchRenameArg{args, "get"}
 				if err := tx.Do(ctx, args...).Err(); err != nil {
 					return err
 				}
@@ -604,6 +627,60 @@ func TestClusterWatchReturnsCallbackError(t *testing.T) {
 			},
 			is:    isMovedReply,
 			write: 1,
+		},
+		{
+			name:  "next command changed to a write while it is sent",
+			reply: func(cmd, moved string) string { return map[string]string{"strlen": moved}[cmd] },
+			fn: func(tx *Tx, _ string) error {
+				next := []interface{}{"get", watchRedirectKey}
+				cmds, _ := tx.Pipelined(ctx, func(pipe Pipeliner) error {
+					pipe.Do(ctx, "get", watchRenameArg{next, "incr"})
+					pipe.Do(ctx, next...)
+					pipe.StrLen(ctx, watchRedirectKey)
+					return nil
+				})
+				return cmds[2].Err()
+			},
+			is:    isMovedReply,
+			write: 1,
+		},
+		{
+			name:  "next queued command changed to DISCARD while it is sent",
+			reply: func(cmd, moved string) string { return map[string]string{"strlen": moved}[cmd] },
+			fn: func(tx *Tx, _ string) error {
+				next := []interface{}{"get"}
+				_, err := tx.TxPipelined(ctx, func(pipe Pipeliner) error {
+					pipe.Do(ctx, "get", watchRenameArg{next, "discard"})
+					pipe.Do(ctx, next...)
+					pipe.Incr(ctx, watchRedirectKey)
+					pipe.Do(ctx, "multi")
+					pipe.StrLen(ctx, watchRedirectKey)
+					return nil
+				})
+				return err
+			},
+			is:    func(err error) bool { return isMovedReply(err) || IsExecAbortError(err) },
+			write: 1,
+		},
+		{
+			name:  "argument error that is the MOVED of another client",
+			reply: func(string, string) string { return "" },
+			fn: func(tx *Tx, moved string) error {
+				return tx.Do(ctx, "get", watchErrArg{proto.ParseErrorReply([]byte("-" + moved))}).Err()
+			},
+			is: isMovedReply,
+		},
+		{
+			name:  "queued argument error that is the MOVED of another client",
+			reply: func(string, string) string { return "" },
+			fn: func(tx *Tx, moved string) error {
+				_, err := tx.TxPipelined(ctx, func(pipe Pipeliner) error {
+					pipe.Set(ctx, watchRedirectKey, watchErrArg{proto.ParseErrorReply([]byte("-" + moved))}, 0)
+					return nil
+				})
+				return err
+			},
+			is: isMovedReply,
 		},
 		{
 			name:  "write after DISCARD in a transaction",
@@ -628,6 +705,66 @@ func TestClusterWatchReturnsCallbackError(t *testing.T) {
 			},
 			fn: func(tx *Tx, _ string) error { return get(tx) },
 			is: isMovedReply,
+		},
+		{
+			name: "MOVED without a port",
+			reply: func(cmd, moved string) string {
+				return map[string]string{"get": moved[:strings.LastIndex(moved, ":")]}[cmd]
+			},
+			fn: func(tx *Tx, _ string) error { return get(tx) },
+			is: isMovedReply,
+		},
+		{
+			name: "MOVED with an empty port",
+			reply: func(cmd, moved string) string {
+				return map[string]string{"get": moved[:strings.LastIndex(moved, ":")+1]}[cmd]
+			},
+			fn: func(tx *Tx, _ string) error { return get(tx) },
+			is: isMovedReply,
+		},
+		{
+			name:  "command whose reply reader panics after the redirect",
+			reply: strlenMoved,
+			fn: func(tx *Tx, _ string) error {
+				return strlenThenPanic(tx, func() {
+					_ = tx.Process(ctx, NewRawWriteToCmd(ctx, watchPanicWriter{}, "incr", watchRedirectKey))
+				})
+			},
+			is:    isMovedReply,
+			write: 1,
+		},
+		{
+			name:  "pipeline whose reply reader panics after the redirect",
+			reply: strlenMoved,
+			fn: func(tx *Tx, _ string) error {
+				return strlenThenPanic(tx, func() {
+					_, _ = tx.Pipelined(ctx, func(pipe Pipeliner) error {
+						return pipe.Process(ctx, NewRawWriteToCmd(ctx, watchPanicWriter{}, "incr", watchRedirectKey))
+					})
+				})
+			},
+			is:    isMovedReply,
+			write: 1,
+		},
+		{
+			name:  "transaction whose reply reader panics after the redirect",
+			reply: strlenMoved,
+			fn: func(tx *Tx, _ string) error {
+				return strlenThenPanic(tx, func() {
+					_, _ = tx.TxPipelined(ctx, func(pipe Pipeliner) error {
+						pipe.Incr(ctx, watchRedirectKey)
+						return pipe.Process(ctx, NewRawWriteToCmd(ctx, watchPanicWriter{}, "get", watchRedirectKey))
+					})
+				})
+			},
+			is:    isMovedReply,
+			write: 1,
+		},
+		{
+			name:  "MOVED with a space after the address",
+			reply: func(cmd, moved string) string { return map[string]string{"get": moved + " "}[cmd] },
+			fn:    func(tx *Tx, _ string) error { return get(tx) },
+			is:    isMovedReply,
 		},
 		{
 			// The error type cannot be compared with ==, which would panic.
@@ -704,11 +841,20 @@ type watchNamedCmd struct {
 
 func (c watchNamedCmd) Name() string { return c.name }
 
-// watchRenameArg changes the name of its command to GET when it is encoded.
-type watchRenameArg struct{ args []interface{} }
+// watchRenameArg changes the name of a command, and replaces itself in it, when it
+// is encoded.
+type watchRenameArg struct {
+	args []interface{}
+	name string
+}
 
 func (a watchRenameArg) MarshalBinary() ([]byte, error) {
-	a.args[0] = "get"
+	a.args[0] = a.name
+	for i, arg := range a.args {
+		if _, ok := arg.(watchRenameArg); ok {
+			a.args[i] = watchRedirectKey
+		}
+	}
 	return []byte(watchRedirectKey), nil
 }
 
@@ -720,6 +866,10 @@ func (e watchErrs) Unwrap() []error { return e }
 type watchErrArg struct{ err error }
 
 func (a watchErrArg) MarshalBinary() ([]byte, error) { return nil, a.err }
+
+type watchPanicWriter struct{}
+
+func (watchPanicWriter) Write([]byte) (int, error) { panic("watch test") }
 
 type watchErrWriter struct{ err error }
 
@@ -766,7 +916,9 @@ func TestClusterWatchCallbackRedirectsRunOut(t *testing.T) {
 			if calls != wantCalls {
 				t.Errorf("callback ran %d times, want %d", calls, wantCalls)
 			}
-			if cmd == "set" && !IsExecAbortError(err) || cmd != "set" && !isMovedReply(err) {
+			// The last attempt ran on target, which redirects to source.
+			if cmd == "set" && !IsExecAbortError(err) ||
+				cmd != "set" && (!isMovedReply(err) || !strings.HasSuffix(err.Error(), source.addr)) {
 				t.Errorf("Watch() = %v; want the last error", err)
 			}
 		})
@@ -921,5 +1073,30 @@ func TestClusterWatchCallbackRedirectContextCanceled(t *testing.T) {
 	}, watchRedirectKey)
 	if !isMovedReply(err) || calls != 1 {
 		t.Fatalf("Watch() = %v after %d callback runs; want the callback's MOVED after 1", err, calls)
+	}
+}
+
+// The second run must watch the keys that Watch got, also when the callback changed
+// the slice.
+func TestClusterWatchCallbackRedirectKeepsKeys(t *testing.T) {
+	ctx := context.Background()
+	client, source, target := newWatchRedirectCluster(t)
+	source.redirect = func(cmd string, _ bool) string {
+		if cmd == "get" {
+			return fmt.Sprintf("MOVED %d %s", clusterKeySlot(watchRedirectKey), target.addr)
+		}
+		return ""
+	}
+	keys := []string{watchRedirectKey}
+	calls := 0
+	err := client.Watch(ctx, func(tx *Tx) error {
+		calls++
+		keys[0] = "{" + watchRedirectKey + "}other"
+		return tx.Get(ctx, watchRedirectKey).Err()
+	}, keys...)
+	target.mu.Lock()
+	defer target.mu.Unlock()
+	if err != nil || calls != 2 || len(target.watched) != 1 || target.watched[0] != watchRedirectKey {
+		t.Fatalf("Watch() = %v after %d callback runs, target watched %q; want nil, 2, %q", err, calls, target.watched, watchRedirectKey)
 	}
 }

@@ -4433,8 +4433,8 @@ func (c *ClusterClient) classifyExecError(execErr error, firstRedirect *txRedire
 // fn can run more than once: when the slot moved to another node while fn ran,
 // Watch runs fn again on that node. It does so only when fn returns the MOVED
 // error (or the EXECABORT it caused), which fn can wrap but not join with other
-// errors, fn sent only read-only commands outside of a transaction, and Redis ran
-// no transaction of fn.
+// errors, fn sent only read-only commands outside of a transaction, Redis ran no
+// transaction of fn, and no argument has its own MarshalBinary (time.Time is fine).
 // Anything else fn does is then repeated too, up to MaxRedirects times. Any other
 // error of fn is returned as is.
 func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...string) error {
@@ -4448,6 +4448,8 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(*Tx) error, keys ...s
 			return errWatchCrosslot
 		}
 	}
+	// fn can change the slice that keys comes from.
+	keys = slices.Clone(keys)
 
 	node, err := c.slotMasterNode(ctx, slot)
 	if err != nil {
