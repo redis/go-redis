@@ -1023,7 +1023,13 @@ func (r *Reader) ReadBool() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return s == "OK" || s == "1" || s == "true", nil
+	switch s {
+	case "OK", "1", "true":
+		return true, nil
+	case "0", "false":
+		return false, nil
+	}
+	return false, fmt.Errorf("redis: can't parse bool reply: %q", s)
 }
 
 func (r *Reader) ReadSlice() ([]interface{}, error) {
