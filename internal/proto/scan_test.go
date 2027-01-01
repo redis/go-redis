@@ -151,6 +151,12 @@ var _ = Describe("ScanSlice copy semantics", func() {
 		Expect(slice[0]).To(HaveLen(0))
 	})
 
+	It("rejects a net.IP element with an invalid length", func() {
+		var slice []net.IP
+		err := proto.ScanSlice([]string{"127.0.0.1"}, &slice)
+		Expect(err).To(HaveOccurred())
+	})
+
 	It("scans an empty element into an empty, non-nil net.IP", func() {
 		var slice []net.IP
 		err := proto.ScanSlice([]string{""}, &slice)
