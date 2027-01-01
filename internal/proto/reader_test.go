@@ -802,3 +802,30 @@ func BenchmarkReader_ReadReply_AggregateAboveCap(b *testing.B) {
 		}
 	}
 }
+
+
+func TestReader_ReadBool(t *testing.T) {
+	for _, tt := range []struct {
+		in      string
+		want    bool
+		wantErr bool
+	}{
+		{"+OK\r\n", true, false},
+		{":1\r\n", true, false},
+		{"#t\r\n", true, false},
+		{":0\r\n", false, false},
+		{"#f\r\n", false, false},
+		{":2\r\n", false, true},
+		{"$3\r\nyes\r\n", false, true},
+		{"+FALSE\r\n", false, true},
+	} {
+		r := proto.NewReader(strings.NewReader(tt.in))
+		got, err := r.ReadBool()
+		if tt.wantErr && err == nil {
+			t.Errorf("ReadBool(%q): got (%v, nil), want error", tt.in, got)
+		}
+		if !tt.wantErr && (err != nil || got != tt.want) {
+			t.Errorf("ReadBool(%q): got (%v, %v), want (%v, nil)", tt.in, got, err, tt.want)
+		}
+	}
+}
