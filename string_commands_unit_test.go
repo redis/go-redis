@@ -217,3 +217,43 @@ func TestSetArgs_ExpireAt(t *testing.T) {
 		})
 	}
 }
+
+// A negative expiration must reach Redis, which rejects it. Leaving it out
+// stores the key without an expiration.
+func TestSetNegativeExpiration(t *testing.T) {
+	ctx := context.Background()
+	setters := []struct {
+		name string
+		set  func(c cmdable, exp time.Duration)
+	}{
+		{"Set", func(c cmdable, exp time.Duration) { c.Set(ctx, "k", "v", exp) }},
+		{"SetArgs", func(c cmdable, exp time.Duration) { c.SetArgs(ctx, "k", "v", SetArgs{TTL: exp}) }},
+		{"SetIFEQ", func(c cmdable, exp time.Duration) { c.SetIFEQ(ctx, "k", "v", "old", exp) }},
+		{"SetIFEQGet", func(c cmdable, exp time.Duration) { c.SetIFEQGet(ctx, "k", "v", "old", exp) }},
+		{"SetIFNE", func(c cmdable, exp time.Duration) { c.SetIFNE(ctx, "k", "v", "old", exp) }},
+		{"SetIFNEGet", func(c cmdable, exp time.Duration) { c.SetIFNEGet(ctx, "k", "v", "old", exp) }},
+		{"SetIFDEQ", func(c cmdable, exp time.Duration) { c.SetIFDEQ(ctx, "k", "v", 1, exp) }},
+		{"SetIFDEQGet", func(c cmdable, exp time.Duration) { c.SetIFDEQGet(ctx, "k", "v", 1, exp) }},
+		{"SetIFDNE", func(c cmdable, exp time.Duration) { c.SetIFDNE(ctx, "k", "v", 1, exp) }},
+		{"SetIFDNEGet", func(c cmdable, exp time.Duration) { c.SetIFDNEGet(ctx, "k", "v", 1, exp) }},
+	}
+	expirations := []struct {
+		exp  time.Duration
+		want []interface{}
+	}{
+		{-5 * time.Second, []interface{}{"px", int64(-5000)}},
+		{-time.Microsecond, []interface{}{"px", int64(0)}},
+	}
+
+	for _, s := range setters {
+		t.Run(s.name, func(t *testing.T) {
+			for _, e := range expirations {
+				var cmd Cmder
+				s.set(captureCmdable(&cmd), e.exp)
+				if got := cmd.Args(); len(got) < 5 || !reflect.DeepEqual(got[3:5], e.want) {
+					t.Errorf("expiration %s: args = %v, want %v after the value", e.exp, got, e.want)
+				}
+			}
+		})
+	}
+}

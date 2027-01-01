@@ -3048,6 +3048,16 @@ var _ = Describe("Commands", func() {
 			}, "1s", "100ms").Should(Equal(redis.Nil))
 		})
 
+		It("should not Set with negative expiration", func() {
+			err := client.Set(ctx, "key", "hello", -5*time.Second).Err()
+			Expect(err).To(MatchError(ContainSubstring("invalid expire time")))
+
+			err = client.Set(ctx, "key", "hello", -time.Microsecond).Err()
+			Expect(err).To(MatchError(ContainSubstring("invalid expire time")))
+
+			Expect(client.Get(ctx, "key").Err()).To(Equal(redis.Nil))
+		})
+
 		It("should Set with keepttl", func() {
 			// set with ttl
 			set := client.Set(ctx, "key", "hello", 5*time.Second)
