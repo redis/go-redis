@@ -4521,6 +4521,8 @@ func (c *ClusterClient) pubSub() *PubSub {
 	var (
 		nodesMu sync.Mutex
 		nodes   = make(map[*pool.Conn]*clusterNode)
+		// movedTo is the node that the next connection goes to after a MOVED.
+		movedTo *clusterNode
 	)
 	pubsub := &PubSub{
 		opt: c.opt.clientOptions(),
@@ -4530,8 +4532,13 @@ func (c *ClusterClient) pubSub() *PubSub {
 				node *clusterNode
 				err  error
 			)
+			// Prefer the node from a MOVED reply, because the loaded topology can
+			// still have the old slot owner.
+			nodesMu.Lock()
+			node, movedTo = movedTo, nil
+			nodesMu.Unlock()
 
-			if len(channels) > 0 {
+			if node == nil && len(channels) > 0 {
 				slot := clusterKeySlot(channels[0])
 
 				// newConn in PubSub is only used for subscription connections, so it is safe to
@@ -4552,7 +4559,7 @@ func (c *ClusterClient) pubSub() *PubSub {
 						return nil, err
 					}
 				}
-			} else {
+			} else if node == nil {
 				node, err = c.channelLessPubSubNode(ctx)
 				if err != nil {
 					return nil, err
@@ -4577,6 +4584,27 @@ func (c *ClusterClient) pubSub() *PubSub {
 				node.Client.pubSubPool.UntrackConn(cn)
 			}
 			return cn.Close()
+		},
+		redirect: func(ctx context.Context, cn *pool.Conn, addr string, attempt int) (bool, time.Duration) {
+			c.state.LazyReload()
+			c.recordClusterRedirectMetric(ctx, false)
+			var backoff time.Duration
+			if attempt > 0 {
+				backoff = c.retryBackoff(attempt)
+			}
+			// After MaxRedirects redirects in a row, start again from the
+			// reloaded topology.
+			if attempt%(c.opt.MaxRedirects+1) == c.opt.MaxRedirects {
+				return false, backoff
+			}
+			nodesMu.Lock()
+			defer nodesMu.Unlock()
+			node, err := c.nodes.GetOrCreate(redirectAddr(addr, nodes[cn], cn.ServingEndpoint()))
+			if err != nil {
+				return false, backoff
+			}
+			movedTo = node
+			return true, backoff
 		},
 	}
 	pubsub.init()

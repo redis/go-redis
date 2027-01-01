@@ -230,6 +230,9 @@ func TestClusterSSubscribeAfterSUnsubscribe(t *testing.T) {
 	if msg, err := pubsub.ReceiveTimeout(ctx, 50*time.Millisecond); err == nil {
 		t.Fatalf("received %v, want no extra confirmation", msg)
 	}
+	if len(pubsub.ssubs) != 0 {
+		t.Fatalf("pending subscriptions = %v, want none", pubsub.ssubs)
+	}
 }
 
 // A RESP2 credentials rotation replaces the connection. Replies that were
