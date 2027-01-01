@@ -224,6 +224,35 @@ func TestReaperDoesNotKeepDroppedPoolAlive(t *testing.T) {
 	}
 }
 
+func TestReaperStopsPromptlyWhenDroppedPoolIsCollected(t *testing.T) {
+	p := newReaperPool(t, Options{
+		ConnMaxLifetime:             time.Hour,
+		ConnMaxLifetimeReapInterval: time.Hour,
+	})
+	if p.reaperDone == nil {
+		t.Fatal("reaper not started")
+	}
+	done := p.reaperDone
+	wp := weak.Make(p)
+	p = nil //nolint:ineffassign,wastedassign
+
+	deadline := time.Now().Add(5 * time.Second)
+	for wp.Value() != nil && time.Now().Before(deadline) {
+		runtime.GC()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if wp.Value() != nil {
+		t.Fatal("dropped pool was not collected: reaper holds it")
+	}
+	// The pool is gone, so the reaper must not stay blocked on a long ticker
+	// until the next tick.
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reaper goroutine and ticker stayed alive after the pool was collected")
+	}
+}
+
 func TestReaperRunsHooksAndMetricsOnce(t *testing.T) {
 	var closedStale atomic.Int32
 	metrics := &MetricCallbacks{
