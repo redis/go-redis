@@ -802,3 +802,45 @@ func BenchmarkReader_ReadReply_AggregateAboveCap(b *testing.B) {
 		}
 	}
 }
+
+func TestReader_ReadReply_FloatTokens(t *testing.T) {
+	valid := map[string]float64{
+		",1.5\r\n":  1.5,
+		",-2.5\r\n": -2.5,
+		",inf\r\n":  math.Inf(1),
+		",-inf\r\n": math.Inf(-1),
+	}
+	for reply, want := range valid {
+		r := proto.NewReader(strings.NewReader(reply))
+		got, err := r.ReadReply()
+		if err != nil {
+			t.Fatalf("%q: unexpected error: %v", reply, err)
+		}
+		if got != want {
+			t.Fatalf("%q: got %v, want %v", reply, got, want)
+		}
+	}
+
+	r := proto.NewReader(strings.NewReader(",nan\r\n"))
+	got, err := r.ReadReply()
+	if err != nil {
+		t.Fatalf("nan: unexpected error: %v", err)
+	}
+	if f, ok := got.(float64); !ok || !math.IsNaN(f) {
+		t.Fatalf("nan: got %v, want NaN", got)
+	}
+
+	// Spellings strconv.ParseFloat accepts but RESP3 does not.
+	for _, reply := range []string{
+		",+inf\r\n",
+		",Infinity\r\n",
+		",-Infinity\r\n",
+		",0x1p4\r\n",
+		",1_0\r\n",
+	} {
+		r := proto.NewReader(strings.NewReader(reply))
+		if _, err := r.ReadReply(); err == nil {
+			t.Fatalf("%q: expected a parse error, got none", reply)
+		}
+	}
+}
