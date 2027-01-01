@@ -802,3 +802,22 @@ func BenchmarkReader_ReadReply_AggregateAboveCap(b *testing.B) {
 		}
 	}
 }
+
+func TestReader_ReadReply_VerbatimFormatTag(t *testing.T) {
+	for _, reply := range []string{"=9\r\ntxt:hello\r\n", "=9\r\nmkd:hello\r\n"} {
+		r := proto.NewReader(bytes.NewReader([]byte(reply)))
+		v, err := r.ReadReply()
+		if err != nil {
+			t.Fatalf("ReadReply(%q): %v", reply, err)
+		}
+		if v != "hello" {
+			t.Fatalf("ReadReply(%q) = %v, want hello", reply, v)
+		}
+	}
+	for _, reply := range []string{"=9\r\nxyz:hello\r\n", "=9\r\nTXT:hello\r\n", "=9\r\n123:hello\r\n"} {
+		r := proto.NewReader(bytes.NewReader([]byte(reply)))
+		if _, err := r.ReadReply(); err == nil {
+			t.Fatalf("ReadReply(%q): expected error for unknown format tag", reply)
+		}
+	}
+}
