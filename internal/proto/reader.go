@@ -729,7 +729,9 @@ func (r *Reader) readVerb(line []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if len(s) < 4 || s[3] != ':' {
+	// The format tag is "txt" or "mkd" per the RESP3 spec; anything
+	// else is a malformed verbatim string, not a plain string.
+	if len(s) < 4 || s[3] != ':' || (s[:3] != "txt" && s[:3] != "mkd") {
 		return "", fmt.Errorf("%w: %q", ErrInvalidVerbatimString, line)
 	}
 	return s[4:], nil
