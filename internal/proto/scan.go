@@ -131,6 +131,9 @@ func Scan(b []byte, v any) error {
 		copy(dest, b)
 		return v.UnmarshalBinary(dest)
 	case *net.IP:
+		if len(b) != 0 && len(b) != net.IPv4len && len(b) != net.IPv6len {
+			return fmt.Errorf("redis: invalid IP length %d", len(b))
+		}
 		dest := make(net.IP, len(b))
 		copy(dest, b)
 		*v = dest
