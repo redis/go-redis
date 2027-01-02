@@ -2,6 +2,7 @@ package proto_test
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -404,8 +405,8 @@ func TestReader_ReadStringInto_BufferTooSmall(t *testing.T) {
 
 	smallBuf := make([]byte, 3)
 	n, err := r.ReadStringInto(smallBuf)
-	if err == nil {
-		t.Fatal("expected buffer-too-small error, got nil")
+	if !errors.Is(err, proto.ErrBufferTooSmall) {
+		t.Fatalf("got %v, want ErrBufferTooSmall", err)
 	}
 	if n != 0 {
 		t.Fatalf("got n=%d on error, want 0", n)
@@ -420,6 +421,24 @@ func TestReader_ReadStringInto_BufferTooSmall(t *testing.T) {
 	}
 	if n != 5 || string(bigBuf[:n]) != "world" {
 		t.Fatalf("follow-up: got n=%d %q, want 5 \"world\"", n, bigBuf[:n])
+	}
+}
+
+func TestReader_ReadStringInto_ShortBufferRequiresCompleteReply(t *testing.T) {
+	for _, src := range []string{"+OK\r\n", ":42\r\n", ",1.5\r\n"} {
+		r := proto.NewReader(strings.NewReader(src + "+NEXT\r\n"))
+		if _, err := r.ReadStringInto(nil); !errors.Is(err, proto.ErrBufferTooSmall) {
+			t.Errorf("ReadStringInto(%q) = %v, want ErrBufferTooSmall", src, err)
+		}
+		if next, err := r.ReadString(); err != nil || next != "NEXT" {
+			t.Errorf("reply after %q = (%q, %v), want NEXT", src, next, err)
+		}
+	}
+	for _, src := range []string{"$5\r\nhel", "$5\r\nhello\r", "$5\r\nhelloXX"} {
+		r := proto.NewReader(strings.NewReader(src))
+		if _, err := r.ReadStringInto(nil); err == nil || errors.Is(err, proto.ErrBufferTooSmall) {
+			t.Errorf("ReadStringInto(%q) = %v, want a read or framing error", src, err)
+		}
 	}
 }
 

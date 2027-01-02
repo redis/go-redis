@@ -49,6 +49,10 @@ const Nil = RedisError("redis: nil") // nolint:errname
 // string. Parsing may resume at the next frame.
 var ErrInvalidVerbatimString = errors.New("redis: invalid verbatim string")
 
+// ErrBufferTooSmall reports that ReadStringInto consumed the entire reply
+// but the value did not fit in the caller's buffer.
+var ErrBufferTooSmall = errors.New("redis: buffer too small")
+
 type RedisError string
 
 func (e RedisError) Error() string { return string(e) }
@@ -910,8 +914,8 @@ func (r *Reader) ReadFloat() (float64, error) {
 // a hazard class where the response-type byte read from a stale `line[0]`
 // after a bufio refill can be misinterpreted as the verbatim format tag.
 //
-// If the bulk payload does not fit in buf, an error is returned and the
-// payload plus the trailing CRLF are drained from the reader so the
+// If the bulk payload does not fit in buf, ReadStringInto returns an error
+// wrapping ErrBufferTooSmall after draining the payload and CRLF so the
 // connection stays aligned for the next reply. For simple-string / integer
 // / float responses the payload lives in the (already-consumed) header
 // line, so no drain is needed.
@@ -922,11 +926,10 @@ func (r *Reader) ReadStringInto(buf []byte) (int, error) {
 	}
 
 	switch line[0] {
-	case RespStatus:
-		// Simple string — data is in the line itself.
+	case RespStatus, RespInt, RespFloat:
 		s := line[1:]
 		if len(s) > len(buf) {
-			return 0, fmt.Errorf("redis: buffer too small: need %d bytes, have %d", len(s), len(buf))
+			return 0, fmt.Errorf("%w: need %d bytes, have %d", ErrBufferTooSmall, len(s), len(buf))
 		}
 		return copy(buf, s), nil
 
@@ -936,14 +939,18 @@ func (r *Reader) ReadStringInto(buf []byte) (int, error) {
 			return 0, err
 		}
 		if n > len(buf) {
-			// Drain the payload + trailing \r\n so the next read on this
-			// connection sees the start of the next reply rather than the
-			// tail of this one. Otherwise the unread bytes corrupt the
-			// stream and the bad connection gets handed back to the pool.
-			if _, derr := r.rd.Discard(n + 2); derr != nil {
-				return 0, derr
+			// Only signal a recoverable error at a complete reply boundary.
+			if _, err := r.rd.Discard(n); err != nil {
+				return 0, err
 			}
-			return 0, fmt.Errorf("redis: buffer too small: need %d bytes, have %d", n, len(buf))
+			var end [2]byte
+			if _, err := io.ReadFull(r.rd, end[:]); err != nil {
+				return 0, err
+			}
+			if end != [2]byte{'\r', '\n'} {
+				return 0, errors.New("redis: invalid bulk string terminator")
+			}
+			return 0, fmt.Errorf("%w: need %d bytes, have %d", ErrBufferTooSmall, n, len(buf))
 		}
 		// Read data directly into the user's buffer through the bufio.Reader.
 		// bufio.Reader.Read first drains its internal buffer, then for
@@ -980,13 +987,6 @@ func (r *Reader) ReadStringInto(buf []byte) (int, error) {
 			return 0, err
 		}
 		return n, nil
-
-	case RespInt, RespFloat:
-		s := line[1:]
-		if len(s) > len(buf) {
-			return 0, fmt.Errorf("redis: buffer too small: need %d bytes, have %d", len(s), len(buf))
-		}
-		return copy(buf, s), nil
 	}
 
 	return 0, fmt.Errorf("redis: can't parse reply=%.100q reading string into buffer", line)

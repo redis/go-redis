@@ -300,6 +300,12 @@ func cmdsFirstErr(cmds []Cmder) error {
 	return nil
 }
 
+// isCmdReplyError includes local buffer errors without exposing them as
+// server errors through the public redis.Error interface.
+func isCmdReplyError(cmd Cmder, err error) bool {
+	return isRedisError(err) || isBufferTooSmallReply(cmd, err)
+}
+
 // cmdsContainNoRetry returns true if any command in the slice has NoRetry() == true.
 // If a pipeline contains a non-retryable command (e.g., RawWriteToCmd), the entire
 // pipeline must not be retried to prevent data corruption from partial writes.
@@ -1346,6 +1352,13 @@ type ZeroCopyStringCmd struct {
 }
 
 var _ Cmder = (*ZeroCopyStringCmd)(nil)
+
+// Only the buffer decoder guarantees that this error leaves the reader
+// aligned. Other commands can return arbitrary errors from a caller's writer.
+func isBufferTooSmallReply(cmd Cmder, err error) bool {
+	_, ok := cmd.(*ZeroCopyStringCmd)
+	return ok && errors.Is(err, proto.ErrBufferTooSmall) && !errors.Is(err, errConnUnusable)
+}
 
 func NewZeroCopyStringCmd(ctx context.Context, buf []byte, args ...interface{}) *ZeroCopyStringCmd {
 	return &ZeroCopyStringCmd{
