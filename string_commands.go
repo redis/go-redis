@@ -203,6 +203,7 @@ func (c cmdable) GetDel(ctx context.Context, key string) *StringCmd {
 // the populated slice via Bytes() (which is buf[:Val()]), and any error
 // (including redis.Nil when the key does not exist) via Err(). If buf is too
 // small to hold the value, Err() returns a "buffer too small" error.
+// The client drains the reply so subsequent pipeline results remain available.
 //
 // Nothing is ever written past len(buf). When len(buf) >= value length + 2,
 // the read takes a fast path that pulls the payload and the protocol's

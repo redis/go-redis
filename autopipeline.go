@@ -3357,8 +3357,8 @@ func (ap *AutoPipeliner) dispatchCmdsMaybeChunked(ctx context.Context, queues []
 //
 // The stop is the same contract the unchunked path has: it fails or retries the
 // batch as a UNIT, so in an ordered stream later commands must never overtake a
-// prefix that died (retries exhausted, hook abort). Per-command redis errors
-// (WRONGTYPE, nil) are normal outcomes and do not stop the sequence.
+// prefix that died (retries exhausted, hook abort). Redis errors and fully
+// drained GetToBuffer replies do not stop the sequence.
 //
 // Both callers that break a batch into ordered pieces — the MaxBatchBytes
 // chunker and the retry-policy runs — go through here, because the first
@@ -3376,7 +3376,7 @@ func (ap *AutoPipeliner) dispatchSequential(ctx context.Context, groups [][]Cmde
 		}
 		ap.dispatchCmds(ctx, [][]Cmder{group}, len(group))
 		for _, cmd := range group {
-			if err := cmd.rawErr(); err != nil && !isRedisError(err) {
+			if err := cmd.rawErr(); err != nil && !isCmdReplyError(cmd, err) {
 				abortErr = err
 				break
 			}

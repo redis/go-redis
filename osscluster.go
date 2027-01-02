@@ -3726,6 +3726,9 @@ func (c *ClusterClient) pipelineReadCmdsInView(
 			}
 			continue
 		}
+		if isBufferTooSmallReply(cmd, err) {
+			continue
+		}
 
 		// Resolve hostless redirects from the held connection's logical
 		// serving endpoint (set on dial/handoff), not a client-wide slot (#4233).

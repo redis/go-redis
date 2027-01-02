@@ -2436,6 +2436,7 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 	}
 
 	var usedConn *pool.Conn
+	var replyErr error
 	var retryTimeout atomic.Uint32
 	// forceRetry marks the returned error as retryable regardless of its type, AND
 	// (surfaced as the _process "forced" return) lets the retry bypass a NoRetry
@@ -2578,6 +2579,12 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 				}
 			}
 			err := readReplyFunc(rd)
+			if err != nil && isBufferTooSmallReply(cmd, err) {
+				// The reply was consumed. Keep the connection usable and
+				// return the buffer error to the caller after release.
+				replyErr = err
+				return nil
+			}
 			// Assert the command type before touching the error: the
 			// errors.As chain inside himportNoSuchFieldset allocates, and
 			// this is the per-command hot path.
@@ -2640,7 +2647,7 @@ func (c *baseClient) _process(ctx context.Context, cmd Cmder, attempt int, captu
 		return retry, forceRetry.Load(), usedConn, err
 	}
 
-	return false, false, usedConn, nil
+	return false, false, usedConn, replyErr
 }
 
 func (c *baseClient) retryBackoff(attempt int) time.Duration {
@@ -3185,7 +3192,7 @@ func (c *baseClient) pipelineReadCmdsWithFlags(ctx context.Context, cn *pool.Con
 		if err == nil && samples {
 			c.recordCommandSamplesGuarded(ctx, cmd, cn)
 		}
-		if err != nil && !isRedisError(err) {
+		if err != nil && !isCmdReplyError(cmd, err) {
 			setCmdsErr(cmds[i+1:], err)
 			return wrapServingEndpoint(cn, err)
 		}
@@ -3195,7 +3202,12 @@ func (c *baseClient) pipelineReadCmdsWithFlags(ctx context.Context, cn *pool.Con
 	// autopipeline command's ready channel is closed by this very batch).
 	// Wrap the batch error so hostless MOVED/ASK from a handed-off connection
 	// still carry the serving endpoint for ClusterClient (#4233 review).
-	return wrapServingEndpoint(cn, cmds[0].rawErr())
+	firstErr := cmds[0].rawErr()
+	if isBufferTooSmallReply(cmds[0], firstErr) {
+		// cmdsFirstErr reports this to Exec without failing the batch.
+		return nil
+	}
+	return wrapServingEndpoint(cn, firstErr)
 }
 
 func (c *baseClient) txPipelineProcessCmds(

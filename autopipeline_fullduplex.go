@@ -69,9 +69,8 @@ var errFDPushDrainFailed = errors.New("redis: autopipeline: full-duplex push dra
 // a Redis-typed cause. errFDPushDrainFailed carries the processor error via %w for
 // errors.Is/As, but that cause must not let isRedisError reclassify the desync as a
 // normal reply: settling or diverting it would leave the unread frame in the stream
-// and shift every later reply. Any other error is fatal only when it is not a Redis
-// error (a real transport or protocol failure). A plain Redis error is a real reply
-// and is handled inline.
+// and shift every later reply. Redis errors and fully drained GetToBuffer
+// replies are handled inline.
 //
 // A *RawWriteToCmd is the exception: it streams the raw reply — INCLUDING a
 // server error line — straight to the caller's io.Writer and returns nil for a
@@ -85,7 +84,7 @@ func fdReplyIsFatal(cmd Cmder, e error) bool {
 	if _, ok := cmd.(*RawWriteToCmd); ok {
 		return true
 	}
-	return errors.Is(e, errFDPushDrainFailed) || !isRedisError(e)
+	return errors.Is(e, errFDPushDrainFailed) || !isCmdReplyError(cmd, e)
 }
 
 // fdReadReplySafe reads one reply, turning a panic in the decoder (e.g. a
@@ -2076,10 +2075,9 @@ func (fd *fdEngine) session(bg context.Context, cn *pool.Conn, carry []fdReq) (u
 						rerr = e
 						break
 					}
-					// The reply landed (nil, or a reply-LEVEL Redis error / redirect — a
-					// server that answers is healthy, NOT a transport failure). If this req
-					// closes an admitted chunk, settle its Limiter obligation with success:
-					// exactly one ReportResult(nil) per Allow, on the reply side. Fires for
+					// The entire reply landed, even if the caller's buffer was too small.
+					// If this req closes an admitted chunk, settle its Limiter obligation
+					// with exactly one ReportResult(nil) per Allow. This applies to
 					// both the inline completion below and the retryable-divert branch (the
 					// reply WAS read; the divert re-runs the command elsewhere under its own
 					// getConn Allow/Report pairing).
@@ -3516,8 +3514,8 @@ func (fd *fdEngine) flushCarryBudgeted(bg context.Context, carry []fdReq) error 
 // exceeded). Returns a non-nil error when the remainder was aborted and failed
 // here: a transport failure, a desynchronized reply stream (errConnUnusable — e.g.
 // a custom push processor errored during the drain, so the chunk was never sent),
-// or a recovered serialize panic. A plain per-command Redis error is a normal
-// result and does not abort.
+// or a recovered serialize panic. Redis errors and drained GetToBuffer
+// replies do not abort the flush.
 //
 // Unlike the live-session write path (writeCarryChunked, which sizes with
 // fdBatchEndSafe and isolates a single panicking command), this terminal Close
@@ -3537,7 +3535,7 @@ func (fd *fdEngine) flushReqs(bg context.Context, reqs []fdReq, maxRetries int) 
 	// commands to the new owner. The owner's path settles the outcomes
 	// (account=false).
 	if fd.reroute != nil {
-		return fd.flushReqsVia(bg, reqs, maxRetries, fd.runReroute, false)
+		return fd.flushReqsVia(bg, reqs, maxRetries, fd.reroute, false)
 	}
 	return fd.flushReqsVia(bg, reqs, maxRetries, fd.client.processPipelineRetries, true)
 }
@@ -3575,23 +3573,29 @@ func (fd *fdEngine) rerouteReqs(bg context.Context, reqs []fdReq, cause error) {
 	_ = fd.flushCarryBudgeted(bg, reqs)
 }
 
-// runReroute runs cmds through the owner and returns the error flushReqsVia
-// uses to decide whether to abort. An owner pipeline may return the first
-// command error (e.g. redis.Nil from ClusterClient.processPipeline) while a
-// later command failed in transport; return that transport error instead, so
-// later chunks do not run after an uncertain predecessor.
-func (fd *fdEngine) runReroute(ctx context.Context, cmds []Cmder, maxRetries int) error {
-	err := fd.reroute(ctx, cmds, maxRetries)
+// fdFlushError decides whether a pooled or rerouted chunk must stop the
+// flush. The pipeline can return its first command error even when a later
+// command failed in transport. Inspect both before completing any request.
+func fdFlushError(cmds []Cmder, err error) error {
+	var cmdErr error
+	for _, cmd := range cmds {
+		e := cmd.rawErr()
+		if e == nil || !pipelineErrShouldStamp(e) {
+			continue
+		}
+		if !isBufferTooSmallReply(cmd, e) {
+			cmdErr = e
+			break
+		}
+		// Ignore only the pipeline's echo of this command's local error.
+		if errors.Is(err, e) && !errors.Is(err, errConnUnusable) {
+			err = nil
+		}
+	}
 	if err != nil && pipelineErrShouldStamp(err) {
 		return err
 	}
-	for _, cmd := range cmds {
-		// rawErr: engine goroutine, before complete(); never await here.
-		if e := cmd.rawErr(); e != nil && pipelineErrShouldStamp(e) {
-			return e
-		}
-	}
-	return err
+	return cmdErr
 }
 
 // flushReqsVia is flushReqs with an explicit pipeline executor. account
@@ -3694,6 +3698,7 @@ func (fd *fdEngine) flushReqsVia(bg context.Context, reqs []fdReq, maxRetries in
 			defer registerBatchExecutors(cmds)()
 			return run(fctx, cmds, maxRetries) // per-command results/errors set inside
 		}()
+		err = fdFlushError(cmds, err)
 		for j := i; j < end; j++ {
 			// Per-command metrics, as the reader reports them inline: this path
 			// bypasses the reader. A pipelined command is measured with its
@@ -3714,15 +3719,8 @@ func (fd *fdEngine) flushReqsVia(bg context.Context, reqs []fdReq, maxRetries in
 			}
 		}
 		i = end
-		// Stop and fail the remaining chunks when the error means the earlier chunk
-		// may never have been written correctly: a transport failure that survived
-		// the retry loop (dead endpoint), OR a desynchronized reply stream marked
-		// errConnUnusable (e.g. a custom push processor errored during the close-time
-		// drain, so the chunk was never sent). Continuing would run an ordered
-		// shutdown flush out of order. pipelineErrShouldStamp is the same
-		// errConnUnusable precedence used in generalProcessPipeline; a plain
-		// per-command Redis error is a normal result and does not abort.
-		if err != nil && pipelineErrShouldStamp(err) {
+		// Later chunks must not overtake a failed prefix.
+		if err != nil {
 			fd.failReqsAcct(reqs[i:], err, account)
 			return err
 		}
