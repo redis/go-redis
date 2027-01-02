@@ -819,8 +819,8 @@ func (cmd *baseCmd) cloneBaseCmd() baseCmd {
 	}
 }
 
-// cloneReply copies a parsed reply with everything nested in it. Values of any
-// type a reply is not parsed into stay shared.
+// cloneReply copies a reply with everything nested in it. Values of other types
+// stay shared.
 func cloneReply(v interface{}) interface{} {
 	switch v := v.(type) {
 	case []interface{}:
@@ -834,14 +834,20 @@ func cloneReply(v interface{}) interface{} {
 			return v
 		}
 		return new(big.Int).Set(v)
+	case []byte:
+		// Not parsed from a reply, but SetVal can set it.
+		return slices.Clone(v)
 	default:
 		return v
 	}
 }
 
 func cloneReplySlice(s []interface{}) []interface{} {
-	out := slices.Clone(s)
-	for i, v := range out {
+	if s == nil {
+		return nil
+	}
+	out := make([]interface{}, len(s))
+	for i, v := range s {
 		out[i] = cloneReply(v)
 	}
 	return out

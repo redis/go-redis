@@ -22,6 +22,7 @@ func TestCloneCopiesNestedReplies(t *testing.T) {
 			map[interface{}]interface{}{"k": []interface{}{"d"}},
 			map[string]interface{}{"k": []interface{}{"e"}},
 			big.NewInt(7),
+			[]byte("f"),
 		}
 	}
 	change := func(reply []interface{}) {
@@ -29,6 +30,7 @@ func TestCloneCopiesNestedReplies(t *testing.T) {
 		reply[3].(map[interface{}]interface{})["k"].([]interface{})[0] = "changed"
 		reply[4].(map[string]interface{})["k"].([]interface{})[0] = "changed"
 		reply[5].(*big.Int).SetInt64(8)
+		reply[6].([]byte)[0] = 'z'
 	}
 
 	tests := []struct {
@@ -108,6 +110,15 @@ func TestCloneCopiesNestedReplies(t *testing.T) {
 				t.Errorf("changing the clone changed the original: got %+v, want %+v", got, want)
 			}
 		})
+	}
+}
+
+func TestCloneCopiesBytes(t *testing.T) {
+	cmd := NewCmd(context.Background())
+	cmd.SetVal([]byte("abc"))
+	cmd.Clone().(*Cmd).Val().([]byte)[0] = 'z'
+	if got := string(cmd.Val().([]byte)); got != "abc" {
+		t.Errorf("changing the clone changed the original: got %q, want %q", got, "abc")
 	}
 }
 
