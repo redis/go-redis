@@ -1246,7 +1246,7 @@ func (c *sentinelFailover) masterAddrOnce(ctx context.Context) (string, error) {
 		go func(i int, addr string) {
 			defer wg.Done()
 			sentinelCli := NewSentinelClient(c.opt.sentinelOptions(addr))
-			addrVal, err := sentinelCli.GetMasterAddrByName(ctx, c.opt.MasterName).Result()
+			resolvedAddr, err := c.getMasterAddr(ctx, sentinelCli)
 			if err != nil {
 				internal.Logger.Printf(ctx, "sentinel: GetMasterAddrByName addr=%s, master=%q failed: %s",
 					addr, c.opt.MasterName, err)
@@ -1256,7 +1256,7 @@ func (c *sentinelFailover) masterAddrOnce(ctx context.Context) (string, error) {
 			}
 
 			once.Do(func() {
-				masterAddr = net.JoinHostPort(addrVal[0], addrVal[1])
+				masterAddr = resolvedAddr
 				// Push working sentinel to the top
 				c.sentinelAddrs[0], c.sentinelAddrs[i] = c.sentinelAddrs[i], c.sentinelAddrs[0]
 				c.setSentinel(ctx, sentinelCli)
@@ -1390,6 +1390,9 @@ func (c *sentinelFailover) getMasterAddr(ctx context.Context, sentinel *Sentinel
 	if err != nil {
 		return "", err
 	}
+	if len(addr) < 2 || addr[0] == "" || addr[1] == "" {
+		return "", fmt.Errorf("redis: invalid sentinel master address reply: %q", addr)
+	}
 	return net.JoinHostPort(addr[0], addr[1]), nil
 }
 
@@ -1499,6 +1502,10 @@ func (c *sentinelFailover) listen(pubsub *PubSub) {
 	for msg := range ch {
 		if msg.Channel == "+switch-master" {
 			parts := strings.Split(msg.Payload, " ")
+			if len(parts) < 5 || parts[3] == "" || parts[4] == "" {
+				internal.Logger.Printf(pubsub.getContext(), "sentinel: ignore invalid +switch-master payload=%q", msg.Payload)
+				continue
+			}
 			if parts[0] != c.opt.MasterName {
 				internal.Logger.Printf(pubsub.getContext(), "sentinel: ignore addr for master=%q", parts[0])
 				continue
